@@ -154,9 +154,10 @@ cancellation propagate unchanged; missing/malformed output and filtered/refused 
 return TypeChat errors.
 
 String prompts and text/image user messages are supported. Bare strings in content arrays
-become text parts; images retain URLs/data URLs and detail levels. Responses mode maps them
-to `input_text`/`input_image` parts, defaulting omitted image detail to `"auto"`. System and
-assistant messages support text only; unsupported content is reported rather than dropped.
+become text parts; images retain URLs/data URLs and detail levels. In Responses mode, tagged
+user and system text becomes `input_text`, tagged assistant history becomes `output_text`, and
+user images become `input_image` (omitted detail defaults to `"auto"`). System and assistant
+messages support text only. Both adapters return an error for malformed prompt sections before dispatch.
 Neither path fetches image references separately.
 
 Pass either model to `createJsonTranslator` as usual. Schema validation, repair, and

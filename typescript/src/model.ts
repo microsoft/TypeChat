@@ -142,7 +142,7 @@ type ClientMessage =
     | { role: "assistant"; content: string | TextPromptContent[] };
 
 type ClientResponseContent =
-    | { type: "input_text"; text: string }
+    | { type: "input_text" | "output_text"; text: string }
     | { type: "input_image"; image_url: string; detail: NonNullable<ImageUrl["detail"]> };
 
 /** Structural contract for a caller-owned asynchronous Chat Completions client. */
@@ -342,15 +342,23 @@ function responsesMessages(messages: ClientMessage[]) {
         role,
         content: typeof content === "string" ? content :
             content.map((part): ClientResponseContent => part.type === "text" ?
-                { type: "input_text", text: part.text } :
+                { type: role === "assistant" ? "output_text" : "input_text", text: part.text } :
                 { type: "input_image", image_url: part.image_url.url, detail: part.image_url.detail ?? "auto" })
     }));
 }
 
-function normalizeMessages(prompt: string | PromptSection[]): Result<ClientMessage[]> {
-    const sections: PromptSection[] = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
+function normalizeMessages(prompt: unknown): Result<ClientMessage[]> {
+    const sections = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
+    if (!Array.isArray(sections)) {
+        return error("Prompt must be a string or an array of prompt sections.");
+    }
     const messages: ClientMessage[] = [];
-    for (const { role, content } of sections) {
+    for (const section of sections) {
+        const fields = record(section);
+        if (!fields) {
+            return error("Prompt section must be an object with a role and content.");
+        }
+        const { role, content } = fields;
         if (role !== "user" && role !== "system" && role !== "assistant") {
             return error("Unsupported prompt role.");
         }

@@ -325,10 +325,23 @@ function mockClient(api, responses) {
 
 describe("direct multipart translation on the wire", () => {
     after(teardownFetch);
+    test("HTTP adapters reject malformed prompt sections before fetching", async () => {
+        setupFetch([]);
+        for (const useResponsesApi of [false, true]) {
+            const model = createOpenAILanguageModel("test-key", "test-model", "https://adatum.com/endpoint", "", { useResponsesApi });
+            for (const prompt of [null, [null], [undefined]]) {
+                const result = await model.complete(prompt);
+                assert.equal(result.success, false);
+                assert.match(result.message, /prompt section/i);
+            }
+        }
+        assert.equal(capturedRequests.length, 0);
+    });
+
     for (const api of ["chat", "responses"]) {
         for (const transport of ["HTTP", "client"]) {
             for (const promptLayout of ["schema-first", "legacy"]) {
-                test(`${transport} ${api} ${promptLayout}: preserves ordered text and image parts`, async () => {
+                test(`${transport} ${api} ${promptLayout}: preserves tagged assistant history and ordered user parts`, async () => {
                     const options = { useResponsesApi: api === "responses" };
                     const reply = '{"color":"red"}';
                     const { client, calls } = mockClient(api, [clientBody(api, reply)]);
@@ -343,10 +356,14 @@ describe("direct multipart translation on the wire", () => {
                     }, { promptLayout });
                     const url = "https://adatum.com/red-square.png";
                     const parts = ["What color?", { type: "image_url", image_url: { url, detail: "low" } }];
-                    assert.ok((await translator.translate(parts)).success);
+                    const history = [{ role: "assistant", content: [{ type: "text", text: "The first square was blue." }] }];
+                    assert.ok((await translator.translate(parts, history)).success);
                     const body = transport === "client" ? calls[0] : JSON.parse(capturedRequests[0].options.body);
                     const messages = api === "chat" ? body.messages : body.input;
-                    assert.deepEqual(messages.map(m => m.role), promptLayout === "legacy" ? ["user"] : ["system", "user"]);
+                    assert.deepEqual(messages.map(m => m.role), promptLayout === "legacy" ? ["assistant", "user"] : ["system", "assistant", "user"]);
+                    assert.deepEqual(messages.at(-2), {
+                        role: "assistant", content: [{ type: api === "responses" ? "output_text" : "text", text: "The first square was blue." }]
+                    });
                     const content = messages.at(-1).content;
                     assert.ok(Array.isArray(content));
                     const textType = api === "responses" ? "input_text" : "text";
@@ -444,6 +461,7 @@ describe("configured-client adapters", () => {
             const { client, calls } = mockClient(api, []);
             const model = createOpenAILanguageModelFromClient(client, "test", options);
             const prompts = [
+                null, [null], [undefined],
                 [{ role: "developer", content: "unsupported role" }],
                 [{ role: "user", content: { type: "text", text: "not an array" } }],
                 [{ role: "user", content: [{ type: "audio", data: "unsupported" }] }],
