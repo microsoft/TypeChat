@@ -56,8 +56,8 @@ class SwappedPair(Pair[V, K], Generic[K, V]):
 
 
 @dataclass
-class OverridingBox(Box[int]):
-    item: str = "fake"  # type: ignore
+class OverridingBox(Box[list[T]], Generic[T]):
+    item: list[T]
 
 
 def interface_body(target: type[Any]) -> str:
@@ -108,5 +108,7 @@ def test_type_arguments_are_matched_by_position() -> None:
     assert "    value: K;\n" in body
 
 
-def test_overridden_field_keeps_its_own_type() -> None:
-    assert "    item?: string;\n" in interface_body(OverridingBox)
+def test_overridden_field_is_not_substituted_twice() -> None:
+    body = interface_body(OverridingBox)
+    assert "    item: T[];\n" in body
+    assert "    others?: T[][] | null;\n" in body

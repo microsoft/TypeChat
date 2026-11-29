@@ -246,7 +246,13 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
 
 def _declaring_class(py_type: type, attr_name: str) -> type:
     for base in py_type.__mro__:
-        if attr_name in base.__dict__.get("__annotations__", {}):
+        # `inspect.get_annotations` returns only the annotations a class declares itself,
+        # and also works when they are evaluated lazily (Python 3.14).
+        try:
+            own_annotations = inspect.get_annotations(base)
+        except Exception:
+            continue
+        if attr_name in own_annotations:
             return base
     return py_type
 
