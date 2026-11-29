@@ -1,7 +1,8 @@
 import types
 from dataclasses import dataclass, field
-from typing import Annotated
+from typing import Annotated, Never
 
+import pytest
 from pydantic import BeforeValidator
 from typing_extensions import TypedDict  # Pydantic rejects typing.TypedDict on Python 3.11
 
@@ -79,8 +80,8 @@ def test_json_serializable_diagnostic_keeps_json_formatting():
     assert 'failed for value `"pending"`' in result.message
 
 
-def test_recursion_error_while_formatting_diagnostic_returns_failure(monkeypatch):
-    def raise_recursion_error(*_args, **_kwargs):
+def test_recursion_error_while_formatting_diagnostic_returns_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def raise_recursion_error(_value: object) -> Never:
         msg = "maximum recursion depth exceeded while encoding"
         raise RecursionError(msg)
 
