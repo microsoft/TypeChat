@@ -3,6 +3,7 @@ import sys
 import tkinter as tk
 
 from dotenv import dotenv_values
+from typing_extensions import override
 
 import schema
 from render import render_drawing
@@ -18,12 +19,17 @@ from typechat import (
 )
 
 
+class DrawingTranslator(TypeChatJsonTranslator[schema.Drawing]):
+    @override
+    def _create_system_prompt(self) -> str:
+        return super()._create_system_prompt() + "\nReturn the complete drawing, applying all drawing requests in order."
+
+
 async def main(file_path: str | None):
     env_vals = dotenv_values()
     model = create_language_model(env_vals)
     validator = TypeChatValidator(schema.Drawing)
-    translator = TypeChatJsonTranslator(model, validator, schema.Drawing)
-    # print(translator._schema_str)
+    translator = DrawingTranslator(model, validator, schema.Drawing)
 
     window = tk.Tk()
     window.title("Click to continue...")
@@ -31,9 +37,7 @@ async def main(file_path: str | None):
     canvas.pack(padx=10, pady=10)
     canvas.bind("<Button-1>", lambda event: window.quit())
 
-    history: list[PromptSection] = [
-        {"role": "system", "content": "Return the complete drawing, applying all drawing requests in order."},
-    ]
+    history: list[PromptSection] = []
 
     async def request_handler(request: str):
         print("[Sending request...]")

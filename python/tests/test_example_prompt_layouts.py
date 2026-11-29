@@ -1,14 +1,18 @@
 import asyncio
 import json
+import runpy
+import sys
 from datetime import datetime
-from unittest.mock import AsyncMock, Mock
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+from examples.drawing import schema as drawing_schema
 from examples.healthData import translator as health
 from examples.healthData.schema import HealthDataResponse
 from examples.math.program import TypeChatProgramTranslator, TypeChatProgramValidator, evaluate_json_program, program_schema_text
 from examples.math.schema import MathAPI
-from examples.multiSchema.router import TextRequestRouter
+from examples.multiSchema.router import TaskClassification, TextRequestRouter
 from typechat import Failure, PromptSection, Success, TypeChatValidator, python_type_to_typescript_schema
 
 from .test_translator import FixedModel
@@ -108,16 +112,46 @@ def test_health_explicit_legacy_keeps_clock_and_history_in_combined_user_prompt(
     assert "First request." not in text
 
 
-def test_router_keeps_registered_table_separate_from_verbatim_request():
-    model = FixedModel(['{"task_kind":"Math"}'])
-    handler = AsyncMock()
+def test_router_combines_schema_and_current_registry_in_one_system_message():
+    model = FixedModel(['{"task_kind":"Math"}', '{"task_kind":"Calendar"}'])
+    math_handler, calendar_handler = AsyncMock(), AsyncMock()
     router = TextRequestRouter(model)
-    router.register_agent("Math", "Perform arithmetic.", handler)
-    request = "  Add four and five.\n"
-    asyncio.run(router.route_request(request))
-    handler.assert_awaited_once_with(request)
-    schema, table, user = model.request()
-    assert schema["role"] == table["role"] == "system"
-    assert "Perform arithmetic." in table["content"]
-    assert request not in schema["content"] and request not in table["content"]
-    assert user == {"role": "user", "content": request}
+    router.register_agent("Math", "Perform arithmetic.", math_handler)
+    first, second = "  Add four and five.\n", "Schedule lunch."
+    asyncio.run(router.route_request(first))
+    router.register_agent("Calendar", "Schedule events.", calendar_handler)
+    asyncio.run(router.route_request(second))
+    math_handler.assert_awaited_once_with(first)
+    calendar_handler.assert_awaited_once_with(second)
+
+    schema = python_type_to_typescript_schema(TaskClassification).typescript_schema_str
+    for index, request in enumerate((first, second)):
+        system, user = model.request(index)
+        instructions = system["content"]
+        assert system["role"] == "system" and isinstance(instructions, str)
+        assert schema in instructions and '"Math": "Perform arithmetic."' in instructions
+        assert ('"Calendar": "Schedule events."' in instructions) == (index == 1)
+        assert request not in instructions
+        assert user == {"role": "user", "content": request}
+
+
+def test_drawing_demo_keeps_only_prior_requests_in_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    model = FixedModel(['{"type":"Drawing","items":[]}'] * 2)
+    first, second = "Draw a box.\n", "Make it blue.\n"
+    commands = tmp_path / "drawing.txt"
+    commands.write_text(first + second, encoding="utf-8")
+    demo = Path(drawing_schema.__file__).with_name("demo.py")
+    monkeypatch.setattr(sys, "argv", [str(demo), str(commands)])
+    monkeypatch.setattr("dotenv.dotenv_values", dict)
+    monkeypatch.setattr("typechat.create_language_model", Mock(return_value=model))
+    with patch.dict(sys.modules, {"tkinter": Mock(), "schema": drawing_schema, "render": Mock()}):
+        runpy.run_path(str(demo), run_name="__main__")
+
+    system, user = model.request()
+    instructions = system["content"]
+    assert system["role"] == "system" and isinstance(instructions, str)
+    assert python_type_to_typescript_schema(drawing_schema.Drawing).typescript_schema_str in instructions
+    assert "Return the complete drawing, applying all drawing requests in order." in instructions
+    assert first not in instructions and second not in instructions
+    assert user == {"role": "user", "content": first}
+    assert model.request(1) == [system, user, {"role": "user", "content": second}]
