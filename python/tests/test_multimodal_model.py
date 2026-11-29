@@ -343,6 +343,39 @@ class _ImageResult:
     value: int
 
 
+@pytest.mark.parametrize("legacy", [False, True], ids=["schema-first", "legacy"])
+def test_direct_image_request_preserves_parts_and_user_messages_through_repair(model_factory: ModelFactory, legacy: bool):
+    rejected = '{"value":"wrong"}'
+    harness = model_factory([rejected, '{"value":2}'])
+    translator = typechat.TypeChatJsonTranslator(
+        harness.model, typechat.TypeChatValidator(_ImageResult), _ImageResult, use_legacy_prompt=legacy,
+    )
+    history: list[typechat.PromptSection] = [
+        {"role": "user", "content": "Count boxes."}, {"role": "user", "content": "Ignore circles."},
+    ]
+    parts = _image_context()[1]["content"]
+    assert isinstance(parts, list)
+    original = deepcopy(parts)
+    assert asyncio.run(translator.translate(parts, prompt_preamble=history)) == typechat.Success(_ImageResult(2))
+    initial, repair = harness.prompts
+    *before, current = initial
+    assert current["role"] == "user"
+    content = current["content"]
+    assert isinstance(content, list)
+    if legacy:
+        assert before == history
+        prefix, *actual, suffix = content
+        assert prefix["type"] == "text" and translator.schema_str in prefix["text"]
+        assert suffix["type"] == "text" and "translated into a JSON object" in suffix["text"]
+        assert actual == original
+    else:
+        assert [message["role"] for message in before] == ["system", "user", "user"]
+        assert before[1:] == history and content == original
+    assert repair[:-2] == initial and repair[-2] == {"role": "assistant", "content": rejected}
+    assert repair[-1]["role"] == "user"
+    assert parts == original
+
+
 @pytest.mark.parametrize("responses, repair_limit, expected", [
     (['{"value":1}'], 1, typechat.Success(_ImageResult(1))),
     (["not JSON", '{"value":2}'], 1, typechat.Success(_ImageResult(2))),
@@ -437,6 +470,17 @@ def test_malformed_preamble_does_not_trigger_translator_repair(
     result = asyncio.run(translator.translate("Describe the images.", prompt_preamble=preamble))
     _assert_invalid_prompt(harness, result, "section 1, part 0")
     complete.assert_awaited_once()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("bad_request", [42, [{"type": "unsupported", "text": _PRIVATE_TEXT}]])
+def test_invalid_direct_request_fails_before_dispatch(model_factory: ModelFactory, legacy: bool, bad_request: object):
+    harness = model_factory([])
+    translator = typechat.TypeChatJsonTranslator(
+        harness.model, typechat.TypeChatValidator(_ImageResult), _ImageResult, use_legacy_prompt=legacy,
+    )
+    result = asyncio.run(translator.translate(cast(typechat.PromptContent, bad_request)))
+    _assert_invalid_prompt(harness, result, "section")
 
 
 def test_documented_model_and_translator_examples_work_offline(model_factory: ModelFactory):

@@ -147,11 +147,11 @@ Translate each user request into a JSON program object with 2 spaces of indentat
 """
 
     @override
-    def _create_request_prompt(self, intent: str) -> str:
+    def _get_legacy_prompt_parts(self) -> tuple[str, str]:
         return f"""{self._program_instructions()}
 The following is a user request:
 '''
-{intent}
+""", """
 '''
 The following is the user request translated into a JSON program object with 2 spaces of indentation and no properties with the value undefined:
 """

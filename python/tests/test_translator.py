@@ -214,6 +214,28 @@ class _LegacyOnlyTranslator(typechat.TypeChatJsonTranslator[ExampleABC]):
         return f"custom request: {intent}"
 
 
+def test_legacy_multipart_request_requires_matching_custom_framing():
+    parts: typechat.PromptContent = [{"type": "image_url", "image_url": {"url": "https://adatum.com/photo.png"}}]
+    model = FixedModel([_VALID, _VALID])
+    text_only = _LegacyOnlyTranslator(model, v, ExampleABC, use_legacy_prompt=True)
+    with pytest.raises(ValueError, match=r"_create_request_prompt.*_get_legacy_prompt_parts.*prompt_preamble"):
+        asyncio.run(text_only.translate(parts))
+    assert model.conversation == []
+
+    class FramedTranslator(_LegacyOnlyTranslator):
+        @override
+        def _get_legacy_prompt_parts(self) -> tuple[str, str]:
+            return "custom opening", "custom closing"
+
+    translator = FramedTranslator(model, v, ExampleABC, use_legacy_prompt=True)
+    asyncio.run(translator.translate(_CURRENT))
+    asyncio.run(translator.translate(parts))
+    assert model.request() == [{"role": "user", "content": f"custom request: {_CURRENT}"}]
+    assert model.request(1) == [{"role": "user", "content": [
+        {"type": "text", "text": "custom opening"}, *parts, {"type": "text", "text": "custom closing"},
+    ]}]
+
+
 def test_explicit_legacy_uses_custom_request_prompt_after_preamble():
     model = FixedModel([_VALID])
     translator = _LegacyOnlyTranslator(model, v, ExampleABC, use_legacy_prompt=True)

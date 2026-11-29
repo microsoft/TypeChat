@@ -95,6 +95,10 @@ if TYPE_CHECKING:
         )
         assert_type(await inspect_images(responses_model, "aW1hZ2U="), tuple[Result[str], Result[ImageDescription]])
         assert_type(await translator.translate("existing text"), Result[ImageDescription])
+        assert_type(await translator.translate([
+            {"type": "text", "text": "Describe this image."},
+            {"type": "image_url", "image_url": {"url": "https://adatum.com/photo.png"}},
+        ]), Result[ImageDescription])
         assert_type(
             await translator.translate("existing text", prompt_preamble="context"),
             Result[ImageDescription],

@@ -799,6 +799,29 @@ class _Value:
 
 
 @pytest.mark.parametrize("use_client", [False, True])
+@pytest.mark.parametrize("legacy", [False, True], ids=["schema-first", "legacy"])
+def test_direct_image_request_uses_responses_wire_parts(use_client: bool, legacy: bool, mock_client: MockClient):
+    model, requests = _model([_response('{"value":"ok"}')], use_client, mock_client)
+    translator = typechat.TypeChatJsonTranslator(model, typechat.TypeChatValidator(_Value), _Value, use_legacy_prompt=legacy)
+    sections, wire = _image_prompts(detail="low")
+    parts = sections[1]["content"]
+
+    async def run() -> None:
+        async with _open_model(model):
+            assert await translator.translate(parts) == typechat.Success(_Value("ok"))
+
+    asyncio.run(run())
+    messages = requests[0]["input"]
+    assert [message["role"] for message in messages] == (["user"] if legacy else ["system", "user"])
+    content = messages[-1]["content"]
+    assert isinstance(content, list)
+    if legacy:
+        assert content[0]["type"] == content[-1]["type"] == "input_text"
+        content = content[1:-1]
+    assert content == wire[1]["content"]
+
+
+@pytest.mark.parametrize("use_client", [False, True])
 @pytest.mark.parametrize("with_images", [False, True])
 def test_translator_accepts_valid_responses_without_repair(
     use_client: bool, with_images: bool, mock_client: MockClient,

@@ -4,7 +4,7 @@ from datetime import datetime
 from pydantic_core import to_jsonable_python
 from typing_extensions import TypeVar, override
 
-from typechat import TypeChatValidator, TypeChatLanguageModel, TypeChatJsonTranslator, Result, Success, PromptSection
+from typechat import TypeChatValidator, TypeChatLanguageModel, TypeChatJsonTranslator, Result, Success, PromptContent, PromptSection
 
 T = TypeVar("T", covariant=True)
 
@@ -25,7 +25,7 @@ class TranslatorWithHistory(TypeChatJsonTranslator[T]):
         self._additional_agent_instructions = additional_agent_instructions
 
     @override
-    async def translate(self, input: str, *, prompt_preamble: str | list[PromptSection] | None = None) -> Result[T]:
+    async def translate(self, input: PromptContent, *, prompt_preamble: str | list[PromptSection] | None = None) -> Result[T]:
         if not self._use_legacy_prompt and self._chat_history:
             context: list[PromptSection] = []
             if isinstance(prompt_preamble, str):
@@ -47,11 +47,11 @@ class TranslatorWithHistory(TypeChatJsonTranslator[T]):
         return f"{super()._create_system_prompt()}\n{_clock_instructions()}\n\n{self._additional_agent_instructions}"
 
     @override
-    def _create_request_prompt(self, intent: str) -> str:
+    def _get_legacy_prompt_parts(self) -> tuple[str, str]:
         history = [{"source": "assistant", "body": body} for body in self._chat_history]
         history_str = json.dumps(history, indent=2, allow_nan=False)
 
-        prompt = F"""
+        return f"""
 user: You are a service that translates user requests into JSON objects of type  "{self.type_name}" according to the following TypeScript definitions:
 '''
 {self.schema_str}
@@ -70,8 +70,7 @@ IMPORTANT CONTEXT for the user request:
 user:
 The following is a user request:
 '''
-{intent}
+""", """
 '''
     The following is the user request translated into a JSON object with 2 spaces of indentation and no properties with the value undefined:
 """
-        return prompt

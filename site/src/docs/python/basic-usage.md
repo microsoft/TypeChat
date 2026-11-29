@@ -448,10 +448,20 @@ becomes `input_image` with the original reference in a flat
 `image_url` field. Supplied `detail` moves alongside it; omitted detail remains
 omitted. Images are never flattened into text, including during translator repair.
 
-The translator's current request remains a string, and ordinary `translate(str)`
-calls need no changes. The default [prompt layout](#prompt-layout-and-migration)
-places image context after the schema instructions and before the request.
-Model completions remain text-only, and schema generation and strict result validation are unchanged.
+The current request can be a string or an ordered list of text and image parts:
+
+```py
+result = await translator.translate([
+    {"type": "text", "text": "Describe this image."},
+    {"type": "image_url", "image_url": {"url": "https://adatum.com/photo.png"}},
+])
+```
+
+The list is **one user message**. For several messages, pass earlier ones as
+role-tagged sections in `prompt_preamble`, not as parts of the current request.
+Both [prompt layouts](#prompt-layout-and-migration) preserve images in either
+position, including during repair. Model completions remain text-only; schema
+generation and strict result validation are unchanged.
 
 Supply a provider/model that supports images and follow its supported file formats
 (for example PNG, JPEG, or WebP), accessible-URL requirements, image-count limits,
@@ -617,7 +627,12 @@ combined schema/request `user` message), select it explicitly:
 translator = TypeChatJsonTranslator(model, validator, sentiment.Sentiment, use_legacy_prompt=True)
 ```
 
-The keyword-only option also preserves subclasses' `_create_request_prompt(self, intent)`.
+For strings, the keyword-only option also preserves subclasses' `_create_request_prompt(self, intent)`.
+For multipart requests, legacy mode wraps the original parts with opening and
+closing text parts in the same `user` message. To customize those strings,
+override `_get_legacy_prompt_parts(self) -> tuple[str, str]`. A subclass with
+only the old text hook must either provide this framing or keep passing a
+string request with images in the preamble. It is never handed a stringified image.
 To migrate a subclass, override `_create_system_prompt(self) -> str` instead.
 It runs once per turn and takes no request or history. For example, return
 `super()._create_system_prompt() + "\nUse the application's approved category names."`.

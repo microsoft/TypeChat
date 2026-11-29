@@ -65,7 +65,9 @@ message. The translator does not remember earlier turns for you.
 To keep the pre-0.3 combined user prompt, construct
 `TypeChatJsonTranslator(model, validator, target_type, use_legacy_prompt=True)`.
 This keyword-only option keeps existing `_create_request_prompt(self, intent)`
-overrides in the **user** role. For the new default, customize
+overrides for string requests in the **user** role. For custom multipart legacy
+requests, return the text before and after the request from `_get_legacy_prompt_parts(self)`.
+For the new default, customize
 `_create_system_prompt(self)` with application-owned instructions only. See the
 [migration guide](../site/src/docs/python/basic-usage.md#prompt-layout-and-migration)
 and the [math](./examples/math/program.py) and [health-data](./examples/healthData/translator.py) examples.
@@ -166,9 +168,12 @@ user/system text to `input_text`, assistant text to `output_text`, and images to
 `input_image` with a flat `image_url` string and optional `detail`, preserving
 order, references, and omitted detail.
 
-`translate` still takes a string request. Image context stays in the preamble,
-including during repair: the translator appends the raw assistant reply and a
-user diagnostic without rewriting earlier messages.
+`translate` accepts `PromptContent` directly: a string or an ordered list of
+tagged text and image parts in one user message. To send several user messages,
+pass the earlier ones in `prompt_preamble`. Legacy mode keeps string prompts
+unchanged and places its instructions around multipart requests as text parts
+in the same user message; the images stay images. Both layouts keep the
+original messages during repair.
 Successful model completions remain text-only. Authentication, HTTP controls, and
 configured-client ownership remain unchanged.
 
