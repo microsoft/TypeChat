@@ -416,6 +416,19 @@ By default the translator sends:
 2. Any **caller-supplied context**, in its original order and roles. A string preamble becomes one user message.
 3. One **user** message containing the current request exactly as passed to `translate`, without quoting or other wrappers.
 
+The current request can be text or one ordered array of text and image parts:
+
+```ts
+const result = await translator.translate([
+    { type: "text", text: "What color is the square?" },
+    { type: "image_url", image_url: { url: "https://adatum.com/square.png", detail: "low" } }
+]);
+```
+
+Both layouts keep the image in the user message, including during repair. To send
+multiple user messages, put the earlier ones in the second argument. Chat Completions
+and Responses encode the same public parts in their respective wire formats.
+
 TypeChat does not store conversation history. For a follow-up, pass prior turns as the second argument, **not** as part of the new request:
 
 ```ts
@@ -445,13 +458,20 @@ it asks for a JSON **Program** with `@steps`, provides the Program definitions *
 ### Migrating a 0.2 request hook or model
 
 If you need the previous layout, select it when constructing the translator. This preserves the combined schema/request **user** prompt
-and the `createRequestPrompt(request)` hook, including hooks that return structured content:
+and the `createRequestPrompt(request)` hook for string requests, including hooks that return structured content:
 
 ```ts
 const legacy = createJsonTranslator(model, validator, { promptLayout: "legacy" });
 // If your app overrode this hook in 0.2, the same function can still be used.
 legacy.createRequestPrompt = myExistingRequestPrompt;
 ```
+
+For multipart requests in legacy mode, opening and closing instructions are text parts
+in the same user message, not a string representation of its images. To customize them,
+set `getLegacyPromptParts()` to return `[openingText, closingText]` (including your
+schema and output instructions). This also frames ordinary string requests. If you
+replace `createRequestPrompt`, a direct multipart request returns an error before
+dispatch; migrate the hook to `getLegacyPromptParts` or pass a string with images in the preamble.
 
 `createProgramTranslator` accepts the same option. In the default layout an override of `createRequestPrompt` returns a migration error from `translate` before a model call;
 TypeChat neither ignores the override nor calls it to build a system message. To migrate, move just the trusted instructions into `createSystemPrompt()` and pass the context as a preamble.
