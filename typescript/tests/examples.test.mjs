@@ -145,20 +145,21 @@ test("healthData example: validated prior answer stays assistant context", async
     const firstAnswer = { message: "PAST_ANSWER" };
     const { model, calls } = recordingModel(firstAnswer, { message: "OK" });
     const translator = createHealthDataTranslator(model, schema, "HealthDataResponse", "APP_INSTRUCTIONS");
+    const next = [{ type: "text", text: "NEXT_REQUEST" }, { type: "image_url", image_url: { url: "https://adatum.com/photo.png" } }];
     try {
         assert.ok((await translator.translate("FIRST_REQUEST")).success);
-        assert.ok((await translator.translate("NEXT_REQUEST")).success);
+        assert.ok((await translator.translate(next)).success);
         assert.equal(calls.length, 2);
         for (const [system] of calls) {
             assert.equal(system.role, "system");
             assert.ok(system.content.includes(schema));
             assert.match(system.content, /APP_INSTRUCTIONS/);
-            assert.doesNotMatch(system.content, /PAST_ANSWER|FIRST_REQUEST|NEXT_REQUEST/);
+            assert.doesNotMatch(system.content, /PAST_ANSWER|FIRST_REQUEST|NEXT_REQUEST|photo\.png/);
         }
         assert.deepEqual(calls[0].slice(1), [{ role: "user", content: "FIRST_REQUEST" }]);
         assert.deepEqual(calls[1].slice(1), [
             { role: "assistant", content: JSON.stringify(firstAnswer, null, 2) },
-            { role: "user", content: "NEXT_REQUEST" }
+            { role: "user", content: next }
         ]);
     } finally {
         translator._translator.validator.close();

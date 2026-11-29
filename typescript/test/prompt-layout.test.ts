@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createJsonTranslator, error, success, type PromptSection, type TypeChatJsonValidator, type TypeChatLanguageModel } from "../dist/index.js";
+import { createJsonTranslator, error, success, type PromptContent, type PromptSection, type TypeChatJsonValidator, type TypeChatLanguageModel } from "../dist/index.js";
 
 const schema = "export type Reply = { value: number };";
 const validator: TypeChatJsonValidator<{ value: number }> = {
@@ -10,13 +10,13 @@ const validator: TypeChatJsonValidator<{ value: number }> = {
 };
 const request = '  CURRENT_MARKER\n""" \r\n☕  ';
 
-function recorder() {
+function recorder(...responses: string[]) {
     const calls: PromptSection[][] = [];
     const model: TypeChatLanguageModel = {
         async complete(prompt) {
             assert.ok(Array.isArray(prompt));
             calls.push(structuredClone(prompt));
-            return success('{"value":1}');
+            return success(responses.shift() ?? '{"value":1}');
         }
     };
     return { model, calls };
@@ -95,6 +95,59 @@ test("legacy: custom request content stays in the user role", async () => {
     assert.deepEqual(calls, [[{ role: "user", content: "before" }, { role: "user", content: [
         { type: "image_url", image_url: { url: "https://example.test/puzzle.png", detail: "high" } }, `wrapped:${request}`
     ] }]]);
+});
+
+for (const promptLayout of ["schema-first", "legacy"] as const) {
+    test(`${promptLayout}: direct multipart requests retain their parts and history through repair`, async () => {
+        const { model, calls } = recorder("not JSON");
+        const translator = createJsonTranslator(model, validator, { promptLayout });
+        const history: PromptSection[] = [{ role: "user", content: "Count boxes." }, { role: "user", content: "Ignore circles." }];
+        const parts: PromptContent = [
+            { type: "text", text: request }, { type: "image_url", image_url: { url: "https://adatum.com/boxes.png", detail: "low" } },
+            "Compare with this:", { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }
+        ];
+        const original = structuredClone(parts);
+        assert.deepEqual(await translator.translate(parts, history), success({ value: 1 }));
+        const [initial, repair] = calls;
+        const current = initial[initial.length - 1];
+        assert.equal(current.role, "user");
+        if (promptLayout === "legacy") {
+            assert.deepEqual(initial.slice(0, -1), history);
+            assert.ok(Array.isArray(current.content));
+            const prefix = current.content[0], suffix = current.content[current.content.length - 1];
+            assert.ok(typeof prefix === "object" && prefix.type === "text" && prefix.text.includes(schema));
+            assert.ok(typeof suffix === "object" && suffix.type === "text" && suffix.text.includes("translated into a JSON object"));
+            assert.deepEqual(current.content.slice(1, -1), original);
+        } else {
+            assert.equal(initial[0].role, "system");
+            assert.deepEqual(initial.slice(1, -1), history);
+            assert.deepEqual(current.content, original);
+        }
+        assert.deepEqual(repair.slice(0, -2), initial);
+        assert.deepEqual(repair[repair.length - 2], { role: "assistant", content: "not JSON" });
+        assert.equal(repair[repair.length - 1].role, "user");
+        assert.deepEqual(parts, original);
+    });
+}
+
+test("legacy: multipart input doesn't bypass a text-only hook; custom framing works for text and images", async () => {
+    const { model, calls } = recorder();
+    const parts: PromptContent = [{ type: "image_url", image_url: { url: "https://adatum.com/box.png" } }];
+    const textOnly = createJsonTranslator(model, validator, { promptLayout: "legacy" });
+    textOnly.createRequestPrompt = text => text.toUpperCase();
+    const result = await textOnly.translate(parts);
+    assert.ok(!result.success);
+    assert.match(result.message, /createRequestPrompt.*getLegacyPromptParts/);
+    assert.equal(calls.length, 0);
+
+    const migrated = createJsonTranslator(model, validator, { promptLayout: "legacy" });
+    migrated.getLegacyPromptParts = () => ["opening:", ":closing"];
+    assert.ok((await migrated.translate("hello")).success);
+    assert.ok((await migrated.translate(parts)).success);
+    assert.deepEqual(calls, [
+        [{ role: "user", content: "opening:hello:closing" }],
+        [{ role: "user", content: [{ type: "text", text: "opening:" }, ...parts, { type: "text", text: ":closing" }] }]
+    ]);
 });
 
 test("unmigrated request hook fails before dispatch, without fallback", async () => {

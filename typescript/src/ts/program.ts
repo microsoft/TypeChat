@@ -225,7 +225,10 @@ export function createProgramTranslator(model: TypeChatLanguageModel, schema: st
         `\`\`\`\n${validator.getSchemaText()}\n\`\`\`\n` +
         `Return only a JSON object of type Program with 2 spaces of indentation and no properties with the value undefined.`;
     if (options?.promptLayout === "legacy") {
-        translator.createRequestPrompt = createRequestPrompt;
+        translator.getLegacyPromptParts = () => [
+            describeProgram() + `\`\`\`\n${validator.getSchemaText()}\`\`\`\nThe following is a user request:\n"""\n`,
+            `\n"""\nThe following is the user request translated into a JSON program object with 2 spaces of indentation and no properties with the value undefined:\n`
+        ];
     }
     translator.createRepairPrompt = createRepairPrompt;
     return translator;
@@ -234,14 +237,6 @@ export function createProgramTranslator(model: TypeChatLanguageModel, schema: st
         return `You are a service that translates user requests into programs represented as JSON using the following TypeScript definitions:\n` +
             `\`\`\`\n${programSchemaText}\`\`\`\n` +
             `The programs can call functions from the API defined in the following TypeScript definitions:\n`;
-    }
-
-    function createRequestPrompt(request: string) {
-        return describeProgram() +
-            `\`\`\`\n${validator.getSchemaText()}\`\`\`\n` +
-            `The following is a user request:\n` +
-            `"""\n${request}\n"""\n` +
-            `The following is the user request translated into a JSON program object with 2 spaces of indentation and no properties with the value undefined:\n`;
     }
 
     function createRepairPrompt(validationError: string) {

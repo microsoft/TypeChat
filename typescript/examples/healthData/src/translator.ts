@@ -1,4 +1,4 @@
-import { PromptSection, Result, TypeChatLanguageModel, createJsonTranslator, TypeChatJsonTranslator } from "typechat";
+import { PromptContent, PromptSection, Result, TypeChatLanguageModel, createJsonTranslator, TypeChatJsonTranslator } from "typechat";
 import { createTypeScriptJsonValidator } from "typechat/ts";
 
 export interface TranslatorWithHistory<T extends object> {
@@ -6,7 +6,7 @@ export interface TranslatorWithHistory<T extends object> {
     _maxPromptLength: number;
     _additionalAgentInstructions: string;
     _translator: TypeChatJsonTranslator<T>;
-    translate(request: string): Promise<Result<T>>;
+    translate(request: PromptContent): Promise<Result<T>>;
 }
 
 export function createHealthDataTranslator<T extends object>(model: TypeChatLanguageModel, schema: string, typename: string, additionalAgentInstructions: string): TranslatorWithHistory<T> {
@@ -34,7 +34,7 @@ export function createHealthDataTranslator<T extends object>(model: TypeChatLang
 
     return customtranslator;
 
-    async function translate(request: string): Promise<Result<T>> {
+    async function translate(request: PromptContent): Promise<Result<T>> {
         const response = await _translator.translate(request, _chatHistory);
         if (response.success) {
             _chatHistory.push({ role: "assistant", content: JSON.stringify(response.data, undefined, 2) });

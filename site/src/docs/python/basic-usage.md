@@ -112,7 +112,7 @@ pass them in.
 Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get
 a model of the appropriate type.
 
-#### Using a bearer-token provider
+<h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
 
 For keyless Azure OpenAI authentication, pass `api_key=None` and an existing
 token provider directly. `TokenProvider` is a callable returning either a token
@@ -164,7 +164,7 @@ Existing API-key calls, positional arguments, environment-variable handling,
 and legacy headers are unchanged. In particular, setting
 `AZURE_OPENAI_API_KEY=identity` does not activate a credential provider.
 
-#### Reusing an already configured client
+<h4 id="reusing-an-already-configured-client">Reusing an already configured client</h4>
 
 If your application already has an `AsyncOpenAI`, `AsyncAzureOpenAI`, or
 compatible asynchronous Chat Completions client, adapt that instance directly:
@@ -194,7 +194,7 @@ API instead, select it explicitly as shown below.
 Pass either model to `TypeChatJsonTranslator` as usual. Schema generation,
 validation, and repair behavior remain unchanged.
 
-#### Using the Responses API
+<h4 id="using-the-responses-api">Using the Responses API</h4>
 
 For new text and image integrations, select Responses explicitly with
 `use_responses_api=True`. All existing calls still default to Chat Completions;
@@ -365,7 +365,7 @@ import typechat
 model = typechat.create_language_model(os.environ)
 ```
 
-## Text and image prompts
+<h2 id="text-and-image-prompts">Text and image prompts</h2>
 
 The HTTP models and configured-client adapters accept image references alongside
 text in both Chat Completions and explicitly selected Responses mode. Use
@@ -451,13 +451,20 @@ becomes `input_image` with the original reference in a flat
 `image_url` field. Supplied `detail` moves alongside it; omitted detail remains
 omitted. Images are never flattened into text, including during translator repair.
 
-The translator's current request remains a string, and ordinary `translate(str)`
-calls need no changes. Preamble messages remain before the combined schema/request
-message; validation and repair keep the original context and append rejected
-assistant text followed by user diagnostics. This does not adopt the alternative
-prompt layout proposed in [#241](https://github.com/microsoft/TypeChat/pull/241).
-Model completions remain text-only, and schema generation and strict result
-validation are unchanged.
+The current request can be a string or an ordered list of text and image parts:
+
+```py
+result = await translator.translate([
+    {"type": "text", "text": "Describe this image."},
+    {"type": "image_url", "image_url": {"url": "https://adatum.com/photo.png"}},
+])
+```
+
+The list is **one user message**. For several messages, pass earlier ones as
+role-tagged sections in `prompt_preamble`, not as parts of the current request.
+Both [prompt layouts](#prompt-layout-and-migration) preserve images in either
+position, including during repair. Model completions remain text-only; schema
+generation and strict result validation are unchanged.
 
 Supply a provider/model that supports images and follow its supported file formats
 (for example PNG, JPEG, or WebP), accessible-URL requirements, image-count limits,
@@ -589,11 +596,65 @@ translator = TypeChatJsonTranslator(model, validator, sentiment.Sentiment)
 When we are ready to translate a user request, we can call the `translate`
 method.
 
-```ts
-translator.translate("Hello world! 🙂");
+```py
+result = await translator.translate("Hello world! 🙂")
 ```
 
-We'll come back to this.
+<h3 id="prompt-layout-and-migration">Prompt layout and migration</h3>
+
+In Python 0.3 the translator builds a `system` message with the application
+schema, translation instructions, and JSON formatting rules. It then passes
+through any `prompt_preamble` and sends the current request **once, unchanged**
+as a `user` message. For example:
+
+```py
+from typechat import PromptSection
+
+history: list[PromptSection] = [
+    {"role": "user", "content": "I liked it."},
+    {"role": "assistant", "content": '{"sentiment": "positive"}'},
+]
+result = await translator.translate("Actually, I didn't like it.", prompt_preamble=history)
+```
+
+The roles here are `system`, `user`, `assistant`, `user`. History is
+application-managed; omitting it starts an independent request. A nonempty
+string preamble becomes one `user` message. Message lists retain their roles,
+order, and content. Only label application-owned instructions as `system`;
+the translator does not relabel or sanitize a caller's role assignments.
+
+**Existing custom prompts:** To retain the old layout (preamble, then one
+combined schema/request `user` message), select it explicitly:
+
+```py
+translator = TypeChatJsonTranslator(model, validator, sentiment.Sentiment, use_legacy_prompt=True)
+```
+
+For strings, the keyword-only option also preserves subclasses' `_create_request_prompt(self, intent)`.
+For multipart requests, legacy mode wraps the original parts with opening and
+closing text parts in the same `user` message. To customize those strings,
+override `_get_legacy_prompt_parts(self) -> tuple[str, str]`. A subclass with
+only the old text hook must either provide this framing or keep passing a
+string request with images in the preamble. It is never handed a stringified image.
+To migrate a subclass, override `_create_system_prompt(self) -> str` instead.
+It runs once per turn and takes no request or history. For example, return
+`super()._create_system_prompt() + "\nUse the application's approved category names."`.
+Keep user data and previous replies out of this hook. A subclass can implement
+both hooks to support both layouts. Overriding only the old hook on the default
+layout raises a `ValueError` before the model is called; its text is never promoted
+to `system` or silently discarded.
+
+Both layouts validate the same way. A repair keeps the original messages and
+appends the **raw** rejected `assistant` reply and a `user` diagnostic (customizable
+with `_create_repair_prompt(self, validation_error)`). The default limit is one
+repair. A final `Failure` may retain a rejected parsed value and the latest
+response text, even if the latter could not be parsed.
+
+Model adapters must preserve the roles they receive or report an unsupported
+prompt. A provider without system-message support needs explicit legacy mode;
+there is no automatic fallback that flattens history. Role separation is not a
+guarantee of correct answers, resistance to prompt injection, or authorization
+to act on a validated result.
 
 ## Creating a "REPL"
 

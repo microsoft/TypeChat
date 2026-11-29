@@ -142,7 +142,7 @@ type ClientMessage =
     | { role: "assistant"; content: string | TextPromptContent[] };
 
 type ClientResponseContent =
-    | { type: "input_text"; text: string }
+    | { type: "input_text" | "output_text"; text: string }
     | { type: "input_image"; image_url: string; detail: NonNullable<ImageUrl["detail"]> };
 
 /** Structural contract for a caller-owned asynchronous Chat Completions client. */
@@ -304,15 +304,9 @@ export function createOpenAILanguageModelFromClient(client: ChatCompletionClient
         }
         return {
             async complete(prompt) {
-                const messages = clientMessages(prompt);
+                const messages = normalizeMessages(prompt);
                 if (!messages.success) return messages;
-                const input = typeof prompt === "string" ? prompt : messages.data.map(message => ({
-                    role: message.role,
-                    content: typeof message.content === "string" ? message.content :
-                        message.content.map((part): ClientResponseContent => part.type === "text" ?
-                            { type: "input_text", text: part.text } :
-                            { type: "input_image", image_url: part.image_url.url, detail: part.image_url.detail ?? "auto" })
-                }));
+                const input = typeof prompt === "string" ? prompt : responsesMessages(messages.data);
                 return finish(await client.responses.create({ model, input, temperature: 0, stream: false }));
             }
         };
@@ -322,7 +316,7 @@ export function createOpenAILanguageModelFromClient(client: ChatCompletionClient
     }
     return {
         async complete(prompt) {
-            const messages = clientMessages(prompt);
+            const messages = normalizeMessages(prompt);
             if (!messages.success) return messages;
             return finish(await client.chat.completions.create({
                 model, messages: messages.data, temperature: 0, n: 1, stream: false
@@ -343,10 +337,28 @@ function validateAuthentication(apiKey: string | undefined, provider: TokenProvi
     }
 }
 
-function clientMessages(prompt: string | PromptSection[]): Result<ClientMessage[]> {
-    const sections: PromptSection[] = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
+function responsesMessages(messages: ClientMessage[]) {
+    return messages.map(({ role, content }) => ({
+        role,
+        content: typeof content === "string" ? content :
+            content.map((part): ClientResponseContent => part.type === "text" ?
+                { type: role === "assistant" ? "output_text" : "input_text", text: part.text } :
+                { type: "input_image", image_url: part.image_url.url, detail: part.image_url.detail ?? "auto" })
+    }));
+}
+
+function normalizeMessages(prompt: unknown): Result<ClientMessage[]> {
+    const sections = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
+    if (!Array.isArray(sections)) {
+        return error("Prompt must be a string or an array of prompt sections.");
+    }
     const messages: ClientMessage[] = [];
-    for (const { role, content } of sections) {
+    for (const section of sections) {
+        const fields = record(section);
+        if (!fields) {
+            return error("Prompt section must be an object with a role and content.");
+        }
+        const { role, content } = fields;
         if (role !== "user" && role !== "system" && role !== "assistant") {
             return error("Unsupported prompt role.");
         }
@@ -419,6 +431,11 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
     async function complete(prompt: string | PromptSection[]) {
         const responses: TypeChatResponseMetadata[] = [];
         const finish = (result: Result<string>) => withResponseMetadata(result, responses);
+        const messages = normalizeMessages(prompt);
+        if (!messages.success) return finish(messages);
+        const payload = responsesApi ?
+            { input: typeof prompt === "string" ? prompt : responsesMessages(messages.data) } :
+            { messages: messages.data, n: 1 };
         dispatcherPromise ??= resolveProxyDispatcher(proxy);
         let dispatcher: RequestInit["dispatcher"];
         try {
@@ -431,20 +448,10 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
         const retryPauseMs = model.retryPauseMs ?? 1000;
         const timeoutMs = model.timeoutMs ?? defaultTimeoutMs;
         const maxResponseBytes = model.maxResponseBytes ?? defaultMaxResponseBytes;
-        const messages = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
         while (true) {
             const options: RequestInit = {
                 method: "POST",
-                body: JSON.stringify(responsesApi ? {
-                    ...defaultParams,
-                    input: prompt,
-                    temperature: 0
-                } : {
-                    ...defaultParams,
-                    messages,
-                    temperature: 0,
-                    n: 1
-                }),
+                body: JSON.stringify({ ...defaultParams, ...payload, temperature: 0 }),
                 headers: {
                     "content-type": "application/json",
                     ...headers

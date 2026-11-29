@@ -67,13 +67,16 @@ JavaScript and declarations in `dist/esm`.
 
 `createJsonTranslator` sends the schema and JSON output instructions as a system message,
 then caller-supplied context in its original roles and order, then the exact request as a user message.
-Extend `translator.createSystemPrompt()` with application-owned instructions only; pass history or image
-parts as the second argument to `translate`, not as part of the system message. `typechat/ts`'s
+The request can be a string or an ordered array of text and image parts. Each array is one user
+message; pass additional messages as the second argument to `translate`. Neither images nor history
+belong in `translator.createSystemPrompt()`. `typechat/ts`'s
 `createProgramTranslator` describes both the JSON Program to return and the API it may call.
 
 To keep the 0.2 layout or an existing `createRequestPrompt(request)` override, explicitly pass
-`{ promptLayout: "legacy" }` as the factory's third argument. Without that option a request-hook
-override produces a migration error before dispatch. Validation, repair, and model retry settings
+`{ promptLayout: "legacy" }` as the factory's third argument. Legacy string prompts are unchanged;
+multipart requests keep the original parts between two text parts in the same user message.
+To customize both kinds, implement `getLegacyPromptParts()` instead of replacing the string-only
+`createRequestPrompt`. Validation, repair, and model retry settings
 are independent of layout. See the [TypeScript usage and migration examples](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/).
 
 ### Running the tests

@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import type { PromptSection } from "../dist/index.js";
+import type { PromptContent, PromptSection } from "../dist/index.js";
 import {
     createModuleTextFromProgram,
     createProgramTranslator,
@@ -161,6 +161,30 @@ describe("createProgramTranslator", () => {
         }, apiSchema, { promptLayout: "legacy" });
         try {
             assert.ok((await translator.translate("add one and two")).success);
+        } finally {
+            (translator.validator as TypeScriptJsonValidator<Program>).close();
+        }
+    });
+
+    it("legacy multipart program prompt wraps images with the Program and API instructions", async () => {
+        const parts: PromptContent = [{ type: "image_url", image_url: { url: "https://adatum.com/sum.png" } }];
+        const translator = createProgramTranslator({
+            async complete(prompt) {
+                assert.ok(Array.isArray(prompt));
+                assert.deepEqual(prompt.map(section => section.role), ["user"]);
+                const content = prompt[0].content;
+                assert.ok(Array.isArray(content));
+                const prefix = content[0], suffix = content[content.length - 1];
+                assert.ok(typeof prefix === "object" && prefix.type === "text");
+                assert.match(prefix.text, /export type Program =/);
+                assert.ok(prefix.text.includes(apiSchema));
+                assert.deepEqual(content.slice(1, -1), parts);
+                assert.ok(typeof suffix === "object" && suffix.type === "text" && suffix.text.includes("JSON program object"));
+                return { success: true, data: '{"@steps":[]}' };
+            }
+        }, apiSchema, { promptLayout: "legacy" });
+        try {
+            assert.ok((await translator.translate(parts)).success);
         } finally {
             (translator.validator as TypeScriptJsonValidator<Program>).close();
         }

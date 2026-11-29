@@ -799,6 +799,29 @@ class _Value:
 
 
 @pytest.mark.parametrize("use_client", [False, True])
+@pytest.mark.parametrize("legacy", [False, True], ids=["schema-first", "legacy"])
+def test_direct_image_request_uses_responses_wire_parts(use_client: bool, legacy: bool, mock_client: MockClient):
+    model, requests = _model([_response('{"value":"ok"}')], use_client, mock_client)
+    translator = typechat.TypeChatJsonTranslator(model, typechat.TypeChatValidator(_Value), _Value, use_legacy_prompt=legacy)
+    sections, wire = _image_prompts(detail="low")
+    parts = sections[1]["content"]
+
+    async def run() -> None:
+        async with _open_model(model):
+            assert await translator.translate(parts) == typechat.Success(_Value("ok"))
+
+    asyncio.run(run())
+    messages = requests[0]["input"]
+    assert [message["role"] for message in messages] == (["user"] if legacy else ["system", "user"])
+    content = messages[-1]["content"]
+    assert isinstance(content, list)
+    if legacy:
+        assert content[0]["type"] == content[-1]["type"] == "input_text"
+        content = content[1:-1]
+    assert content == wire[1]["content"]
+
+
+@pytest.mark.parametrize("use_client", [False, True])
 @pytest.mark.parametrize("with_images", [False, True])
 def test_translator_accepts_valid_responses_without_repair(
     use_client: bool, with_images: bool, mock_client: MockClient,
@@ -814,7 +837,9 @@ def test_translator_accepts_valid_responses_without_repair(
 
     assert asyncio.run(run()) == typechat.Success(_Value("validated"))
     assert len(requests) == 1
-    assert requests[0]["input"][:-1] == expected
+    assert requests[0]["input"][0]["role"] == "system"
+    assert requests[0]["input"][1:-1] == expected
+    assert requests[0]["input"][-1] == {"role": "user", "content": "get value"}
     assert preamble == original
 
 
@@ -838,8 +863,9 @@ def test_translator_validates_and_repairs_responses_without_changing_mode(
 
     asyncio.run(run())
     assert len(requests) == 2
-    assert requests[0]["input"][:-1] == expected
-    assert requests[0]["input"][-1]["role"] == "user"
+    assert requests[0]["input"][0]["role"] == "system"
+    assert requests[0]["input"][1:-1] == expected
+    assert requests[0]["input"][-1] == {"role": "user", "content": "get value"}
     assert requests[1]["input"][:-2] == requests[0]["input"]
     assert requests[1]["input"][-2] == {"role": "assistant", "content": initial}
     assert requests[1]["input"][-1]["role"] == "user"
@@ -865,7 +891,7 @@ def test_translator_preserves_final_failure_values_and_one_repair_default(
     assert result.has_value and result.value == {"value": 123}
     assert result.response_text == "not JSON"
     assert len(requests) == 2
-    assert all(request["input"][:len(expected)] == expected for request in requests)
+    assert all(request["input"][1:1 + len(expected)] == expected for request in requests)
     assert preamble == original
 
 
@@ -889,7 +915,7 @@ def test_model_output_failure_stops_translation_without_an_additional_repair(
     result = asyncio.run(run())
     assert isinstance(result, typechat.Failure)
     assert len(requests) == (2 if after_repair else 1)
-    assert all(request["input"][:len(expected)] == expected for request in requests)
+    assert all(request["input"][1:1 + len(expected)] == expected for request in requests)
     assert preamble == original
     if after_repair:
         assert result.has_value and result.value == {"value": 123}
@@ -917,7 +943,7 @@ def test_responses_rejects_malformed_image_preambles_without_repair(
 
     result = asyncio.run(run())
     assert isinstance(result, typechat.Failure)
-    assert "section 0, part 0" in result.message
+    assert "section 1, part 0" in result.message
     assert not result.has_value and result.response_text is None
     assert requests == []
     provider.assert_not_called()
