@@ -112,7 +112,7 @@ pass them in.
 Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get
 a model of the appropriate type.
 
-#### Using a bearer-token provider
+<h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
 
 For keyless Azure OpenAI authentication, pass `api_key=None` and an existing
 token provider directly. `TokenProvider` is a callable returning either a token
@@ -164,7 +164,7 @@ Existing API-key calls, positional arguments, environment-variable handling,
 and legacy headers are unchanged. In particular, setting
 `AZURE_OPENAI_API_KEY=identity` does not activate a credential provider.
 
-#### Reusing an already configured client
+<h4 id="reusing-an-already-configured-client">Reusing an already configured client</h4>
 
 If your application already has an `AsyncOpenAI`, `AsyncAzureOpenAI`, or
 compatible asynchronous Chat Completions client, adapt that instance directly:
@@ -194,7 +194,7 @@ API instead, select it explicitly as shown below.
 Pass either model to `TypeChatJsonTranslator` as usual. Schema generation,
 validation, and repair behavior remain unchanged.
 
-#### Using the Responses API
+<h4 id="using-the-responses-api">Using the Responses API</h4>
 
 For new text and image integrations, select Responses explicitly with
 `use_responses_api=True`. All existing calls still default to Chat Completions;
@@ -365,7 +365,7 @@ import typechat
 model = typechat.create_language_model(os.environ)
 ```
 
-## Text and image prompts
+<h2 id="text-and-image-prompts">Text and image prompts</h2>
 
 The HTTP models and configured-client adapters accept image references alongside
 text in both Chat Completions and explicitly selected Responses mode. Use
@@ -600,7 +600,7 @@ method.
 result = await translator.translate("Hello world! 🙂")
 ```
 
-### Prompt layout and migration
+<h3 id="prompt-layout-and-migration">Prompt layout and migration</h3>
 
 In Python 0.3 the translator builds a `system` message with the application
 schema, translation instructions, and JSON formatting rules. It then passes

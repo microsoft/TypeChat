@@ -33,8 +33,8 @@ pip install typechat
 ```
 
 To use TypeChat in an existing backend without an interactive chat loop, follow the
-[non-interactive Python quickstart](../site/src/docs/python/non-interactive.md).
-It includes a [standalone sentiment example](./examples/sentiment/non_interactive.py) and an async function you can call from application code.
+[non-interactive Python quickstart](https://microsoft.github.io/TypeChat/docs/python/non-interactive/).
+It includes a [standalone sentiment example](https://github.com/microsoft/TypeChat/blob/main/python/examples/sentiment/non_interactive.py) and an async function you can call from application code.
 
 You can also develop TypeChat from source, which needs [Python >=3.11](https://www.python.org/downloads/),
 [hatch](https://hatch.pypa.io/1.6/install/), and [Node.js >=24.22.1](https://nodejs.org/en/download):
@@ -69,8 +69,9 @@ overrides for string requests in the **user** role. For custom multipart legacy
 requests, return the text before and after the request from `_get_legacy_prompt_parts(self)`.
 For the new default, customize
 `_create_system_prompt(self)` with application-owned instructions only. See the
-[migration guide](../site/src/docs/python/basic-usage.md#prompt-layout-and-migration)
-and the [math](./examples/math/program.py) and [health-data](./examples/healthData/translator.py) examples.
+[migration guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#prompt-layout-and-migration)
+and the [math](https://github.com/microsoft/TypeChat/blob/main/python/examples/math/program.py)
+and [health-data](https://github.com/microsoft/TypeChat/blob/main/python/examples/healthData/translator.py) examples.
 
 ## Reusing model authentication
 
@@ -82,8 +83,8 @@ already has a configured asynchronous OpenAI or Azure OpenAI client, use
 Both paths reuse authentication supplied by your application without adding SDK
 dependencies to TypeChat or requiring TypeChat-specific environment-variable names.
 Existing API-key and environment-based calls are unchanged. See the
-[token-provider example](../site/src/docs/python/basic-usage.md#using-a-bearer-token-provider)
-and [configured-client example](../site/src/docs/python/basic-usage.md#reusing-an-already-configured-client)
+[token-provider example](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#using-a-bearer-token-provider)
+and [configured-client example](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#reusing-an-already-configured-client)
 for ownership, retry, and error behavior.
 
 ## Using the Responses API
@@ -99,8 +100,8 @@ Existing calls still use Chat Completions. Endpoint paths do not select an API,
 and automatic Responses-to-Chat fallback is deferred. Both APIs preserve
 TypeChat's schema validation and bounded repair.
 
-See the [Responses API guide](../site/src/docs/python/basic-usage.md#using-the-responses-api)
-and [minimal HTTP/client example](./examples/responses/demo.py).
+See the [Responses API guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#using-the-responses-api)
+and [minimal HTTP/client example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py).
 
 All four model factories accept a keyword-only `temperature` option. It defaults
 to `0.0` for Chat Completions, preserving existing behavior. In Chat Completions
@@ -181,7 +182,7 @@ TypeChat only forwards image references: it does not fetch, decode, resize, or
 validate image contents. Supported formats (such as PNG, JPEG, or WebP), URL
 accessibility, image counts, detail support, and size/resolution limits depend on
 your provider and model. No image-processing or provider SDK dependency is added.
-See [text and image usage](../site/src/docs/python/basic-usage.md#text-and-image-prompts)
+See [text and image usage](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#text-and-image-prompts)
 for the complete prompt type definitions and limitations.
 ## Documenting schema fields
 
