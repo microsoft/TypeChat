@@ -1,8 +1,10 @@
 import asyncio
 import json
+import math
 import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
+from enum import Enum
 from inspect import isawaitable
 from types import TracebackType
 from typing_extensions import (
@@ -123,6 +125,20 @@ def _responses_input(prompt: list[PromptSection]) -> list[_ResponsesPromptSectio
     return messages
 
 TokenProvider = Callable[[], str | Awaitable[str]]
+
+class _DefaultTemperature(Enum):
+    DEFAULT = 0
+
+def _resolve_temperature(
+    temperature: object, use_responses_api: bool,
+) -> float | None:
+    if isinstance(temperature, _DefaultTemperature):
+        return None if use_responses_api else 0.0
+    if temperature is not None and (
+        isinstance(temperature, bool) or not isinstance(temperature, (int, float)) or not math.isfinite(temperature)
+    ):
+        raise ValueError("Temperature must be a finite number or None.")
+    return temperature
 
 class TypeChatLanguageModel(Protocol):
     async def complete(self, prompt: str | list[PromptSection]) -> Result[str]:
@@ -250,19 +266,23 @@ class _ClientLanguageModel(TypeChatLanguageModel):
 class _ResponsesClientLanguageModel(TypeChatLanguageModel):
     _client: ResponsesClient
     _model: str
+    _temperature: float | None
 
-    def __init__(self, client: ResponsesClient, model: str):
+    def __init__(self, client: ResponsesClient, model: str, temperature: float | None):
         super().__init__()
         self._client = client
         self._model = model
+        self._temperature = temperature
 
     @override
     async def complete(self, prompt: str | list[PromptSection]) -> Result[str]:
         normalized = _normalize_prompt(prompt)
         if isinstance(normalized, Failure):
             return normalized
+        temperature_options = {"temperature": self._temperature} if self._temperature is not None else {}
         response = await self._client.responses.create(
             model=self._model, input=_responses_input(normalized.value), stream=False,
+            **temperature_options,
         )
         return _responses_completion_result(response)
 
@@ -271,7 +291,7 @@ def create_openai_language_model_from_client(
     model: str,
     *,
     use_responses_api: bool = False,
-    temperature: float | None = 0.0,
+    temperature: float | None | _DefaultTemperature = _DefaultTemperature.DEFAULT,
 ) -> TypeChatLanguageModel:
     """
     Adapts an already configured asynchronous OpenAI-compatible client.
@@ -280,18 +300,19 @@ def create_openai_language_model_from_client(
     Exceptions raised by the client propagate unchanged. The caller supplies the model name,
     or the deployment name for Azure OpenAI. Set use_responses_api=True to call responses.create
     instead of chat.completions.create. Only the selected API member is required.
-    Chat Completions temperature defaults to 0.0; pass None to omit it.
-    Responses requests omit temperature regardless of this option.
+    Temperature defaults to 0.0 for Chat Completions and is omitted for Responses.
+    Pass a finite number to send it with either API, or None to omit it.
     """
     if not model.strip():
         raise ValueError("The client model or deployment name must not be empty.")
+    resolved_temperature = _resolve_temperature(temperature, use_responses_api)
     if use_responses_api:
         if not callable(_response_field(_response_field(client, "responses"), "create")):
             raise ValueError("The configured client must provide responses.create.")
-        return _ResponsesClientLanguageModel(cast(ResponsesClient, client), model)
+        return _ResponsesClientLanguageModel(cast(ResponsesClient, client), model, resolved_temperature)
     if not callable(_response_field(_response_field(_response_field(client, "chat"), "completions"), "create")):
         raise ValueError("The configured client must provide chat.completions.create.")
-    return _ClientLanguageModel(cast(ChatCompletionClient, client), model, temperature)
+    return _ClientLanguageModel(cast(ChatCompletionClient, client), model, resolved_temperature)
 
 _TRANSIENT_ERROR_CODES = [
     429,
@@ -338,7 +359,7 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
         *,
         token_provider: TokenProvider | None = None,
         use_responses_api: bool = False,
-        temperature: float | None = 0.0,
+        temperature: float | None | _DefaultTemperature = _DefaultTemperature.DEFAULT,
     ):
         super().__init__()
         if use_responses_api:
@@ -356,7 +377,7 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
         self.default_params = default_params
         self._token_provider = token_provider
         self._use_responses_api = use_responses_api
-        self.temperature = temperature
+        self.temperature = _resolve_temperature(temperature, use_responses_api)
         self._async_client = httpx.AsyncClient()
 
     @override
@@ -376,11 +397,11 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
             body = {
                 **self.default_params,
                 "messages": normalized.value,
-                "temperature": self.temperature,
                 "n": 1,
             }
-            if self.temperature is None:
-                del body["temperature"]
+        body["temperature"] = self.temperature
+        if self.temperature is None:
+            del body["temperature"]
         retry_count = 0
         while True:
             try:
@@ -479,7 +500,7 @@ def create_language_model(
     *,
     use_responses_api: bool = False,
     model: str | None = None,
-    temperature: float | None = 0.0,
+    temperature: float | None | _DefaultTemperature = _DefaultTemperature.DEFAULT,
 ) -> HttpxLanguageModel:
     """
     Creates a language model encapsulation of an OpenAI or Azure OpenAI REST API endpoint
@@ -500,8 +521,8 @@ def create_language_model(
         use_responses_api: Use Responses instead of Chat Completions. Requires a complete endpoint.
         model: An optional explicit model or Azure deployment name. Required for Azure Responses;
             otherwise OpenAI uses OPENAI_MODEL and legacy Azure requests omit the model.
-        temperature: Chat Completions sampling temperature, defaulting to 0.0. None omits it.
-            Responses requests always omit this parameter.
+        temperature: Sampling temperature. Defaults to 0.0 for Chat Completions and omission for Responses.
+            A finite number is sent with either API; None omits the parameter.
     """
     
     def required_var(name: str) -> str:
@@ -535,7 +556,7 @@ def create_openai_language_model(
     org: str = "",
     *,
     use_responses_api: bool = False,
-    temperature: float | None = 0.0,
+    temperature: float | None | _DefaultTemperature = _DefaultTemperature.DEFAULT,
 ) -> HttpxLanguageModel:
     """
     Creates a language model encapsulation of an OpenAI REST API endpoint.
@@ -547,8 +568,8 @@ def create_openai_language_model(
             otherwise defaults to https://api.openai.com/v1/chat/completions.
         org: The OpenAI organization.
         use_responses_api: Use Responses instead of Chat Completions, without endpoint inference or fallback.
-        temperature: Chat Completions sampling temperature, defaulting to 0.0. None omits it.
-            Responses requests always omit this parameter.
+        temperature: Sampling temperature. Defaults to 0.0 for Chat Completions and omission for Responses.
+            A finite number is sent with either API; None omits the parameter.
     """
     if endpoint is None:
         if use_responses_api:
@@ -573,7 +594,7 @@ def create_azure_openai_language_model(
     token_provider: TokenProvider | None = None,
     use_responses_api: bool = False,
     model: str | None = None,
-    temperature: float | None = 0.0,
+    temperature: float | None | _DefaultTemperature = _DefaultTemperature.DEFAULT,
 ) -> HttpxLanguageModel:
     """
     Creates a language model encapsulation of an Azure OpenAI REST API endpoint.
@@ -585,8 +606,8 @@ def create_azure_openai_language_model(
             Invoked for each request attempt; the provider is responsible for caching and renewal.
         use_responses_api: Use Responses instead of Chat Completions, without endpoint inference or fallback.
         model: The model or deployment name. Required in Responses mode; omitted from legacy Azure bodies.
-        temperature: Chat Completions sampling temperature, defaulting to 0.0. None omits it.
-            Responses requests always omit this parameter.
+        temperature: Sampling temperature. Defaults to 0.0 for Chat Completions and omission for Responses.
+            A finite number is sent with either API; None omits the parameter.
     """
     default_params = {"model": model} if model is not None else {}
     if token_provider is not None:
