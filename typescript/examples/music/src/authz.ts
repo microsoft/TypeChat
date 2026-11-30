@@ -2,6 +2,7 @@ import open from "open";
 import chalk from "chalk";
 import express from "express";
 import dotenv from "dotenv";
+import { readFileSync } from "fs";
 import path from "path";
 
 dotenv.config({ path: path.join(__dirname, "../../../.env") });
@@ -30,19 +31,20 @@ const scope = [
 
 const baseClientId = process.env.SPOTIFY_APP_CLI;
 const defaultPort = process.env.SPOTIFY_APP_PORT;
+const loopbackHost = "127.0.0.1";
 export class Authzor {
     url: string;
     app: express.Express;
     handler: AuthzHandler;
     server: AuthzServer;
-    private redirectCount = 0;
+    private callbackHtml?: string;
 
     constructor(
         public port = defaultPort,
         public showDialog = false,
         public clientId = baseClientId
     ) {
-        const redirectUri = "http://localhost:" + port + "/callback";
+        const redirectUri = `http://${loopbackHost}:${port}/callback`;
 
         this.url =
             "https://accounts.spotify.com/authorize" +
@@ -59,36 +61,42 @@ export class Authzor {
         this.app = express();
 
         this.app.get("/callback", (req, res) => {
-            if (req.query.error) {
-                console.log(
-                    chalk.red("Something went wrong. Error: "),
-                    req.query.error
-                );
-            } else {
-                // update this when implementing re-auth on token expire
-                if (this.redirectCount === 0) {
-                    res.sendFile(__dirname + "/callback.html");
-                    this.redirectCount++;
-                }
+            res.set("Cache-Control", "no-store");
+            const html = this.callbackHtml;
+            if (html === undefined) {
+                res.status(410).send("This Spotify login callback has already been used.");
+                return;
             }
+            this.callbackHtml = undefined;
+            if (req.query.error !== undefined) {
+                res.status(400).send("Spotify authorization failed. You can close this window.");
+                this.finish(undefined);
+                return;
+            }
+            res.type("html").send(html);
         });
 
         this.app.get("/token", (req, res) => {
-            res.sendStatus(200);
-            const token = req.query.access_token as string;
-            if (token) {
-                if (this.handler) {
-                    this.handler(token);
-                }
+            const token = req.query.access_token;
+            if (typeof token !== "string" || !token) {
+                res.status(400).send("Missing Spotify access token.");
+                this.finish(undefined);
+                return;
             }
-            this.close();
+            res.sendStatus(200);
+            this.finish(token);
         });
     }
 
     authorize(connect: boolean, handler: AuthzHandlerFn) {
-        if (baseClientId && connect) {
+        if (this.clientId && connect) {
+            const port = Number(this.port);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) {
+                throw new Error("Set SPOTIFY_APP_PORT to a TCP port between 1 and 65535.");
+            }
+            this.callbackHtml = readFileSync(path.join(__dirname, "callback.html"), "utf8");
             this.handler = handler;
-            this.server = this.app.listen(this.port, () => {
+            this.server = this.app.listen(port, loopbackHost, () => {
                 if (this.showDialog) {
                     console.log(
                         chalk.blue(
@@ -101,6 +109,13 @@ export class Authzor {
         } else {
             handler(undefined);
         }
+    }
+
+    private finish(token: string | undefined) {
+        const handler = this.handler;
+        this.handler = undefined;
+        this.close();
+        handler?.(token);
     }
 
     close() {

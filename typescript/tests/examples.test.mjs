@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { once } from "node:events";
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -58,6 +60,71 @@ function compileExample(file) {
         compilerOptions: { module: ts.ModuleKind.CommonJS, esModuleInterop: true },
     }).outputText;
 }
+
+async function startMusicLogin(t) {
+    const file = join(examplesDir, "music", "src", "authz.ts");
+    const dir = mkdtempSync(join(tmpdir(), "typechat-music-login-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const page = join(dir, "callback.html");
+    copyFileSync(join(dirname(file), "callback.html"), page);
+    const html = readFileSync(page, "utf8");
+
+    const open = t.mock.fn();
+    const require = createRequire(file);
+    const exports = {};
+    compileFunction(compileExample(file), ["require", "exports", "__dirname"], { filename: file })(
+        name => name === "open" ? open : name === "dotenv" ? { config() {} } : require(name), exports, dir
+    );
+    const auth = new exports.Authzor("4321", false, "test-client");
+    const listen = auth.app.listen.bind(auth.app);
+    // Let the OS choose a free port, but exercise the example's actual bind address.
+    t.mock.method(auth.app, "listen", (port, ...args) => {
+        assert.equal(port, 4321);
+        return listen(0, ...args);
+    });
+    const tokens = [];
+    auth.authorize(true, token => tokens.push(token));
+    const server = auth.server;
+    t.after(() => { if (server.listening) server.close(); });
+    await once(server, "listening");
+    const { address, port } = server.address();
+    assert.equal(address, "127.0.0.1");
+    const url = new URL(open.mock.calls[0].arguments[0]);
+    assert.equal(url.searchParams.get("redirect_uri"), `http://${address}:4321/callback`);
+    rmSync(page); // Serving the callback must no longer depend on the file.
+    const get = path => fetch(`http://${address}:${port}${path}`, { signal: AbortSignal.timeout(5000) });
+    return { get, html, server, tokens };
+}
+
+test("music login serves the preloaded callback once and completes with the token", async t => {
+    const { get, html, server, tokens } = await startMusicLogin(t);
+    const callback = await get("/callback");
+    assert.equal(callback.status, 200);
+    assert.match(callback.headers.get("content-type"), /^text\/html/);
+    assert.equal(await callback.text(), html);
+    assert.equal((await get("/callback")).status, 410);
+    assert.deepEqual(tokens, []);
+    assert.equal((await get("/token?access_token=test-token")).status, 200);
+    assert.deepEqual(tokens, ["test-token"]);
+    assert.equal(server.listening, false);
+});
+
+test("music login finishes a denied callback without a token", async t => {
+    const { get, server, tokens } = await startMusicLogin(t);
+    const response = await get("/callback?error=access_denied");
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /authorization failed/);
+    assert.deepEqual(tokens, [undefined]);
+    assert.equal(server.listening, false);
+});
+
+test("music login reports a missing token and closes the listener", async t => {
+    const { get, server, tokens } = await startMusicLogin(t);
+    assert.equal((await get("/callback")).status, 200);
+    assert.equal((await get("/token")).status, 400);
+    assert.deepEqual(tokens, [undefined]);
+    assert.equal(server.listening, false);
+});
 
 for (const example of examples) {
     const source = compileExample(join(examplesDir, example, "src", "main.ts"));

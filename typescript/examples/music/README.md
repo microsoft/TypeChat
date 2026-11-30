@@ -13,7 +13,7 @@ This example also requires additional setup to use the Spotify API:
 1. Go to https://developer.spotify.com/dashboard. 
 2. Log into Spotify with your user account if you are not already logged in.
 3. Click the button in the upper right labeled "Create App".
-4. Fill in the form, making sure the Redirect URI is http://localhost:PORT/callback, where PORT is a four-digit port number you choose for the authorization redirect.
+4. Register `http://127.0.0.1:PORT/callback` as the Redirect URI, replacing `PORT` with a four-digit port of your choice. The example listens only on this IPv4 loopback address. If your app previously used `localhost`, add the new URI to its settings.
 5. Click the settings button and copy down the Client ID and Client Secret (the client secret requires you to click 'View client secret').
 6. In your `.env` file, set `SPOTIFY_APP_CLI` to your Client ID and `SPOTIFY_APP_CLISEC` to your Client Secret.  Also set `SPOTIFY_APP_PORT` to the PORT on your local machine that you chose in step 4.
 
