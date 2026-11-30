@@ -14,6 +14,13 @@ export type TokenProvider = () => string | Promise<string>;
  */
 export interface LanguageModelOptions {
     /**
+     * Sampling temperature sent to the model (default: 0). Set to null to omit the parameter
+     * and use the service or configured client's default. Support depends on the model and
+     * reasoning mode, not the API variant; TypeChat does not infer capabilities or change reasoning.
+     */
+    temperature?: number | null;
+
+    /**
      * URL of an HTTP or HTTPS proxy to route model requests through
      * (for example `"http://127.0.0.1:7890"`). This is useful in environments where the model
      * endpoint can only be reached via a proxy.
@@ -50,7 +57,7 @@ type ClientMessage =
     | { role: "assistant"; content: string | TextPromptContent[] };
 
 type ClientResponseContent =
-    | { type: "input_text"; text: string }
+    | { type: "input_text" | "output_text"; text: string }
     | { type: "input_image"; image_url: string; detail: NonNullable<ImageUrl["detail"]> };
 
 /** Structural contract for a caller-owned asynchronous Chat Completions client. */
@@ -60,7 +67,7 @@ export interface ChatCompletionClient {
             create(request: {
                 model: string;
                 messages: ClientMessage[];
-                temperature: number;
+                temperature?: number;
                 n: number;
                 stream: false;
             }): PromiseLike<unknown>;
@@ -74,7 +81,7 @@ export interface ResponsesClient {
         create(request: {
             model: string;
             input: string | { role: PromptSection["role"]; content: string | ClientResponseContent[] }[];
-            temperature: number;
+            temperature?: number;
             stream: false;
         }): PromiseLike<unknown>;
     };
@@ -115,20 +122,20 @@ interface InternalModelOptions extends LanguageModelOptions {
  * If none of these key variables are defined, an exception is thrown.
  * @returns An instance of `TypeChatLanguageModel`.
  */
-export function createLanguageModel(env: Record<string, string | undefined>): TypeChatLanguageModel {
+export function createLanguageModel(env: Record<string, string | undefined>, options?: Pick<LanguageModelOptions, "temperature">): TypeChatLanguageModel {
     const proxy = proxySettingsFromEnv(env);
-    const options: InternalModelOptions | undefined = proxy ? { proxy } : undefined;
+    const modelOptions: InternalModelOptions = { ...options, ...(proxy ? { proxy } : {}) };
     if (env.OPENAI_API_KEY) {
         const apiKey = env.OPENAI_API_KEY ?? missingEnvironmentVariable("OPENAI_API_KEY");
         const model = env.OPENAI_MODEL ?? missingEnvironmentVariable("OPENAI_MODEL");
         const org = env.OPENAI_ORGANIZATION ?? "";
         const endPoint = env.OPENAI_ENDPOINT ?? "https://api.openai.com/v1/chat/completions";
-        return createOpenAILanguageModel(apiKey, model, endPoint, org, options);
+        return createOpenAILanguageModel(apiKey, model, endPoint, org, modelOptions);
     }
     if (env.AZURE_OPENAI_API_KEY) {
         const apiKey = env.AZURE_OPENAI_API_KEY ?? missingEnvironmentVariable("AZURE_OPENAI_API_KEY");
         const endPoint = env.AZURE_OPENAI_ENDPOINT ?? missingEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
-        return createAzureOpenAILanguageModel(apiKey, endPoint, options);
+        return createAzureOpenAILanguageModel(apiKey, endPoint, modelOptions);
     }
     missingEnvironmentVariable("OPENAI_API_KEY or AZURE_OPENAI_API_KEY");
 }
@@ -155,14 +162,14 @@ export function createOpenAILanguageModel(apiKey: string | undefined, model: str
     validateAuthentication(apiKey, tokenProvider);
     if (apiKey === undefined) {
         return createFetchLanguageModel(endPoint, { "OpenAI-Organization": org }, { model },
-            resolveProxySettings(options), options?.useResponsesApi ?? isResponsesApiUrl(endPoint), tokenProvider);
+            resolveProxySettings(options), options?.useResponsesApi ?? isResponsesApiUrl(endPoint), tokenProvider, options?.temperature);
     }
     const headers = {
         "Authorization": `Bearer ${apiKey}`,
         "OpenAI-Organization": org
     };
     const proxy = resolveProxySettings(options);
-    return createFetchLanguageModel(endPoint, headers, { model }, proxy, options?.useResponsesApi ?? isResponsesApiUrl(endPoint));
+    return createFetchLanguageModel(endPoint, headers, { model }, proxy, options?.useResponsesApi ?? isResponsesApiUrl(endPoint), undefined, options?.temperature);
 }
 
 /**
@@ -178,7 +185,7 @@ export function createAzureOpenAILanguageModel(apiKey: string | undefined, endPo
     const tokenProvider = options?.tokenProvider;
     validateAuthentication(apiKey, tokenProvider);
     if (apiKey === undefined) {
-        return createFetchLanguageModel(endPoint, {}, {}, resolveProxySettings(options), false, tokenProvider);
+        return createFetchLanguageModel(endPoint, {}, {}, resolveProxySettings(options), false, tokenProvider, options?.temperature);
     }
     const headers = {
         // Needed when using managed identity
@@ -186,7 +193,7 @@ export function createAzureOpenAILanguageModel(apiKey: string | undefined, endPo
         // Needed when using regular API key
         "api-key": apiKey
     };
-    return createFetchLanguageModel(endPoint, headers, {}, resolveProxySettings(options));
+    return createFetchLanguageModel(endPoint, headers, {}, resolveProxySettings(options), false, undefined, options?.temperature);
 }
 
 /**
@@ -194,14 +201,15 @@ export function createAzureOpenAILanguageModel(apiKey: string | undefined, endPo
  * it, or adding retries/timeouts. Client exceptions propagate. Only `complete` is exposed; configure
  * network controls on the supplied client. Responses mode is explicit, not inferred from the client.
  */
-export function createOpenAILanguageModelFromClient(client: ChatCompletionClient, model: string, options?: { useResponsesApi?: false }): Pick<TypeChatLanguageModel, "complete">;
-export function createOpenAILanguageModelFromClient(client: ResponsesClient, model: string, options: { useResponsesApi: true }): Pick<TypeChatLanguageModel, "complete">;
-export function createOpenAILanguageModelFromClient(client: ChatCompletionClient & ResponsesClient, model: string, options: Pick<LanguageModelOptions, "useResponsesApi">): Pick<TypeChatLanguageModel, "complete">;
-export function createOpenAILanguageModelFromClient(client: ChatCompletionClient | ResponsesClient, model: string, options?: Pick<LanguageModelOptions, "useResponsesApi">): Pick<TypeChatLanguageModel, "complete"> {
+export function createOpenAILanguageModelFromClient(client: ChatCompletionClient, model: string, options?: Pick<LanguageModelOptions, "temperature"> & { useResponsesApi?: false }): Pick<TypeChatLanguageModel, "complete">;
+export function createOpenAILanguageModelFromClient(client: ResponsesClient, model: string, options: Pick<LanguageModelOptions, "temperature"> & { useResponsesApi: true }): Pick<TypeChatLanguageModel, "complete">;
+export function createOpenAILanguageModelFromClient(client: ChatCompletionClient & ResponsesClient, model: string, options: Pick<LanguageModelOptions, "useResponsesApi" | "temperature">): Pick<TypeChatLanguageModel, "complete">;
+export function createOpenAILanguageModelFromClient(client: ChatCompletionClient | ResponsesClient, model: string, options?: Pick<LanguageModelOptions, "useResponsesApi" | "temperature">): Pick<TypeChatLanguageModel, "complete"> {
     if (!model.trim()) {
         throw new Error("The client model or deployment name must not be empty.");
     }
     const responsesApi = options?.useResponsesApi ?? false;
+    const temperatureOptions = getTemperatureOptions(options?.temperature);
     const finish = (json: unknown) => {
         const metadata = responseMetadata(json, responsesApi);
         return withResponseMetadata(completionResult(json, responsesApi, metadata), [metadata]);
@@ -212,16 +220,10 @@ export function createOpenAILanguageModelFromClient(client: ChatCompletionClient
         }
         return {
             async complete(prompt) {
-                const messages = clientMessages(prompt);
+                const messages = normalizeMessages(prompt);
                 if (!messages.success) return messages;
-                const input = typeof prompt === "string" ? prompt : messages.data.map(message => ({
-                    role: message.role,
-                    content: typeof message.content === "string" ? message.content :
-                        message.content.map((part): ClientResponseContent => part.type === "text" ?
-                            { type: "input_text", text: part.text } :
-                            { type: "input_image", image_url: part.image_url.url, detail: part.image_url.detail ?? "auto" })
-                }));
-                return finish(await client.responses.create({ model, input, temperature: 0, stream: false }));
+                const input = typeof prompt === "string" ? prompt : responsesMessages(messages.data);
+                return finish(await client.responses.create({ model, input, ...temperatureOptions, stream: false }));
             }
         };
     }
@@ -230,13 +232,23 @@ export function createOpenAILanguageModelFromClient(client: ChatCompletionClient
     }
     return {
         async complete(prompt) {
-            const messages = clientMessages(prompt);
+            const messages = normalizeMessages(prompt);
             if (!messages.success) return messages;
             return finish(await client.chat.completions.create({
-                model, messages: messages.data, temperature: 0, n: 1, stream: false
+                model, messages: messages.data, ...temperatureOptions, n: 1, stream: false
             }));
         }
     };
+}
+
+function getTemperatureOptions(temperature: number | null = 0): { temperature?: number } {
+    if (temperature === null) {
+        return {};
+    }
+    if (!Number.isFinite(temperature)) {
+        throw new TypeError("Temperature must be a finite number or null.");
+    }
+    return { temperature };
 }
 
 function validateAuthentication(apiKey: string | undefined, provider: TokenProvider | undefined): void {
@@ -251,10 +263,28 @@ function validateAuthentication(apiKey: string | undefined, provider: TokenProvi
     }
 }
 
-function clientMessages(prompt: string | PromptSection[]): Result<ClientMessage[]> {
-    const sections: PromptSection[] = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
+function responsesMessages(messages: ClientMessage[]) {
+    return messages.map(({ role, content }) => ({
+        role,
+        content: typeof content === "string" ? content :
+            content.map((part): ClientResponseContent => part.type === "text" ?
+                { type: role === "assistant" ? "output_text" : "input_text", text: part.text } :
+                { type: "input_image", image_url: part.image_url.url, detail: part.image_url.detail ?? "auto" })
+    }));
+}
+
+function normalizeMessages(prompt: unknown): Result<ClientMessage[]> {
+    const sections = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
+    if (!Array.isArray(sections)) {
+        return error("Prompt must be a string or an array of prompt sections.");
+    }
     const messages: ClientMessage[] = [];
-    for (const { role, content } of sections) {
+    for (const section of sections) {
+        const fields = record(section);
+        if (!fields) {
+            return error("Prompt section must be an object with a role and content.");
+        }
+        const { role, content } = fields;
         if (role !== "user" && role !== "system" && role !== "assistant") {
             return error("Unsupported prompt role.");
         }
@@ -317,7 +347,8 @@ const defaultMaxResponseBytes = 100 * 1024 * 1024;
 /**
  * Common OpenAI REST API endpoint encapsulation using the fetch API.
  */
-function createFetchLanguageModel(url: string, headers: object, defaultParams: object, proxy?: ProxySettings, responsesApi = false, tokenProvider?: TokenProvider) {
+function createFetchLanguageModel(url: string, headers: object, defaultParams: object, proxy?: ProxySettings, responsesApi = false, tokenProvider?: TokenProvider, temperature: number | null = 0) {
+    const temperatureOptions = getTemperatureOptions(temperature);
     let dispatcherPromise: Promise<RequestInit["dispatcher"]> | undefined;
     const model: TypeChatLanguageModel = {
         complete
@@ -327,6 +358,11 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
     async function complete(prompt: string | PromptSection[]) {
         const responses: TypeChatResponseMetadata[] = [];
         const finish = (result: Result<string>) => withResponseMetadata(result, responses);
+        const messages = normalizeMessages(prompt);
+        if (!messages.success) return finish(messages);
+        const payload = responsesApi ?
+            { input: typeof prompt === "string" ? prompt : responsesMessages(messages.data) } :
+            { messages: messages.data, n: 1 };
         dispatcherPromise ??= resolveProxyDispatcher(proxy);
         let dispatcher: RequestInit["dispatcher"];
         try {
@@ -339,20 +375,10 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
         const retryPauseMs = model.retryPauseMs ?? 1000;
         const timeoutMs = model.timeoutMs ?? defaultTimeoutMs;
         const maxResponseBytes = model.maxResponseBytes ?? defaultMaxResponseBytes;
-        const messages = typeof prompt === "string" ? [{ role: "user", content: prompt }] : prompt;
         while (true) {
             const options: RequestInit = {
                 method: "POST",
-                body: JSON.stringify(responsesApi ? {
-                    ...defaultParams,
-                    input: prompt,
-                    temperature: 0
-                } : {
-                    ...defaultParams,
-                    messages,
-                    temperature: 0,
-                    n: 1
-                }),
+                body: JSON.stringify({ ...defaultParams, ...payload, ...temperatureOptions }),
                 headers: {
                     "content-type": "application/json",
                     ...headers

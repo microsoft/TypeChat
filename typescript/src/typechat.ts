@@ -40,10 +40,15 @@ export interface TypeChatJsonTranslator<T extends object> {
      */
     createSystemPrompt(): string;
     /**
-     * Creates the final user message in the legacy layout. To use an existing override, select
+     * Creates the final user message for a string request in the legacy layout. To use an existing override, select
      * `{ promptLayout: "legacy" }` at construction. Its content is never used as a system message.
      */
     createRequestPrompt(request: string): PromptContent;
+    /**
+     * Customizes the text before and after a legacy request. Use this instead of replacing
+     * createRequestPrompt to support both strings and multipart requests in one user message.
+     */
+    getLegacyPromptParts?(): readonly [prefix: string, suffix: string];
     /**
      * Creates a repair prompt to append to an original prompt/response. This function is called when
      * `attemptRepair` is true and the response has no usable JSON object or the object failed to validate.
@@ -69,12 +74,12 @@ export interface TypeChatJsonTranslator<T extends object> {
      * A failure retains the latest rejected candidate and available model response text. These may
      * come from different attempts if a repair response couldn't be parsed.
      * Optional result metadata retains response records and reported usage across both attempts.
-     * @param request The natural language request.
+     * @param request One user message: a string or an ordered array of text and image parts.
      * @param promptPreamble Optional context before the current user message (after the system message
      *   in the default layout). A string becomes one user message; sections retain their roles and order.
      * @returns A promise for the resulting object.
      */
-    translate(request: string, promptPreamble?: string | PromptSection[]): Promise<Result<T>>;
+    translate(request: PromptContent, promptPreamble?: string | PromptSection[]): Promise<Result<T>>;
 }
 
 /**
@@ -135,12 +140,19 @@ export function createJsonTranslator<T extends object>(
             `Return only the JSON object with 2 spaces of indentation and no properties with the value undefined.`;
     }
 
-    function createRequestPrompt(request: string) {
-        return `You are a service that translates user requests into JSON objects of type "${validator.getTypeName()}" according to the following TypeScript definitions:\n` +
+    function legacyPromptParts(): readonly [string, string] {
+        if (typeChat.getLegacyPromptParts) return typeChat.getLegacyPromptParts();
+        return [
+            `You are a service that translates user requests into JSON objects of type "${validator.getTypeName()}" according to the following TypeScript definitions:\n` +
             `\`\`\`\n${validator.getSchemaText()}\`\`\`\n` +
-            `The following is a user request:\n` +
-            `"""\n${request}\n"""\n` +
-            `The following is the user request translated into a JSON object with 2 spaces of indentation and no properties with the value undefined:\n`;
+            `The following is a user request:\n"""\n`,
+            `\n"""\nThe following is the user request translated into a JSON object with 2 spaces of indentation and no properties with the value undefined:\n`
+        ];
+    }
+
+    function createRequestPrompt(request: string) {
+        const [prefix, suffix] = legacyPromptParts();
+        return prefix + request + suffix;
     }
 
     function createRepairPrompt(validationError: string) {
@@ -149,20 +161,36 @@ export function createJsonTranslator<T extends object>(
             `The following is a revised JSON object:\n`;
     }
 
-    async function translate(request: string, promptPreamble?: string | PromptSection[]): Promise<Result<T>> {
+    async function translate(request: PromptContent, promptPreamble?: string | PromptSection[]): Promise<Result<T>> {
         const schemaValidator = validator as TypeChatJsonValidator<T> &
             Partial<Pick<TypeChatJsonValidatorWithSchemaValidation<T>, typeof typeChatSchemaValidation>>;
         const preflight = schemaValidator[typeChatSchemaValidation]?.();
         if (preflight && !preflight.success) {
             return error(`Schema validation failed before model request: ${preflight.message}`);
         }
-        const preamble: PromptSection[] = typeof promptPreamble === "string" ? [{ role: "user", content: promptPreamble }] : promptPreamble ?? [];
-        if (promptLayout !== "legacy" && typeChat.createRequestPrompt !== createRequestPrompt) {
-            return error('A custom createRequestPrompt requires { promptLayout: "legacy" }. To migrate, move application instructions to createSystemPrompt() and pass context as promptPreamble.');
+        if (typeof request !== "string" && !Array.isArray(request)) {
+            return error("Translation request must be a string or an array of text/image parts.");
         }
-        const prompt: PromptSection[] = promptLayout === "legacy"
-            ? [...preamble, { role: "user", content: typeChat.createRequestPrompt(request) }]
-            : [{ role: "system", content: typeChat.createSystemPrompt() }, ...preamble, { role: "user", content: request }];
+        const preamble: PromptSection[] = typeof promptPreamble === "string" ? [{ role: "user", content: promptPreamble }] : promptPreamble ?? [];
+        let prompt: PromptSection[];
+        if (promptLayout === "legacy") {
+            let content: PromptContent;
+            if (typeof request === "string") {
+                content = typeChat.createRequestPrompt(request);
+            } else {
+                if (typeChat.createRequestPrompt !== createRequestPrompt) {
+                    return error("A custom createRequestPrompt accepts string requests. Use getLegacyPromptParts instead for multipart requests, or pass images in promptPreamble with a string request.");
+                }
+                const [prefix, suffix] = legacyPromptParts();
+                content = [{ type: "text", text: prefix }, ...request, { type: "text", text: suffix }];
+            }
+            prompt = [...preamble, { role: "user", content }];
+        } else {
+            if (typeChat.createRequestPrompt !== createRequestPrompt) {
+                return error('A custom createRequestPrompt requires { promptLayout: "legacy" }. To migrate, move application instructions to createSystemPrompt() and pass context as promptPreamble.');
+            }
+            prompt = [{ role: "system", content: typeChat.createSystemPrompt() }, ...preamble, { role: "user", content: request }];
+        }
         let attemptRepair = typeChat.attemptRepair;
         let failureContext: (Pick<TypeChatError, "data"> & { responseText: string }) | undefined;
         const responses: TypeChatResponseMetadata[] = [];

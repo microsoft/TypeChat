@@ -79,7 +79,7 @@ def create_openai_language_model(
     org: str = "",
     *,
     use_responses_api: bool = False,
-    temperature: float | None = 0.0,
+    temperature: float | None = ...,
 ):
     ...
 
@@ -90,7 +90,7 @@ def create_azure_openai_language_model(
     token_provider: TokenProvider | None = None,
     use_responses_api: bool = False,
     model: str | None = None,
-    temperature: float | None = 0.0,
+    temperature: float | None = ...,
 ): ...
 ```
 
@@ -103,7 +103,7 @@ def create_language_model(
     *,
     use_responses_api: bool = False,
     model: str | None = None,
-    temperature: float | None = 0.0,
+    temperature: float | None = ...,
 ) -> TypeChatLanguageModel: ...
 ```
 
@@ -112,7 +112,7 @@ pass them in.
 Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get
 a model of the appropriate type.
 
-#### Using a bearer-token provider
+<h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
 
 For keyless Azure OpenAI authentication, pass `api_key=None` and an existing
 token provider directly. `TokenProvider` is a callable returning either a token
@@ -164,7 +164,7 @@ Existing API-key calls, positional arguments, environment-variable handling,
 and legacy headers are unchanged. In particular, setting
 `AZURE_OPENAI_API_KEY=identity` does not activate a credential provider.
 
-#### Reusing an already configured client
+<h4 id="reusing-an-already-configured-client">Reusing an already configured client</h4>
 
 If your application already has an `AsyncOpenAI`, `AsyncAzureOpenAI`, or
 compatible asynchronous Chat Completions client, adapt that instance directly:
@@ -194,7 +194,7 @@ API instead, select it explicitly as shown below.
 Pass either model to `TypeChatJsonTranslator` as usual. Schema generation,
 validation, and repair behavior remain unchanged.
 
-#### Using the Responses API
+<h4 id="using-the-responses-api">Using the Responses API</h4>
 
 For new text and image integrations, select Responses explicitly with
 `use_responses_api=True`. All existing calls still default to Chat Completions;
@@ -286,12 +286,13 @@ Completions mode for services that do not support Responses.
 See the [runnable Responses example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py)
 for a standalone HTTP call and a function accepting an application-owned client.
 
-#### Configuring temperature
+<h4 id="configuring-temperature">Configuring temperature</h4>
 
-All four model factories accept a keyword-only `temperature: float | None`
-option for Chat Completions. Leaving it unspecified retains the existing `0.0`
-setting. Pass a number to configure it, or `None` to omit the field entirely
-(not send JSON `null`) and use the configured client's or service's default:
+All four model factories accept a keyword-only `temperature` option for either
+Chat Completions or Responses. Leaving it unspecified preserves the defaults:
+`0.0` for Chat Completions and omission for Responses. Pass a finite number to
+send that value, or `None` to omit the field entirely (not send JSON `null`) and
+use the configured client's or service's default:
 
 ```py
 model = create_azure_openai_language_model(
@@ -304,26 +305,42 @@ model = create_azure_openai_language_model(
 model = create_openai_language_model_from_client(
     openai_client,
     model="my-model-or-azure-deployment",
-    temperature=None,
+    use_responses_api=True,
+    temperature=0.0,
 )
 ```
 
-Omission supports reasoning models that reject explicit sampling parameters,
-including models that do not support disabling reasoning. It does not set a
-reasoning effort, infer model capabilities, change authentication, or switch APIs.
-Other client settings, ownership, retries, and timeouts are unchanged.
-Responses requests always omit temperature, regardless of this option.
+Temperature support depends on the model and reasoning mode, not on the API
+variant. For example, OpenAI documents
+[model-specific sampling restrictions](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.2)
+for GPT-5.2. Configure the option for your deployment. Omission supports models
+that reject explicit sampling parameters, including those that cannot disable
+reasoning; it does not mean temperature zero.
+
+Non-finite or non-numeric values are rejected when constructing the model. The
+provider determines which finite values it accepts. TypeChat does not change
+reasoning effort, infer capabilities from names, switch APIs, or silently retry
+after removing a rejected temperature. Other client settings, ownership,
+authentication, retries, validation, and repair remain unchanged.
+
+**Compatibility note:** Responses previously ignored explicit numeric
+temperatures. It now honors them. Calls without this option still omit it; remove
+the option or pass `None` if you previously passed a number while relying on
+omission.
 
 #### Using OpenAI-compatible gateways
 
 TypeChat works with any service that exposes the OpenAI Chat Completions API.
-To use a gateway such as [OrcaRouter](https://www.orcarouter.ai) or OpenRouter,
-point `create_openai_language_model` at the gateway's endpoint via the
-`endpoint` argument:
+To use a gateway, point `create_openai_language_model` at its Chat Completions
+URL via the `endpoint` argument.
+
+The examples below use a fictional Adatum gateway at `api.adatum.com`, not a live
+service. Replace the URL with your gateway's Chat Completions URL and use that
+gateway's API key and model name:
 
 ```py
 model = create_openai_language_model(
-    api_key, model, endpoint="https://api.orcarouter.ai/v1/chat/completions"
+    api_key, model, endpoint="https://api.adatum.com/v1/chat/completions"
 )
 ```
 
@@ -334,7 +351,7 @@ the gateway's Chat Completions URL alongside `OPENAI_API_KEY` and
 ```
 OPENAI_API_KEY=<your API key>
 OPENAI_MODEL=<model name>
-OPENAI_ENDPOINT=https://api.orcarouter.ai/v1/chat/completions
+OPENAI_ENDPOINT=https://api.adatum.com/v1/chat/completions
 ```
 
 The HTTP models returned by `create_language_model`,
@@ -362,7 +379,7 @@ import typechat
 model = typechat.create_language_model(os.environ)
 ```
 
-## Text and image prompts
+<h2 id="text-and-image-prompts">Text and image prompts</h2>
 
 The HTTP models and configured-client adapters accept image references alongside
 text in both Chat Completions and explicitly selected Responses mode. Use
@@ -448,13 +465,20 @@ becomes `input_image` with the original reference in a flat
 `image_url` field. Supplied `detail` moves alongside it; omitted detail remains
 omitted. Images are never flattened into text, including during translator repair.
 
-The translator's current request remains a string, and ordinary `translate(str)`
-calls need no changes. Preamble messages remain before the combined schema/request
-message; validation and repair keep the original context and append rejected
-assistant text followed by user diagnostics. This does not adopt the alternative
-prompt layout proposed in [#241](https://github.com/microsoft/TypeChat/pull/241).
-Model completions remain text-only, and schema generation and strict result
-validation are unchanged.
+The current request can be a string or an ordered list of text and image parts:
+
+```py
+result = await translator.translate([
+    {"type": "text", "text": "Describe this image."},
+    {"type": "image_url", "image_url": {"url": "https://adatum.com/photo.png"}},
+])
+```
+
+The list is **one user message**. For several messages, pass earlier ones as
+role-tagged sections in `prompt_preamble`, not as parts of the current request.
+Both [prompt layouts](#prompt-layout-and-migration) preserve images in either
+position, including during repair. Model completions remain text-only; schema
+generation and strict result validation are unchanged.
 
 Supply a provider/model that supports images and follow its supported file formats
 (for example PNG, JPEG, or WebP), accessible-URL requirements, image-count limits,
@@ -586,11 +610,65 @@ translator = TypeChatJsonTranslator(model, validator, sentiment.Sentiment)
 When we are ready to translate a user request, we can call the `translate`
 method.
 
-```ts
-translator.translate("Hello world! 🙂");
+```py
+result = await translator.translate("Hello world! 🙂")
 ```
 
-We'll come back to this.
+<h3 id="prompt-layout-and-migration">Prompt layout and migration</h3>
+
+In Python 0.3 the translator builds a `system` message with the application
+schema, translation instructions, and JSON formatting rules. It then passes
+through any `prompt_preamble` and sends the current request **once, unchanged**
+as a `user` message. For example:
+
+```py
+from typechat import PromptSection
+
+history: list[PromptSection] = [
+    {"role": "user", "content": "I liked it."},
+    {"role": "assistant", "content": '{"sentiment": "positive"}'},
+]
+result = await translator.translate("Actually, I didn't like it.", prompt_preamble=history)
+```
+
+The roles here are `system`, `user`, `assistant`, `user`. History is
+application-managed; omitting it starts an independent request. A nonempty
+string preamble becomes one `user` message. Message lists retain their roles,
+order, and content. Only label application-owned instructions as `system`;
+the translator does not relabel or sanitize a caller's role assignments.
+
+**Existing custom prompts:** To retain the old layout (preamble, then one
+combined schema/request `user` message), select it explicitly:
+
+```py
+translator = TypeChatJsonTranslator(model, validator, sentiment.Sentiment, use_legacy_prompt=True)
+```
+
+For strings, the keyword-only option also preserves subclasses' `_create_request_prompt(self, intent)`.
+For multipart requests, legacy mode wraps the original parts with opening and
+closing text parts in the same `user` message. To customize those strings,
+override `_get_legacy_prompt_parts(self) -> tuple[str, str]`. A subclass with
+only the old text hook must either provide this framing or keep passing a
+string request with images in the preamble. It is never handed a stringified image.
+To migrate a subclass, override `_create_system_prompt(self) -> str` instead.
+It runs once per turn and takes no request or history. For example, return
+`super()._create_system_prompt() + "\nUse the application's approved category names."`.
+Keep user data and previous replies out of this hook. A subclass can implement
+both hooks to support both layouts. Overriding only the old hook on the default
+layout raises a `ValueError` before the model is called; its text is never promoted
+to `system` or silently discarded.
+
+Both layouts validate the same way. A repair keeps the original messages and
+appends the **raw** rejected `assistant` reply and a `user` diagnostic (customizable
+with `_create_repair_prompt(self, validation_error)`). The default limit is one
+repair. A final `Failure` may retain a rejected parsed value and the latest
+response text, even if the latter could not be parsed.
+
+Model adapters must preserve the roles they receive or report an unsupported
+prompt. A provider without system-message support needs explicit legacy mode;
+there is no automatic fallback that flattens history. Role separation is not a
+guarantee of correct answers, resistance to prompt injection, or authorization
+to act on a validated result.
 
 ## Creating a "REPL"
 
@@ -670,6 +748,8 @@ Use `isinstance` with `Success` or `Failure` to distinguish outcomes, not the pr
 Validators also retain rejected inputs when used directly.
 Custom validators can return `Failure(message, value=rejected, response_text=text)`, and the
 translator preserves their payloads.
+A validation message may show a placeholder such as `<non-JSON bytes>` for intermediate values
+that cannot be formatted, while `Failure.value` still holds the original input.
 
 If automatic repair fails, TypeChat retains the latest rejected candidate and available model text,
 not a full attempt history. These can refer to different attempts if the repair response could not

@@ -82,11 +82,50 @@ export function createAzureOpenAILanguageModel(
 For even more convenience, TypeChat also provides a function to infer whether you're using OpenAI or Azure OpenAI.
 
 ```ts
-export function createLanguageModel(env: Record<string, string | undefined>): TypeChatLanguageModel
+export function createLanguageModel(
+    env: Record<string, string | undefined>,
+    options?: Pick<LanguageModelOptions, "temperature">
+): TypeChatLanguageModel
 ```
 
 With `createLanguageModel`, you can populate your environment variables and pass them in.
 Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get a model of the appropriate type.
+
+<h4 id="configuring-temperature">Configuring temperature</h4>
+
+The HTTP factories and `createOpenAILanguageModelFromClient` accept
+`temperature?: number | null` in their options:
+
+| Value | Request behavior |
+| --- | --- |
+| Unspecified or `undefined` | Send `temperature: 0`, preserving the existing default |
+| A finite number, including `0` | Send that number |
+| `null` | Omit the field entirely; do not send JSON `null` |
+
+```ts
+const model = createLanguageModel(process.env, { temperature: null });
+const azureModel = createAzureOpenAILanguageModel(undefined, chatCompletionsEndpoint, {
+    tokenProvider,
+    temperature: null
+});
+const responsesModel = createOpenAILanguageModelFromClient(client, modelOrDeployment, {
+    useResponsesApi: true,
+    temperature: 0
+});
+```
+
+The option applies to both Chat Completions and Responses wherever that API is
+supported by the factory. Omission uses the service's or configured client's
+default; it does not mean temperature zero. Non-finite values are rejected when
+constructing the model. The provider determines which finite values it accepts.
+
+Temperature support depends on the model and reasoning mode, not on Responses
+versus Chat Completions. For example, OpenAI documents
+[model-specific sampling restrictions](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.2)
+for GPT-5.2. Configure the option for your deployment. TypeChat does not guess
+capabilities from names, change reasoning effort, or silently retry without a
+rejected parameter. Authentication, API selection, retries, validation, and repair
+otherwise remain unchanged. No new environment-variable names are required.
 
 #### Using a bearer-token provider
 
@@ -143,8 +182,9 @@ const responsesModel = createOpenAILanguageModelFromClient(client, modelOrDeploy
 
 Chat Completions is the default and calls `client.chat.completions.create`. Responses mode
 is explicit and calls `client.responses.create`; a Chat-only client does not need a
-`responses` property. TypeChat requests non-streaming output at temperature zero, with
-`n=1` only for Chat Completions.
+`responses` property. TypeChat requests non-streaming output with `n=1` only for
+Chat Completions. Temperature defaults to zero and can be configured or omitted as
+described above.
 
 The adapter exposes only `complete`, retaining the supplied client's endpoint, API version,
 authentication, retry/timeout settings, and ownership. It does not configure or close the
@@ -154,9 +194,10 @@ cancellation propagate unchanged; missing/malformed output and filtered/refused 
 return TypeChat errors.
 
 String prompts and text/image user messages are supported. Bare strings in content arrays
-become text parts; images retain URLs/data URLs and detail levels. Responses mode maps them
-to `input_text`/`input_image` parts, defaulting omitted image detail to `"auto"`. System and
-assistant messages support text only; unsupported content is reported rather than dropped.
+become text parts; images retain URLs/data URLs and detail levels. In Responses mode, tagged
+user and system text becomes `input_text`, tagged assistant history becomes `output_text`, and
+user images become `input_image` (omitted detail defaults to `"auto"`). System and assistant
+messages support text only. Both adapters return an error for malformed prompt sections before dispatch.
 Neither path fetches image references separately.
 
 Pass either model to `createJsonTranslator` as usual. Schema validation, repair, and
@@ -166,12 +207,16 @@ resolved responses visible to TypeChat, not HTTP attempts hidden inside the clie
 #### Using OpenAI-compatible gateways
 
 TypeChat works with any service that exposes the OpenAI Chat Completions API.
-To use a gateway such as [OrcaRouter](https://www.orcarouter.ai) or OpenRouter,
-point `createOpenAILanguageModel` at the gateway's endpoint via the `endPoint`
-argument:
+To use a gateway, point `createOpenAILanguageModel` at its Chat Completions URL
+via the `endPoint` argument.
+
+The examples below use a fictional Adatum gateway at `api.adatum.com`, not a live
+service. Replace the URL with your gateway's Chat Completions URL and use that
+gateway's API key and model name:
 
 ```ts
-const model = createOpenAILanguageModel(apiKey, model, "https://api.orcarouter.ai/v1/chat/completions");
+const modelName = "<model name>";
+const model = createOpenAILanguageModel(apiKey, modelName, "https://api.adatum.com/v1/chat/completions");
 ```
 
 With `createLanguageModel`, set the `OPENAI_ENDPOINT` environment variable to
@@ -181,7 +226,7 @@ the gateway's Chat Completions URL alongside `OPENAI_API_KEY` and
 ```
 OPENAI_API_KEY=<your API key>
 OPENAI_MODEL=<model name>
-OPENAI_ENDPOINT=https://api.orcarouter.ai/v1/chat/completions
+OPENAI_ENDPOINT=https://api.adatum.com/v1/chat/completions
 ```
 
 Regardless, of how you decide to construct your model, it is important to avoid committing credentials directly in source.
@@ -412,6 +457,19 @@ By default the translator sends:
 2. Any **caller-supplied context**, in its original order and roles. A string preamble becomes one user message.
 3. One **user** message containing the current request exactly as passed to `translate`, without quoting or other wrappers.
 
+The current request can be text or one ordered array of text and image parts:
+
+```ts
+const result = await translator.translate([
+    { type: "text", text: "What color is the square?" },
+    { type: "image_url", image_url: { url: "https://adatum.com/square.png", detail: "low" } }
+]);
+```
+
+Both layouts keep the image in the user message, including during repair. To send
+multiple user messages, put the earlier ones in the second argument. Chat Completions
+and Responses encode the same public parts in their respective wire formats.
+
 TypeChat does not store conversation history. For a follow-up, pass prior turns as the second argument, **not** as part of the new request:
 
 ```ts
@@ -441,13 +499,20 @@ it asks for a JSON **Program** with `@steps`, provides the Program definitions *
 ### Migrating a 0.2 request hook or model
 
 If you need the previous layout, select it when constructing the translator. This preserves the combined schema/request **user** prompt
-and the `createRequestPrompt(request)` hook, including hooks that return structured content:
+and the `createRequestPrompt(request)` hook for string requests, including hooks that return structured content:
 
 ```ts
 const legacy = createJsonTranslator(model, validator, { promptLayout: "legacy" });
 // If your app overrode this hook in 0.2, the same function can still be used.
 legacy.createRequestPrompt = myExistingRequestPrompt;
 ```
+
+For multipart requests in legacy mode, opening and closing instructions are text parts
+in the same user message, not a string representation of its images. To customize them,
+set `getLegacyPromptParts()` to return `[openingText, closingText]` (including your
+schema and output instructions). This also frames ordinary string requests. If you
+replace `createRequestPrompt`, a direct multipart request returns an error before
+dispatch; migrate the hook to `getLegacyPromptParts` or pass a string with images in the preamble.
 
 `createProgramTranslator` accepts the same option. In the default layout an override of `createRequestPrompt` returns a migration error from `translate` before a model call;
 TypeChat neither ignores the override nor calls it to build a system message. To migrate, move just the trusted instructions into `createSystemPrompt()` and pass the context as a preamble.

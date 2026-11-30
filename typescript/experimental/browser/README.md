@@ -12,6 +12,15 @@ this experimental compiler or its WASM artifact.
 
 ## Current integration status
 
+Refreshed on **2026-11-30** against approved main at
+[`35d9150`](https://github.com/microsoft/TypeChat/commit/35d9150b873bdf61bf36dd77f5888d1b48ca852c),
+including [#535](https://github.com/microsoft/TypeChat/pull/535),
+[#551](https://github.com/microsoft/TypeChat/pull/551), and the intervening
+maintenance changes. The merge required no conflict resolutions, additional
+runtime patches, dependency upgrades, relaxed assertions, or skipped checks.
+Normal runtime manifests match that main commit; experimental compiler/artifact
+versions and integrity metadata are unchanged.
+
 [#545](https://github.com/microsoft/TypeChat/pull/545) fixed
 [#541](https://github.com/microsoft/TypeChat/issues/541) on main. Its
 compiler-rendered literal-type queries are now shared by the normal and browser
@@ -117,7 +126,7 @@ same-version backends must match diagnostics as well as acceptance outcomes.
 The additional stability suite also asserts independently expected semantics;
 the Unicode checks that originally exposed a shared defect are now green.
 
-The latest combined run of the Node checks, hosting contracts, full three-engine
+The 2026-11-30 combined run of the Node checks, hosting contracts, full three-engine
 browser matrix, and opt-in recovery checks reported **36 passed, 0 failed,
 0 skipped**. The expanded corpus checks **88 outcomes**, including Unicode,
 scoped/merged enums, exact member constraints, and default/legacy prompt roles.
@@ -126,17 +135,26 @@ closed per engine, with no remaining abort listeners, page errors, or fetches fo
 the intentionally mismatched compiler. Ordinary `npm test` skips those optional
 browser recovery checks unless explicitly enabled.
 
-The ordinary repository and all examples build, and **492 tests pass** with live
+The ordinary repository and all examples build, and **596 tests pass** with live
 tests disabled after integrating main at
-[`f0e71c0`](https://github.com/microsoft/TypeChat/commit/f0e71c072d3e54a45f333dbcf7fcd3304f8724ba).
+[`35d9150`](https://github.com/microsoft/TypeChat/commit/35d9150b873bdf61bf36dd77f5888d1b48ca852c).
 The normal package manifests match main; the private compiler/WASM pins are unchanged.
-To repeat that focused recovery run in PowerShell:
+After building both packages, repeat the complete combined experimental run
+from this directory in PowerShell:
 
 ```powershell
 $env:TYPECHAT_STABILITY_BROWSERS = "1"
-node --test --test-concurrency=1 --test-timeout=90000 --test-name-pattern="^stability: (chromium|firefox|webkit)" tests\stability.test.mjs
+$tests = @(
+    Get-ChildItem -LiteralPath tests -Filter "*.test.mjs" -File
+    Get-ChildItem -LiteralPath tests\browser -Filter "*.test.mjs" -File
+).FullName
+node --test --test-concurrency=1 @tests
 Remove-Item Env:\TYPECHAT_STABILITY_BROWSERS
 ```
+
+This selects all six test files from the ordinary experimental and browser
+commands in one runner. Serial file execution limits resource contention; it
+does not disable the concurrent-job and worker-isolation checks within tests.
 
 `npm run test:browser` bundles the actual private-package exports with **no Node
 polyfills or externalized dependencies**, then runs Chromium, Firefox, and WebKit against a temporary loopback server. It
@@ -282,10 +300,10 @@ These observations are not retail-browser cache guarantees.
 
 ## Recorded verification
 
-On Windows and Node.js 24.22.1:
+On Windows and Node.js 24.22.1, refreshed on 2026-11-30 against main `35d9150`:
 
 - After integrating main's 0.3 behavior and Unicode fix, the normal library/examples
-  built and all **492** ordinary tests passed with `TYPECHAT_LIVE_TESTS=0`,
+  built and all **596** ordinary tests passed with `TYPECHAT_LIVE_TESTS=0`,
   including CJS/ESM package/declaration tests and the existing enum regressions.
   The live API suite remained disabled; no hosted model was called.
 - **88** corpus outcomes passed in each real browser and matched the default
@@ -302,11 +320,56 @@ On Windows and Node.js 24.22.1:
   Tests cover restoring the schema on query failure/exception and preserving
   original diagnostics. Existing custom-module diagnostics, program validation,
   0.3 prompting, lifecycle, and CJS/ESM consumer tests were rechecked.
+- The complete combined experimental run passed **36/36** checks with **zero
+  failures or skips** in about 174 seconds. This includes three browser-matrix
+  checks, three hosted-page CSP/cache checks, three opt-in worker-recovery
+  checks, and four HTTP hosting-contract checks. Ordinary repository CI does
+  not run this separately installed suite.
 
-The performance tables below record earlier prototype revisions, before the
-0.3/Unicode integration; they are not new retail-performance certifications.
-The latest automated run still enforces the provisional payload/memory ceilings
-(library JavaScript: 444,071 bytes, 94,729 bytes gzipped). The initial clean-install
+### 2026-11-30 refresh costs
+
+The refreshed minified library is **444,593 bytes**, or **94,922 bytes gzipped**.
+The unchanged WASM artifact is **52,616,552 bytes**, or **13,359,431 bytes
+gzipped**. All three engines passed the existing provisional byte and
+linear-memory ceilings; no budget was raised.
+
+One instrumented automated run per engine on this Windows development host
+reported the following. Loading covers loopback fetch, integrity verification,
+and module compilation. Warm initialization reuses the compiled module. The
+worker workload is a 500-property schema validated 250 times.
+
+| Browser engine | Load/verify/compile | Three warm initializations | Worker validations | Main-thread ticks | Maximum worker linear memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Chromium 149.0.7827.55 | 148 ms | 19 / 17 / 17 ms | 1,857 ms | 185 | 34,603,008 bytes |
+| Firefox 151.0 | 733 ms | 73 / 75 / 73 ms | 19,241 ms | 1,830 | 34,603,008 bytes |
+| Playwright WebKit 26.5 | 738 ms | 92 / 95 / 93 ms | 2,809 ms | 178 | 35,127,296 bytes |
+
+All worker validators reported zero owned linear memory after explicit close.
+The same browser sessions sampled the owned process trees:
+
+| Engine | Baseline working-set sum | Largest in-flight sample | After jobs |
+| --- | ---: | ---: | ---: |
+| Chromium | 180 MB | 865 MB | 575 MB |
+| Firefox | 471 MB | 1,250 MB | 1,115 MB |
+| WebKit | 174 MB | 798 MB | 471 MB |
+
+These are rounded decimal MB, not unique physical memory or precise peaks.
+Samples include the preceding corpus/lifecycle probes and may count shared
+pages more than once. They do not measure one-job incremental memory or prove
+immediate OS-memory reclamation. The Firefox run still uses Playwright/Juggler;
+the historical retail comparison below was **not rerun** in this refresh.
+Do not treat the automated Firefox timing as retail performance.
+
+Strict CSP, explicit failure without WASM permission, versioned gzip delivery,
+and worker cleanup passed in all three engines. Two-job cache checks again
+observed reuse only in Firefox; Chromium and WebKit fetched twice. No WAN,
+mobile, Safari, target-device memory, or production hosting claim follows from
+these localhost results.
+
+### Historical cost measurements
+
+The tables below record earlier prototype revisions; they are retained as
+historical evidence, not measurements of this refresh. The initial clean-install
 development-host run, before the lifetime follow-up, measured:
 
 | Measurement | Observed |
@@ -455,10 +518,35 @@ Rollback is to stop opting into this package and its assets. The ordinary Node
 backend remains available and does not require the experimental dependencies.
 Keep the prototype out of the default workspace/build until reviewed explicitly.
 
-**Recommendation: retain draft-only status, not supported browser functionality
-or a mainline merge.** Mainline gates remain an
-explicit upstream-stability/maintenance decision, review of the provisional API
-and startup/memory costs on target devices, target-device/CSP coverage, and a
-full regression/compatibility assessment.
+**2026-11-30 recommendation: GO for continued isolated prototype evaluation;
+NO-GO for a supported browser release or mainline merge.** The current-main
+integration, recorded conformance checks, and provisional payload/linear-memory
+budgets pass. They do not settle the following release gates from
+[#536](https://github.com/microsoft/TypeChat/issues/536):
+
+1. **Upstream support and ownership:** establish a sufficiently stable supported
+   WASM host/artifact contract, or obtain the owner's explicit decision to
+   maintain an experimental integration with upgrade and rollback ownership.
+   The upstream PR was merged, but still labels the WASM artifact, package, and
+   host experimental and subject to change without notice.
+2. **Supported API boundary:** review the opt-in asynchronous entry point,
+   loading/errors, cancellation, disposal, and asset ownership as a separate
+   supported API decision. This private prototype does not establish that API.
+3. **Accepted target-device budgets:** agree download, startup, responsiveness,
+   and total-memory limits, then measure the intended devices against them.
+   Passing provisional byte/linear-memory ceilings does not certify the sampled
+   browser-process costs or a production latency budget.
+4. **Deployment and compatibility evidence:** complete the required target
+   browser/device and production CSP/CDN coverage, including applicable
+   macOS/Safari and mobile/low-memory targets. Playwright WebKit on Windows and
+   historical focused retail Firefox probes are not substitutes.
+5. **Separately reviewed mainline integration:** preserve normal Node/CJS/ESM
+   behavior and dependency isolation, retain validation/repair guarantees, and
+   explicitly maintain the experimental browser/parity/recovery test commands.
+   Green ordinary CI alone does not execute or certify that matrix.
+
+Keep this PR a draft and keep #534 and #536 open pending those decisions. No
+owner exception, release commitment, or approval to merge is implied by these
+results.
 The existing root-package Node-proxy bundling problem remains separate; this
 package does not fix that public entry point or automatically resolve #534.

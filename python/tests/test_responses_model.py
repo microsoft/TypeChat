@@ -55,6 +55,7 @@ class _Request(TypedDict):
     model: str
     input: list[_InputSection]
     stream: Literal[False]
+    temperature: NotRequired[float]
 
 
 class _Responses:
@@ -68,8 +69,13 @@ class _Responses:
 
     async def create(
         self, *, model: str, input: list[_InputSection], stream: Literal[False],
+        **options: float,
     ) -> object:
-        self.requests.append({"model": model, "input": deepcopy(input), "stream": stream})
+        assert set(options) <= {"temperature"}
+        request: _Request = {"model": model, "input": deepcopy(input), "stream": stream}
+        if "temperature" in options:
+            request["temperature"] = options["temperature"]
+        self.requests.append(request)
         output = next(self._outputs)
         if isinstance(output, BaseException):
             raise output
@@ -113,7 +119,7 @@ def _sdk_object(value: object) -> object:
 
 def _model(
     outputs: Sequence[object], use_client: bool, mock_client: MockClient,
-    *, temperature: float | None = 0.0, token_provider: typechat.TokenProvider | None = None,
+    *, temperature: float | None = None, token_provider: typechat.TokenProvider | None = None,
 ) -> tuple[typechat.TypeChatLanguageModel, list[_Request]]:
     if use_client:
         client = _Client(_Responses([_sdk_object(output) for output in outputs]))
@@ -212,8 +218,26 @@ def test_responses_preserve_text_roles_and_send_only_responses_fields(
     ]
     original = [message.copy() for message in prompt]
     assert _complete(model, prompt) == typechat.Success("Hello!")
-    assert requests == [{"model": "my-deployment", "input": original, "stream": False}]
+    assert requests == [{
+        "model": "my-deployment", "input": original, "stream": False,
+        **({"temperature": temperature} if temperature is not None else {}),
+    }]
     assert prompt == original
+
+
+def test_responses_client_omits_unspecified_temperature():
+    client = _Client(_Responses([_response()]))
+    model = typechat.create_openai_language_model_from_client(client, "model", use_responses_api=True)
+    assert _complete(model) == typechat.Success("Hello!")
+    assert "temperature" not in client.responses.requests[0]
+
+
+@pytest.mark.parametrize("temperature", [float("nan"), float("inf"), -float("inf"), True])
+def test_responses_client_rejects_invalid_temperature(temperature: float):
+    with pytest.raises(ValueError, match="Temperature must be a finite number or None"):
+        typechat.create_openai_language_model_from_client(
+            _Client(_Responses([])), "model", use_responses_api=True, temperature=temperature,
+        )
 
 
 @pytest.mark.parametrize("use_client", [False, True])
@@ -484,6 +508,7 @@ def test_http_factories_preserve_complete_destinations_and_model_placement(
     assert str(requests[0].url) == endpoint
     assert json.loads(requests[0].content) == {
         "model": "deployment", "input": [{"role": "user", "content": "hello"}], "stream": False,
+        **({"temperature": temperature} if temperature is not None else {}),
     }
     if azure:
         assert requests[0].headers["api-key"] == "literal-key"
@@ -555,7 +580,11 @@ def test_dictionary_factory_supports_responses_without_new_environment_names(
     )
     assert _complete(model) == typechat.Success("Hello!")
     assert json.loads(requests[0].content)["model"] == ("deployment" if azure else "model")
-    assert "temperature" not in json.loads(requests[0].content)
+    body = json.loads(requests[0].content)
+    if temperature is None:
+        assert "temperature" not in body
+    else:
+        assert body["temperature"] == temperature
     if azure:
         assert requests[0].headers["api-key"] == "identity"
     else:
@@ -799,6 +828,29 @@ class _Value:
 
 
 @pytest.mark.parametrize("use_client", [False, True])
+@pytest.mark.parametrize("legacy", [False, True], ids=["schema-first", "legacy"])
+def test_direct_image_request_uses_responses_wire_parts(use_client: bool, legacy: bool, mock_client: MockClient):
+    model, requests = _model([_response('{"value":"ok"}')], use_client, mock_client)
+    translator = typechat.TypeChatJsonTranslator(model, typechat.TypeChatValidator(_Value), _Value, use_legacy_prompt=legacy)
+    sections, wire = _image_prompts(detail="low")
+    parts = sections[1]["content"]
+
+    async def run() -> None:
+        async with _open_model(model):
+            assert await translator.translate(parts) == typechat.Success(_Value("ok"))
+
+    asyncio.run(run())
+    messages = requests[0]["input"]
+    assert [message["role"] for message in messages] == (["user"] if legacy else ["system", "user"])
+    content = messages[-1]["content"]
+    assert isinstance(content, list)
+    if legacy:
+        assert content[0]["type"] == content[-1]["type"] == "input_text"
+        content = content[1:-1]
+    assert content == wire[1]["content"]
+
+
+@pytest.mark.parametrize("use_client", [False, True])
 @pytest.mark.parametrize("with_images", [False, True])
 def test_translator_accepts_valid_responses_without_repair(
     use_client: bool, with_images: bool, mock_client: MockClient,
@@ -814,7 +866,9 @@ def test_translator_accepts_valid_responses_without_repair(
 
     assert asyncio.run(run()) == typechat.Success(_Value("validated"))
     assert len(requests) == 1
-    assert requests[0]["input"][:-1] == expected
+    assert requests[0]["input"][0]["role"] == "system"
+    assert requests[0]["input"][1:-1] == expected
+    assert requests[0]["input"][-1] == {"role": "user", "content": "get value"}
     assert preamble == original
 
 
@@ -838,8 +892,9 @@ def test_translator_validates_and_repairs_responses_without_changing_mode(
 
     asyncio.run(run())
     assert len(requests) == 2
-    assert requests[0]["input"][:-1] == expected
-    assert requests[0]["input"][-1]["role"] == "user"
+    assert requests[0]["input"][0]["role"] == "system"
+    assert requests[0]["input"][1:-1] == expected
+    assert requests[0]["input"][-1] == {"role": "user", "content": "get value"}
     assert requests[1]["input"][:-2] == requests[0]["input"]
     assert requests[1]["input"][-2] == {"role": "assistant", "content": initial}
     assert requests[1]["input"][-1]["role"] == "user"
@@ -865,7 +920,7 @@ def test_translator_preserves_final_failure_values_and_one_repair_default(
     assert result.has_value and result.value == {"value": 123}
     assert result.response_text == "not JSON"
     assert len(requests) == 2
-    assert all(request["input"][:len(expected)] == expected for request in requests)
+    assert all(request["input"][1:1 + len(expected)] == expected for request in requests)
     assert preamble == original
 
 
@@ -889,7 +944,7 @@ def test_model_output_failure_stops_translation_without_an_additional_repair(
     result = asyncio.run(run())
     assert isinstance(result, typechat.Failure)
     assert len(requests) == (2 if after_repair else 1)
-    assert all(request["input"][:len(expected)] == expected for request in requests)
+    assert all(request["input"][1:1 + len(expected)] == expected for request in requests)
     assert preamble == original
     if after_repair:
         assert result.has_value and result.value == {"value": 123}
@@ -917,7 +972,7 @@ def test_responses_rejects_malformed_image_preambles_without_repair(
 
     result = asyncio.run(run())
     assert isinstance(result, typechat.Failure)
-    assert "section 0, part 0" in result.message
+    assert "section 1, part 0" in result.message
     assert not result.has_value and result.response_text is None
     assert requests == []
     provider.assert_not_called()
