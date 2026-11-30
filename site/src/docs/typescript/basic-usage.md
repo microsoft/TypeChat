@@ -82,11 +82,50 @@ export function createAzureOpenAILanguageModel(
 For even more convenience, TypeChat also provides a function to infer whether you're using OpenAI or Azure OpenAI.
 
 ```ts
-export function createLanguageModel(env: Record<string, string | undefined>): TypeChatLanguageModel
+export function createLanguageModel(
+    env: Record<string, string | undefined>,
+    options?: Pick<LanguageModelOptions, "temperature">
+): TypeChatLanguageModel
 ```
 
 With `createLanguageModel`, you can populate your environment variables and pass them in.
 Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get a model of the appropriate type.
+
+<h4 id="configuring-temperature">Configuring temperature</h4>
+
+The HTTP factories and `createOpenAILanguageModelFromClient` accept
+`temperature?: number | null` in their options:
+
+| Value | Request behavior |
+| --- | --- |
+| Unspecified or `undefined` | Send `temperature: 0`, preserving the existing default |
+| A finite number, including `0` | Send that number |
+| `null` | Omit the field entirely; do not send JSON `null` |
+
+```ts
+const model = createLanguageModel(process.env, { temperature: null });
+const azureModel = createAzureOpenAILanguageModel(undefined, chatCompletionsEndpoint, {
+    tokenProvider,
+    temperature: null
+});
+const responsesModel = createOpenAILanguageModelFromClient(client, modelOrDeployment, {
+    useResponsesApi: true,
+    temperature: 0
+});
+```
+
+The option applies to both Chat Completions and Responses wherever that API is
+supported by the factory. Omission uses the service's or configured client's
+default; it does not mean temperature zero. Non-finite values are rejected when
+constructing the model. The provider determines which finite values it accepts.
+
+Temperature support depends on the model and reasoning mode, not on Responses
+versus Chat Completions. For example, OpenAI documents
+[model-specific sampling restrictions](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.2)
+for GPT-5.2. Configure the option for your deployment. TypeChat does not guess
+capabilities from names, change reasoning effort, or silently retry without a
+rejected parameter. Authentication, API selection, retries, validation, and repair
+otherwise remain unchanged. No new environment-variable names are required.
 
 #### Using a bearer-token provider
 
@@ -143,8 +182,9 @@ const responsesModel = createOpenAILanguageModelFromClient(client, modelOrDeploy
 
 Chat Completions is the default and calls `client.chat.completions.create`. Responses mode
 is explicit and calls `client.responses.create`; a Chat-only client does not need a
-`responses` property. TypeChat requests non-streaming output at temperature zero, with
-`n=1` only for Chat Completions.
+`responses` property. TypeChat requests non-streaming output with `n=1` only for
+Chat Completions. Temperature defaults to zero and can be configured or omitted as
+described above.
 
 The adapter exposes only `complete`, retaining the supplied client's endpoint, API version,
 authentication, retry/timeout settings, and ownership. It does not configure or close the

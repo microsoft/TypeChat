@@ -79,6 +79,24 @@ To customize both kinds, implement `getLegacyPromptParts()` instead of replacing
 `createRequestPrompt`. Validation, repair, and model retry settings
 are independent of layout. See the [TypeScript usage and migration examples](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/).
 
+### Model temperature
+
+The HTTP factories and configured-client adapter accept `temperature` in their
+options. Both Chat Completions and Responses retain the default of `0`. Pass a
+finite number to send that value, or `null` to omit the parameter entirely:
+
+```ts
+import { createLanguageModel } from "typechat";
+
+const model = createLanguageModel(process.env, { temperature: null });
+```
+
+Omission uses the service's or configured client's default, not temperature zero.
+Support depends on the model and reasoning mode, not simply on which API is used.
+TypeChat does not infer capabilities, disable reasoning, or retry a rejected
+temperature with a different value. See the
+[temperature guide](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#configuring-temperature).
+
 ### Running the tests
 
 Run the test suite with `npm test`. Package tests verify named and default imports,

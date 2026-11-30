@@ -55,6 +55,7 @@ class _Request(TypedDict):
     model: str
     input: list[_InputSection]
     stream: Literal[False]
+    temperature: NotRequired[float]
 
 
 class _Responses:
@@ -68,8 +69,13 @@ class _Responses:
 
     async def create(
         self, *, model: str, input: list[_InputSection], stream: Literal[False],
+        **options: float,
     ) -> object:
-        self.requests.append({"model": model, "input": deepcopy(input), "stream": stream})
+        assert set(options) <= {"temperature"}
+        request: _Request = {"model": model, "input": deepcopy(input), "stream": stream}
+        if "temperature" in options:
+            request["temperature"] = options["temperature"]
+        self.requests.append(request)
         output = next(self._outputs)
         if isinstance(output, BaseException):
             raise output
@@ -113,7 +119,7 @@ def _sdk_object(value: object) -> object:
 
 def _model(
     outputs: Sequence[object], use_client: bool, mock_client: MockClient,
-    *, temperature: float | None = 0.0, token_provider: typechat.TokenProvider | None = None,
+    *, temperature: float | None = None, token_provider: typechat.TokenProvider | None = None,
 ) -> tuple[typechat.TypeChatLanguageModel, list[_Request]]:
     if use_client:
         client = _Client(_Responses([_sdk_object(output) for output in outputs]))
@@ -212,8 +218,26 @@ def test_responses_preserve_text_roles_and_send_only_responses_fields(
     ]
     original = [message.copy() for message in prompt]
     assert _complete(model, prompt) == typechat.Success("Hello!")
-    assert requests == [{"model": "my-deployment", "input": original, "stream": False}]
+    assert requests == [{
+        "model": "my-deployment", "input": original, "stream": False,
+        **({"temperature": temperature} if temperature is not None else {}),
+    }]
     assert prompt == original
+
+
+def test_responses_client_omits_unspecified_temperature():
+    client = _Client(_Responses([_response()]))
+    model = typechat.create_openai_language_model_from_client(client, "model", use_responses_api=True)
+    assert _complete(model) == typechat.Success("Hello!")
+    assert "temperature" not in client.responses.requests[0]
+
+
+@pytest.mark.parametrize("temperature", [float("nan"), float("inf"), -float("inf"), True])
+def test_responses_client_rejects_invalid_temperature(temperature: float):
+    with pytest.raises(ValueError, match="Temperature must be a finite number or None"):
+        typechat.create_openai_language_model_from_client(
+            _Client(_Responses([])), "model", use_responses_api=True, temperature=temperature,
+        )
 
 
 @pytest.mark.parametrize("use_client", [False, True])
@@ -484,6 +508,7 @@ def test_http_factories_preserve_complete_destinations_and_model_placement(
     assert str(requests[0].url) == endpoint
     assert json.loads(requests[0].content) == {
         "model": "deployment", "input": [{"role": "user", "content": "hello"}], "stream": False,
+        **({"temperature": temperature} if temperature is not None else {}),
     }
     if azure:
         assert requests[0].headers["api-key"] == "literal-key"
@@ -555,7 +580,11 @@ def test_dictionary_factory_supports_responses_without_new_environment_names(
     )
     assert _complete(model) == typechat.Success("Hello!")
     assert json.loads(requests[0].content)["model"] == ("deployment" if azure else "model")
-    assert "temperature" not in json.loads(requests[0].content)
+    body = json.loads(requests[0].content)
+    if temperature is None:
+        assert "temperature" not in body
+    else:
+        assert body["temperature"] == temperature
     if azure:
         assert requests[0].headers["api-key"] == "identity"
     else:

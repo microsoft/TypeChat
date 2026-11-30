@@ -103,13 +103,17 @@ TypeChat's schema validation and bounded repair.
 See the [Responses API guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#using-the-responses-api)
 and [minimal HTTP/client example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py).
 
-All four model factories accept a keyword-only `temperature` option. It defaults
-to `0.0` for Chat Completions, preserving existing behavior. In Chat Completions
-mode, pass `temperature=None` to omit the parameter entirely and use the
-configured client's or service's default, for example with reasoning models
-that reject explicit sampling parameters. Responses requests always omit
-temperature, regardless of this option. This does not disable reasoning, change
-authentication, or select a different API.
+All four model factories accept a keyword-only `temperature` option. Leaving it
+unspecified preserves the defaults: `0.0` for Chat Completions and omission for
+Responses. Pass a finite number to send that value with either API, or
+`temperature=None` to omit the parameter entirely (not send JSON `null`) and use
+the configured client's or service's default.
+
+Support depends on the model and reasoning mode, not the API variant. TypeChat
+does not guess capabilities, disable reasoning, or silently retry without a
+rejected parameter. Previously Responses ignored explicit numeric temperatures;
+it now honors them. Remove the option or pass `None` if you relied on omission.
+See the [temperature guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#configuring-temperature).
 
 ## Text and image prompts
 

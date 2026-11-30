@@ -79,7 +79,7 @@ def create_openai_language_model(
     org: str = "",
     *,
     use_responses_api: bool = False,
-    temperature: float | None = 0.0,
+    temperature: float | None = ...,
 ):
     ...
 
@@ -90,7 +90,7 @@ def create_azure_openai_language_model(
     token_provider: TokenProvider | None = None,
     use_responses_api: bool = False,
     model: str | None = None,
-    temperature: float | None = 0.0,
+    temperature: float | None = ...,
 ): ...
 ```
 
@@ -103,7 +103,7 @@ def create_language_model(
     *,
     use_responses_api: bool = False,
     model: str | None = None,
-    temperature: float | None = 0.0,
+    temperature: float | None = ...,
 ) -> TypeChatLanguageModel: ...
 ```
 
@@ -286,12 +286,13 @@ Completions mode for services that do not support Responses.
 See the [runnable Responses example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py)
 for a standalone HTTP call and a function accepting an application-owned client.
 
-#### Configuring temperature
+<h4 id="configuring-temperature">Configuring temperature</h4>
 
-All four model factories accept a keyword-only `temperature: float | None`
-option for Chat Completions. Leaving it unspecified retains the existing `0.0`
-setting. Pass a number to configure it, or `None` to omit the field entirely
-(not send JSON `null`) and use the configured client's or service's default:
+All four model factories accept a keyword-only `temperature` option for either
+Chat Completions or Responses. Leaving it unspecified preserves the defaults:
+`0.0` for Chat Completions and omission for Responses. Pass a finite number to
+send that value, or `None` to omit the field entirely (not send JSON `null`) and
+use the configured client's or service's default:
 
 ```py
 model = create_azure_openai_language_model(
@@ -304,15 +305,28 @@ model = create_azure_openai_language_model(
 model = create_openai_language_model_from_client(
     openai_client,
     model="my-model-or-azure-deployment",
-    temperature=None,
+    use_responses_api=True,
+    temperature=0.0,
 )
 ```
 
-Omission supports reasoning models that reject explicit sampling parameters,
-including models that do not support disabling reasoning. It does not set a
-reasoning effort, infer model capabilities, change authentication, or switch APIs.
-Other client settings, ownership, retries, and timeouts are unchanged.
-Responses requests always omit temperature, regardless of this option.
+Temperature support depends on the model and reasoning mode, not on the API
+variant. For example, OpenAI documents
+[model-specific sampling restrictions](https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.2)
+for GPT-5.2. Configure the option for your deployment. Omission supports models
+that reject explicit sampling parameters, including those that cannot disable
+reasoning; it does not mean temperature zero.
+
+Non-finite or non-numeric values are rejected when constructing the model. The
+provider determines which finite values it accepts. TypeChat does not change
+reasoning effort, infer capabilities from names, switch APIs, or silently retry
+after removing a rejected temperature. Other client settings, ownership,
+authentication, retries, validation, and repair remain unchanged.
+
+**Compatibility note:** Responses previously ignored explicit numeric
+temperatures. It now honors them. Calls without this option still omit it; remove
+the option or pass `None` if you previously passed a number while relying on
+omission.
 
 #### Using OpenAI-compatible gateways
 

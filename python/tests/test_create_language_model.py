@@ -124,3 +124,42 @@ def test_http_factories_forward_optional_temperature(kind: str, temperature: flo
         pytest.fail("Unexpected factory case.")
     assert model.temperature == temperature
     asyncio.run(model.__aexit__(None, None, None))
+
+
+@pytest.mark.parametrize("kind", ["direct", "openai", "azure-key", "azure-token", "env-openai", "env-azure"])
+@pytest.mark.parametrize("use_responses_api", [False, True])
+def test_unspecified_temperature_preserves_each_api_default(kind: str, use_responses_api: bool):
+    endpoint = "https://example.invalid/opaque"
+    if kind == "direct":
+        model = HttpxLanguageModel(endpoint, {}, {"model": "model"}, use_responses_api=use_responses_api)
+    elif kind == "openai":
+        model = typechat.create_openai_language_model(
+            "key", "model", endpoint, use_responses_api=use_responses_api,
+        )
+    elif kind in ("azure-key", "azure-token"):
+        model = typechat.create_azure_openai_language_model(
+            None if kind == "azure-token" else "key", endpoint, model="model",
+            token_provider=(lambda: "token") if kind == "azure-token" else None,
+            use_responses_api=use_responses_api,
+        )
+    elif kind in ("env-openai", "env-azure"):
+        settings: dict[str, str | None] = (
+            {"OPENAI_API_KEY": "key", "OPENAI_ENDPOINT": endpoint, "OPENAI_MODEL": "model"}
+            if kind == "env-openai" else
+            {"AZURE_OPENAI_API_KEY": "key", "AZURE_OPENAI_ENDPOINT": endpoint}
+        )
+        model = typechat.create_language_model(settings, model="model", use_responses_api=use_responses_api)
+    else:
+        pytest.fail("Unexpected factory case.")
+    assert model.temperature == (None if use_responses_api else 0.0)
+    asyncio.run(model.__aexit__(None, None, None))
+
+
+@pytest.mark.parametrize("use_responses_api", [False, True])
+@pytest.mark.parametrize("temperature", [float("nan"), float("inf"), -float("inf"), True])
+def test_http_factories_reject_invalid_temperature(use_responses_api: bool, temperature: float):
+    with pytest.raises(ValueError, match="Temperature must be a finite number or None"):
+        typechat.create_openai_language_model(
+            "key", "model", "https://example.invalid/opaque",
+            use_responses_api=use_responses_api, temperature=temperature,
+        )
