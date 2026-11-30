@@ -1,5 +1,10 @@
 # Experimental browser/WASM validator
 
+> **EXPERIMENTAL - SOURCE-ONLY, OPT-IN PROTOTYPE.**
+> APIs and upstream compiler support may change without notice. Clone and build
+> from source using the commands below; installing the published `typechat`
+> package does not include this private experiment. Not production-supported.
+
 Private investigation for [#536](https://github.com/microsoft/TypeChat/issues/536),
 under [#534](https://github.com/microsoft/TypeChat/issues/534). This is an isolated
 prototype, **not a published package, supported browser release, or merge approval**.
@@ -518,10 +523,18 @@ Rollback is to stop opting into this package and its assets. The ordinary Node
 backend remains available and does not require the experimental dependencies.
 Keep the prototype out of the default workspace/build until reviewed explicitly.
 
-**2026-11-30 recommendation: GO for continued isolated prototype evaluation;
-NO-GO for a supported browser release or mainline merge.** The current-main
+**2026-11-30 recommendation: suitable for isolated experimental evaluation;
+not ready as a supported browser release.** The current-main
 integration, recorded conformance checks, and provisional payload/linear-memory
-budgets pass. They do not settle the following release gates from
+budgets pass.
+
+An explicitly experimental repository merge is a separate owner-reviewed
+decision, including acceptance of the upstream dependency and maintenance risks.
+It makes the source available for opt-in evaluation; it does not publish this
+private package, add it to the default workspaces, replace the native Node
+backend, or promise a supported browser API.
+
+The following supported-release gates remain from
 [#536](https://github.com/microsoft/TypeChat/issues/536):
 
 1. **Upstream support and ownership:** establish a sufficiently stable supported
@@ -540,13 +553,15 @@ budgets pass. They do not settle the following release gates from
    browser/device and production CSP/CDN coverage, including applicable
    macOS/Safari and mobile/low-memory targets. Playwright WebKit on Windows and
    historical focused retail Firefox probes are not substitutes.
-5. **Separately reviewed mainline integration:** preserve normal Node/CJS/ESM
+5. **Supported distribution and regression coverage:** preserve normal Node/CJS/ESM
    behavior and dependency isolation, retain validation/repair guarantees, and
    explicitly maintain the experimental browser/parity/recovery test commands.
    Green ordinary CI alone does not execute or certify that matrix.
 
-Keep this PR a draft and keep #534 and #536 open pending those decisions. No
-owner exception, release commitment, or approval to merge is implied by these
-results.
+Approval, ready status, and any merge remain the human owner's decisions. Keep
+#534 and #536 open for the outstanding support and deployment work; merging the
+isolated experiment alone does not satisfy those supported-release criteria.
+No owner exception, release commitment, or approval to merge is implied by test
+results or experimental labeling.
 The existing root-package Node-proxy bundling problem remains separate; this
 package does not fix that public entry point or automatically resolve #534.
