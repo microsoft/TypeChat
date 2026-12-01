@@ -1,6 +1,6 @@
 import types
 from dataclasses import dataclass, field
-from typing import Annotated, Never
+from typing import Annotated, Generic, Never, TypeVar
 
 import pytest
 from pydantic import BeforeValidator
@@ -8,6 +8,38 @@ from typing_extensions import TypedDict  # Pydantic rejects typing.TypedDict on 
 
 import typechat
 import typechat._internal.validator as validator_module
+
+# ---------------------------------------------------------------------------
+# Fixtures for inherited-generic-dataclass tests (issue #550)
+# ---------------------------------------------------------------------------
+
+_T = TypeVar("_T")
+_U = TypeVar("_U")
+
+
+@dataclass
+class _Box(Generic[_T]):
+    item: _T
+
+
+@dataclass
+class _IntBox(_Box[int]):
+    label: str = "default"
+
+
+@dataclass
+class _ListBox(_Box[list[_U]], Generic[_U]):
+    own: _U | None = None
+
+
+@dataclass
+class _StrListBox(_ListBox[str]):
+    pass
+
+
+@dataclass
+class _IntBoxChild(_IntBox):
+    extra: str = "child"
 
 
 @dataclass
@@ -95,3 +127,97 @@ def test_recursion_error_while_formatting_diagnostic_returns_failure(monkeypatch
     assert result.value is invalid
     assert "Validation path `b`" in result.message
     assert "<non-JSON str>" in result.message
+
+
+# ---------------------------------------------------------------------------
+# Tests for inherited-generic-dataclass validation (issue #550)
+# ---------------------------------------------------------------------------
+
+class TestInheritedGenericDataclass:
+    """
+    TypeChatValidator must enforce the concrete types of fields that are
+    inherited from a specialised generic base class.  For example, given::
+
+        @dataclass
+        class Box(Generic[T]):
+            item: T
+
+        @dataclass
+        class IntBox(Box[int]):
+            pass
+
+    ``TypeChatValidator(IntBox).validate_object({"item": "bad"})`` must return a
+    ``Failure`` because ``"bad"`` is not an ``int``, even though Pydantic's default
+    ``TypeAdapter(IntBox)`` schema does not constrain the type of ``item``.
+    """
+
+    # -- _IntBox (Box[int]) --------------------------------------------------
+
+    def test_intbox_valid_int(self) -> None:
+        v = typechat.TypeChatValidator(_IntBox)
+        result = v.validate_object({"item": 2})
+        assert result == typechat.Success(_IntBox(item=2))
+
+    def test_intbox_valid_int_with_label(self) -> None:
+        v = typechat.TypeChatValidator(_IntBox)
+        result = v.validate_object({"item": 42, "label": "hi"})
+        assert result == typechat.Success(_IntBox(item=42, label="hi"))
+
+    def test_intbox_rejects_string_for_int_field(self) -> None:
+        """A string must NOT be accepted for a field specialised to int."""
+        v = typechat.TypeChatValidator(_IntBox)
+        result = v.validate_object({"item": "bad", "label": "x"})
+        assert isinstance(result, typechat.Failure)
+        assert "item" in result.message
+
+    def test_intbox_rejects_float_for_int_field(self) -> None:
+        v = typechat.TypeChatValidator(_IntBox)
+        result = v.validate_object({"item": 1.5, "label": "x"})
+        assert isinstance(result, typechat.Failure)
+        assert "item" in result.message
+
+    def test_intbox_missing_required_field_returns_failure(self) -> None:
+        v = typechat.TypeChatValidator(_IntBox)
+        result = v.validate_object({"label": "x"})
+        assert isinstance(result, typechat.Failure)
+
+    # -- _StrListBox (ListBox[str], which is Box[list[str]]) -----------------
+
+    def test_strlistbox_valid(self) -> None:
+        v = typechat.TypeChatValidator(_StrListBox)
+        result = v.validate_object({"item": ["a", "b"]})
+        assert result == typechat.Success(_StrListBox(item=["a", "b"]))
+
+    def test_strlistbox_rejects_int_elements(self) -> None:
+        """Elements of the list must be strings, not ints."""
+        v = typechat.TypeChatValidator(_StrListBox)
+        result = v.validate_object({"item": [1, 2]})
+        assert isinstance(result, typechat.Failure)
+
+    # -- _IntBoxChild (IntBox child class) -----------------------------------
+
+    def test_intboxchild_valid(self) -> None:
+        v = typechat.TypeChatValidator(_IntBoxChild)
+        result = v.validate_object({"item": 7})
+        assert result == typechat.Success(_IntBoxChild(item=7))
+
+    def test_intboxchild_rejects_string_for_int_field(self) -> None:
+        v = typechat.TypeChatValidator(_IntBoxChild)
+        result = v.validate_object({"item": "bad"})
+        assert isinstance(result, typechat.Failure)
+        assert "item" in result.message
+
+    # -- return type is the original class, not a resolved copy --------------
+
+    def test_intbox_success_returns_original_type(self) -> None:
+        """The Success value must be an instance of IntBox, not a resolved copy."""
+        v = typechat.TypeChatValidator(_IntBox)
+        result = v.validate_object({"item": 3})
+        assert isinstance(result, typechat.Success)
+        assert type(result.value) is _IntBox
+
+    def test_strlistbox_success_returns_original_type(self) -> None:
+        v = typechat.TypeChatValidator(_StrListBox)
+        result = v.validate_object({"item": ["x"]})
+        assert isinstance(result, typechat.Success)
+        assert type(result.value) is _StrListBox
