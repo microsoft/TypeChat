@@ -577,12 +577,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     in_constructor = field.init or optional or not is_init_var
                     redeclared = attr_name in own_annotations
                     base_properties = _base_interface_properties(raw_but_filtered_bases, attr_name)
+                    bases_disagree = len({required for required, _ in base_properties}) > 1
                     if base_properties and (is_init_var or any(from_init_var for _, from_init_var in base_properties)):
                         # The interface of this class extends the ones of its bases, so it cannot
                         # make a property of a base optional, or take it away, and the bases
                         # have to agree with each other when the property is left to them.
                         if is_init_var and not redeclared:
-                            if len({required for required, _ in base_properties}) > 1:
+                            if bases_disagree and optional:
                                 errors.append(f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented.")
                         elif not in_constructor:
                             errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
@@ -590,8 +591,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             errors.append(f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented.")
                     if is_init_var:
                         # An InitVar this class does not redeclare is left to the base interface,
-                        # which already has it with the base's type arguments applied.
-                        if not redeclared and attr_name in base_attributes:
+                        # which already has it with the base's type arguments applied. When the
+                        # bases disagree, the required one that wins is declared here as well,
+                        # which satisfies the base that has it as optional.
+                        if not redeclared and attr_name in base_attributes and (optional or not bases_disagree):
                             continue
                         if not in_constructor:
                             continue

@@ -115,6 +115,11 @@ class DisagreeingBases(OptionalInitVariableBase, RequiredInitVariableBase):
 
 
 @dataclass
+class RequiredBaseFirst(RequiredInitVariableBase, OptionalInitVariableBase):
+    pass
+
+
+@dataclass
 class DisagreeingBasesOverride(OptionalInitVariableBase, RequiredInitVariableBase):
     value: InitVar[int] = 3
 
@@ -307,6 +312,16 @@ def test_inherited_init_variable_is_checked_against_every_base() -> None:
     assert result.errors == [
         "'DisagreeingBasesOverride.value' is optional, but a base class requires it, which cannot be represented."
     ]
+
+
+def test_required_inherited_init_variable_satisfies_an_optional_base() -> None:
+    body = interface_body(RequiredBaseFirst)
+    assert body.startswith("interface RequiredBaseFirst extends RequiredInitVariableBase, OptionalInitVariableBase {\n")
+    assert "    value: number;\n" in body
+
+    json_schema = TypeAdapter(RequiredBaseFirst).json_schema()
+    assert json_schema["required"] == ["value"]
+    assert required_by_property(RequiredBaseFirst) == {"value": True}
 
 
 def test_init_variable_can_replace_a_class_variable_of_the_base() -> None:
