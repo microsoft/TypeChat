@@ -79,6 +79,16 @@ To customize both kinds, implement `getLegacyPromptParts()` instead of replacing
 `createRequestPrompt`. Validation, repair, and model retry settings
 are independent of layout. See the [TypeScript usage and migration examples](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/).
 
+### Numeric model output
+
+The translator rejects JSON numbers that overflow JavaScript's finite number range,
+such as `1e400`, including inside nested objects and arrays. JavaScript parses these
+as `Infinity` or `-Infinity`, which would otherwise serialize as `null` during
+TypeScript validation. They follow the JSON parse-failure path: one repair attempt
+by default, or an immediate failure when `translator.attemptRepair` is `false`.
+This does not add arbitrary-precision arithmetic or change JavaScript's normal
+rounding of finite numbers.
+
 ### Model temperature
 
 The HTTP factories and configured-client adapter accept `temperature` in their
