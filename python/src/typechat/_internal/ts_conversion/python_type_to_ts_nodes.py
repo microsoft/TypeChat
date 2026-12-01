@@ -10,7 +10,7 @@ import sys
 import tokenize
 import typing
 import typing_extensions
-from dataclasses import MISSING, Field, dataclass
+from dataclasses import MISSING, Field, InitVar, dataclass
 from types import NoneType, UnionType
 from typing_extensions import (
     Annotated,
@@ -255,6 +255,37 @@ def _declaring_class(py_type: type, attr_name: str) -> type:
         if attr_name in own_annotations:
             return base
     return py_type
+
+
+def _inherited_dataclass_field(py_type: type, attr_name: str) -> Field[Any] | None:
+    """The field a dataclass would have inherited for `attr_name`, had it not declared its own."""
+    for base in py_type.__mro__[1:]:
+        base_fields: dict[str, Field[Any]] = getattr(base, "__dataclass_fields__", {})
+        if attr_name in base_fields:
+            return base_fields[attr_name]
+    return None
+
+
+def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object) -> Any:
+    """Resolve quoted types inside `InitVar[...]`, which `get_type_hints` does not look into."""
+    owner = _declaring_class(py_type, attr_name)
+
+    def holder() -> None: ...
+
+    holder.__annotations__ = {"value": init_var_type}
+    module = sys.modules.get(owner.__module__)
+    type_params: dict[str, object] = {
+        type_param.__name__: type_param
+        for type_param in getattr(owner, "__type_params__", ()) or getattr(owner, "__parameters__", ())
+    }
+    return get_type_hints(
+        holder,
+        globalns=dict(vars(module)) if module is not None else {},
+        # A class defined inside a function is not in its module's namespace,
+        # and neither are its type parameters, so make both visible by name.
+        localns={**type_params, owner.__name__: owner, **vars(owner)},
+        include_extras=True,
+    )["value"]
 
 
 def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTranslationResult:
@@ -510,12 +541,48 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 if comment == dataclass_doc:
                     comment = ""
 
+                try:
+                    own_annotations = inspect.get_annotations(py_type)
+                except Exception:
+                    own_annotations = annotated_members
+
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
                     type_hint = annotated_members[attr_name]
                     if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
                         continue
                     optional = not(field.default is MISSING and field.default_factory is MISSING)
+                    # An InitVar is not stored on the instance, but it is a constructor
+                    # argument, so the JSON object has to provide it like any other field.
+                    if type_hint is InitVar or isinstance(type_hint, InitVar):
+                        # An InitVar this class does not redeclare is left to the base interface,
+                        # which already has it with the base's type arguments applied.
+                        if attr_name not in own_annotations and attr_name in base_attributes:
+                            continue
+                        # Without a default, `field(init=False)` takes it out of the constructor.
+                        in_constructor = field.init or optional
+                        base_field = _inherited_dataclass_field(py_type, attr_name)
+                        if base_field is not None and attr_name in base_attributes:
+                            # The interface of this class extends the one of its base, so it
+                            # cannot make a property of the base optional, or take it away.
+                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
+                            if base_field.init or base_optional:
+                                if not in_constructor:
+                                    errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
+                                elif optional and not base_optional:
+                                    errors.append(f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented.")
+                        if not in_constructor:
+                            continue
+                    if type_hint is InitVar:
+                        type_hint = cast(Any, Any)
+                    elif isinstance(type_hint, InitVar):
+                        try:
+                            type_hint = _resolve_init_var_type(py_type, attr_name, cast(Any, type_hint).type)
+                        except NameError as exc:
+                            errors.append(
+                                f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
+                            )
+                            type_hint = cast(Any, Any)
                     # A field inherited from `Box[int]` is written in terms of `Box`'s own type
                     # parameter, which is not a type parameter of the class being declared.
                     type_hint = _substitute_type_arguments(

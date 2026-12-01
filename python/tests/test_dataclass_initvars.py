@@ -1,0 +1,292 @@
+import asyncio
+import re
+from dataclasses import InitVar, dataclass, field
+from typing import Annotated, Any, Generic, TypeVar
+
+import pytest
+from pydantic import TypeAdapter
+from typing_extensions import override
+
+from typechat import (
+    Failure,
+    PromptSection,
+    Result,
+    Success,
+    TypeChatJsonTranslator,
+    TypeChatLanguageModel,
+    TypeChatValidator,
+    python_type_to_typescript_schema,
+)
+
+
+@dataclass
+class InitVariables:
+    name: str
+    repeat: InitVar[int]
+    separator: InitVar[Annotated[str | None, "Placed between the copies."]] = None
+
+    def __post_init__(self, repeat: int, separator: str | None) -> None:
+        self.name = (separator or "").join([self.name] * repeat)
+
+
+@dataclass
+class InheritedInitVariables(InitVariables):
+    extra: str = "fake"
+
+
+@dataclass
+class BareInitVariable:
+    name: str
+    anything: InitVar = None  # type: ignore
+
+
+@dataclass
+class QuotedInitVariables:
+    name: str
+    repeat: InitVar["int"]
+    tags: InitVar["list[Tag] | None"] = None
+
+    def __post_init__(self, repeat: int, tags: "list[Tag] | None") -> None:
+        self.name = self.name * repeat
+
+
+@dataclass
+class Tag:
+    label: str
+
+
+@dataclass
+class InheritedQuotedInitVariables(QuotedInitVariables):
+    extra: str = "fake"
+
+
+T = TypeVar("T")
+
+
+@dataclass
+class GenericInitVariable(Generic[T]):
+    name: str
+    value: InitVar["T"]
+
+
+@dataclass
+class ConcreteGenericInitVariable(GenericInitVariable[int]):
+    pass
+
+
+@dataclass
+class OptionalInitVariableOverride(InitVariables):
+    repeat: InitVar[int] = 2
+
+
+@dataclass
+class RemovedInitVariableOverride(InitVariables):
+    repeat: InitVar[int] = field(init=False)
+
+
+@dataclass
+class DefaultInitVariableOverride(InitVariables):
+    separator: InitVar[Annotated[str | None, "Placed between the copies."]] = "-"
+
+
+@dataclass
+class NarrowedInitVariableOverride(InitVariables):
+    separator: InitVar[str] = "-"  # type: ignore
+
+
+@dataclass
+class UnresolvedInitVariable:
+    name: str
+    value: InitVar["MissingType"]  # type: ignore
+
+
+@dataclass
+class NotInConstructor:
+    name: str
+    value: InitVar[int] = field(init=False)
+
+
+@dataclass
+class DefaultedNotInConstructor:
+    name: str
+    value: InitVar[int] = field(init=False, default=3)
+
+
+def interface_body(target: type[Any]) -> str:
+    result = python_type_to_typescript_schema(target)
+    assert not result.errors
+    schema = result.typescript_schema_str
+    start = schema.index(f"interface {target.__name__}")
+    return schema[start : schema.index("}\n", start)]
+
+
+def required_by_property(target: type[Any]) -> dict[str, bool]:
+    """
+    The properties an object of `target` has once the interfaces it extends are taken
+    into account, and whether each is required. Fails if an interface makes a property
+    of one of its bases optional, which TypeScript does not allow.
+    """
+    result = python_type_to_typescript_schema(target)
+    assert not result.errors
+    schema = result.typescript_schema_str
+    properties: dict[str, bool] = {}
+    for cls in reversed(target.__mro__):
+        match = re.search(rf"^interface {cls.__name__}\b[^{{]*{{\n(.*?)^}}\n", schema, re.MULTILINE | re.DOTALL)
+        if match is None:
+            continue
+        for name, optional in re.findall(r"^    (\w+)(\??):", match.group(1), re.MULTILINE):
+            assert not (optional and properties.get(name)), f"{cls.__name__}.{name} loosens a required property"
+            properties[name] = not optional
+    return properties
+
+
+class CapturingModel(TypeChatLanguageModel):
+    def __init__(self) -> None:
+        super().__init__()
+        self.prompt: str | list[PromptSection] = ""
+
+    @override
+    async def complete(self, prompt: str | list[PromptSection]) -> Result[str]:
+        self.prompt = prompt
+        return Success('{"name": "ab", "repeat": 2}')
+
+
+@pytest.mark.parametrize("target", [InitVariables, InheritedInitVariables, BareInitVariable])
+def test_init_variables_match_constructor_arguments(target: type[Any]) -> None:
+    schema = python_type_to_typescript_schema(target)
+    assert not schema.errors
+    emitted = set(re.findall(r"^    (\w+)\??:", schema.typescript_schema_str, re.MULTILINE))
+    assert emitted == set(TypeAdapter(target).json_schema()["properties"])
+
+
+def test_init_variables_use_their_wrapped_type() -> None:
+    schema = python_type_to_typescript_schema(InitVariables).typescript_schema_str
+    assert "    repeat: number;\n" in schema
+    assert "    // Placed between the copies.\n    separator?: string | null;\n" in schema
+
+    bare_schema = python_type_to_typescript_schema(BareInitVariable).typescript_schema_str
+    assert "    anything?: any;\n" in bare_schema
+
+
+@pytest.mark.parametrize("target", [QuotedInitVariables, InheritedQuotedInitVariables])
+def test_quoted_init_variable_types_are_resolved(target: type[Any]) -> None:
+    result = python_type_to_typescript_schema(target)
+    assert not result.errors
+    schema = result.typescript_schema_str
+    assert "    repeat: number;\n" in schema
+    assert "    tags?: Tag[] | null;\n" in schema
+
+
+def test_local_init_variable_can_refer_to_its_own_class() -> None:
+    @dataclass
+    class Node:
+        name: str
+        parent: InitVar["Node | None"] = None
+
+    result = python_type_to_typescript_schema(Node)
+    assert not result.errors
+    assert "    parent?: Node | null;\n" in result.typescript_schema_str
+
+
+def test_local_generic_init_variable_can_refer_to_its_type_parameter() -> None:
+    T = TypeVar("T")
+
+    @dataclass
+    class Box(Generic[T]):
+        name: str
+        value: InitVar["T"]
+        others: InitVar["list[T] | None"] = None
+
+    result = python_type_to_typescript_schema(Box)
+    assert not result.errors
+    assert "interface Box<T> {\n" in result.typescript_schema_str
+    assert "    value: T;\n" in result.typescript_schema_str
+    assert "    others?: T[] | null;\n" in result.typescript_schema_str
+
+
+def test_inherited_init_variable_is_left_to_the_base_interface() -> None:
+    body = interface_body(ConcreteGenericInitVariable)
+    assert body.startswith("interface ConcreteGenericInitVariable extends GenericInitVariable<number> {\n")
+    assert "value" not in body
+    assert "T" not in re.findall(r"\b[A-Z]\b", body)
+    assert "    value: T;\n" in interface_body(GenericInitVariable)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        InitVariables,
+        InheritedInitVariables,
+        ConcreteGenericInitVariable,
+        DefaultInitVariableOverride,
+        NarrowedInitVariableOverride,
+        NotInConstructor,
+        DefaultedNotInConstructor,
+    ],
+)
+def test_whole_schema_matches_validation(target: type[Any]) -> None:
+    json_schema = TypeAdapter(target).json_schema()
+    required = set(json_schema.get("required", []))
+    assert required_by_property(target) == {name: name in required for name in json_schema["properties"]}
+
+
+def test_init_variable_override_keeps_its_own_declaration() -> None:
+    body = interface_body(DefaultInitVariableOverride)
+    assert "    // Placed between the copies.\n    separator?: string | null;\n" in body
+    assert "repeat" not in body
+
+    body = interface_body(NarrowedInitVariableOverride)
+    assert "    separator?: string;\n" in body
+    assert "repeat" not in body
+
+
+def test_init_variable_override_cannot_loosen_a_required_base_property() -> None:
+    result = python_type_to_typescript_schema(OptionalInitVariableOverride)
+    assert result.errors == [
+        "'OptionalInitVariableOverride.repeat' is optional, but a base class requires it, which cannot be represented."
+    ]
+
+
+def test_init_variable_override_cannot_remove_a_base_property() -> None:
+    result = python_type_to_typescript_schema(RemovedInitVariableOverride)
+    assert result.errors == [
+        "'RemovedInitVariableOverride.repeat' is excluded from the constructor, but a base class accepts it, which cannot be represented."
+    ]
+
+
+def test_unresolved_quoted_init_variable_type_is_reported() -> None:
+    result = python_type_to_typescript_schema(UnresolvedInitVariable)
+    assert result.errors == [
+        "Cannot resolve 'MissingType' in the InitVar annotation of 'UnresolvedInitVariable.value'."
+    ]
+    assert "    value: any;\n" in result.typescript_schema_str
+
+
+@pytest.mark.parametrize("target", [NotInConstructor, DefaultedNotInConstructor])
+def test_init_variables_excluded_from_the_constructor_match_validation(target: type[Any]) -> None:
+    json_schema = TypeAdapter(target).json_schema()
+    body = interface_body(target)
+    emitted = dict(re.findall(r"^    (\w+)(\??):", body, re.MULTILINE))
+    assert set(emitted) == set(json_schema["properties"])
+    assert {name for name, optional in emitted.items() if not optional} == set(json_schema["required"])
+
+
+def test_init_variable_excluded_from_the_constructor_is_not_required() -> None:
+    assert "value" not in interface_body(NotInConstructor)
+    assert "    value?: number;\n" in interface_body(DefaultedNotInConstructor)
+    assert isinstance(TypeChatValidator(NotInConstructor).validate_object({"name": "ab"}), Success)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [InitVariables, InheritedInitVariables, QuotedInitVariables, InheritedQuotedInitVariables],
+)
+def test_translator_accepts_init_variables(target: type[Any]) -> None:
+    validator = TypeChatValidator(target)
+    model = CapturingModel()
+    translator = TypeChatJsonTranslator(model, validator, target)
+    result = asyncio.run(translator.translate("Repeat ab twice."))
+    assert isinstance(result, Success)
+    assert result.value.name == "abab"
+    assert "repeat: number;" in str(model.prompt)
+    assert isinstance(validator.validate_object({"name": "ab"}), Failure)
