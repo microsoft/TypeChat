@@ -89,6 +89,19 @@ by default, or an immediate failure when `translator.attemptRepair` is `false`.
 This does not add arbitrary-precision arithmetic or change JavaScript's normal
 rounding of finite numbers.
 
+After installing development dependencies, run the focused offline regressions
+from `typescript/`:
+
+```sh
+npm run build
+node --test tests/numeric-output.test.mjs
+```
+
+These tests exercise the real TypeScript validator through both CommonJS and ESM
+entry points, including repair exhaustion after a schema error and rejection
+before null stripping or application instance validation. Responses are mocked;
+this is a parser/repair regression suite, not a model-quality or token-cost benchmark.
+
 ### Model temperature
 
 The HTTP factories and configured-client adapter accept `temperature` in their
