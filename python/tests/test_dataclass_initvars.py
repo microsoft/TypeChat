@@ -1,7 +1,7 @@
 import asyncio
 import re
 from dataclasses import InitVar, dataclass, field
-from typing import Annotated, Any, Generic, TypeVar
+from typing import Annotated, Any, ClassVar, Generic, TypeVar
 
 import pytest
 from pydantic import TypeAdapter
@@ -92,6 +92,42 @@ class DefaultInitVariableOverride(InitVariables):
 @dataclass
 class NarrowedInitVariableOverride(InitVariables):
     separator: InitVar[str] = "-"  # type: ignore
+
+
+@dataclass
+class OrdinaryFieldOverride(InitVariables):
+    repeat: int = 2
+
+
+@dataclass
+class OptionalInitVariableBase:
+    value: InitVar[int] = 1
+
+
+@dataclass
+class RequiredInitVariableBase:
+    value: InitVar[int]
+
+
+@dataclass
+class DisagreeingBases(OptionalInitVariableBase, RequiredInitVariableBase):
+    pass
+
+
+@dataclass
+class DisagreeingBasesOverride(OptionalInitVariableBase, RequiredInitVariableBase):
+    value: InitVar[int] = 3
+
+
+@dataclass
+class ClassVariableBase:
+    name: str
+    value: ClassVar[int]
+
+
+@dataclass
+class ClassVariableToInitVariable(ClassVariableBase):
+    value: InitVar[int] = 1  # type: ignore
 
 
 @dataclass
@@ -252,6 +288,31 @@ def test_init_variable_override_cannot_remove_a_base_property() -> None:
     assert result.errors == [
         "'RemovedInitVariableOverride.repeat' is excluded from the constructor, but a base class accepts it, which cannot be represented."
     ]
+
+
+def test_ordinary_field_cannot_loosen_a_required_base_init_variable() -> None:
+    result = python_type_to_typescript_schema(OrdinaryFieldOverride)
+    assert result.errors == [
+        "'OrdinaryFieldOverride.repeat' is optional, but a base class requires it, which cannot be represented."
+    ]
+
+
+def test_inherited_init_variable_is_checked_against_every_base() -> None:
+    result = python_type_to_typescript_schema(DisagreeingBases)
+    assert result.errors == [
+        "'DisagreeingBases.value' is required by one base class and optional in another, which cannot be represented."
+    ]
+
+    result = python_type_to_typescript_schema(DisagreeingBasesOverride)
+    assert result.errors == [
+        "'DisagreeingBasesOverride.value' is optional, but a base class requires it, which cannot be represented."
+    ]
+
+
+def test_init_variable_can_replace_a_class_variable_of_the_base() -> None:
+    assert "value" not in interface_body(ClassVariableBase)
+    assert "    value?: number;\n" in interface_body(ClassVariableToInitVariable)
+    assert required_by_property(ClassVariableToInitVariable) == {"name": True, "value": False}
 
 
 def test_unresolved_quoted_init_variable_type_is_reported() -> None:

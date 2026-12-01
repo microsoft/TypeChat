@@ -257,13 +257,31 @@ def _declaring_class(py_type: type, attr_name: str) -> type:
     return py_type
 
 
-def _inherited_dataclass_field(py_type: type, attr_name: str) -> Field[Any] | None:
-    """The field a dataclass would have inherited for `attr_name`, had it not declared its own."""
-    for base in py_type.__mro__[1:]:
-        base_fields: dict[str, Field[Any]] = getattr(base, "__dataclass_fields__", {})
-        if attr_name in base_fields:
-            return base_fields[attr_name]
-    return None
+def _base_interface_properties(bases: list[type], attr_name: str) -> list[tuple[bool, bool]]:
+    """
+    For each of `bases` whose interface has a property named `attr_name`:
+    whether that property is required, and whether it comes from an `InitVar`.
+    """
+    result: list[tuple[bool, bool]] = []
+    for base in bases:
+        origin = get_origin(base) or base
+        base_fields: dict[str, Field[Any]] = getattr(origin, "__dataclass_fields__", {})
+        base_field = base_fields.get(attr_name)
+        if base_field is None:
+            continue
+        try:
+            base_hint = get_type_hints(origin, include_extras=True).get(attr_name)
+        except Exception:
+            continue
+        # A ClassVar is not a property of the base interface at all.
+        if base_hint is ClassVar or get_origin(base_hint) is ClassVar:
+            continue
+        has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
+        is_init_var = base_hint is InitVar or isinstance(base_hint, InitVar)
+        if is_init_var and not (base_field.init or has_default):
+            continue
+        result.append((not has_default, is_init_var))
+    return result
 
 
 def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object) -> Any:
@@ -554,23 +572,27 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     optional = not(field.default is MISSING and field.default_factory is MISSING)
                     # An InitVar is not stored on the instance, but it is a constructor
                     # argument, so the JSON object has to provide it like any other field.
-                    if type_hint is InitVar or isinstance(type_hint, InitVar):
+                    is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
+                    # Without a default, `field(init=False)` takes an InitVar out of the constructor.
+                    in_constructor = field.init or optional or not is_init_var
+                    redeclared = attr_name in own_annotations
+                    base_properties = _base_interface_properties(raw_but_filtered_bases, attr_name)
+                    if base_properties and (is_init_var or any(from_init_var for _, from_init_var in base_properties)):
+                        # The interface of this class extends the ones of its bases, so it cannot
+                        # make a property of a base optional, or take it away, and the bases
+                        # have to agree with each other when the property is left to them.
+                        if is_init_var and not redeclared:
+                            if len({required for required, _ in base_properties}) > 1:
+                                errors.append(f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented.")
+                        elif not in_constructor:
+                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
+                        elif optional and any(required for required, _ in base_properties):
+                            errors.append(f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented.")
+                    if is_init_var:
                         # An InitVar this class does not redeclare is left to the base interface,
                         # which already has it with the base's type arguments applied.
-                        if attr_name not in own_annotations and attr_name in base_attributes:
+                        if not redeclared and attr_name in base_attributes:
                             continue
-                        # Without a default, `field(init=False)` takes it out of the constructor.
-                        in_constructor = field.init or optional
-                        base_field = _inherited_dataclass_field(py_type, attr_name)
-                        if base_field is not None and attr_name in base_attributes:
-                            # The interface of this class extends the one of its base, so it
-                            # cannot make a property of the base optional, or take it away.
-                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
-                            if base_field.init or base_optional:
-                                if not in_constructor:
-                                    errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
-                                elif optional and not base_optional:
-                                    errors.append(f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented.")
                         if not in_constructor:
                             continue
                     if type_hint is InitVar:
