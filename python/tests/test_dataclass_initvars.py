@@ -110,6 +110,78 @@ class RequiredInitVariableBase:
 
 
 @dataclass
+class StringInitVariableBase:
+    value: InitVar[str]
+
+
+@dataclass
+class StringInitVariableOverride(RequiredInitVariableBase):
+    value: InitVar[str]  # type: ignore
+
+
+@dataclass
+class StringFieldOverride(RequiredInitVariableBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class ConflictingInitVariableTypes(RequiredInitVariableBase, StringInitVariableBase):  # type: ignore
+    pass
+
+
+@dataclass
+class ReversedConflictingInitVariableTypes(StringInitVariableBase, RequiredInitVariableBase):  # type: ignore
+    pass
+
+
+@dataclass
+class InheritedStringInitVariableOverride(StringInitVariableOverride):
+    pass
+
+
+@dataclass
+class GenericInitVariableOverride(GenericInitVariable[int]):
+    value: InitVar[int]
+
+
+@dataclass
+class GenericListInitVariableOverride(GenericInitVariable[list[T]], Generic[T]):
+    value: InitVar[list[T]]
+
+
+@dataclass
+class ConcreteListInitVariableOverride(GenericListInitVariableOverride[str]):
+    pass
+
+
+@dataclass
+class GenericInitVariableTypeChange(GenericInitVariable[list[T]], Generic[T]):
+    value: InitVar[T]  # type: ignore
+
+
+@dataclass
+class OtherGenericInitVariable(Generic[T]):
+    value: InitVar[T]
+
+
+@dataclass
+class ConflictingGenericInitVariables(GenericInitVariable[int], OtherGenericInitVariable[str]):  # type: ignore
+    pass
+
+
+@dataclass
+class TwoInitVariables:
+    first: InitVar[int]
+    second: InitVar[str]
+
+
+@dataclass
+class ChangedInitVariables(TwoInitVariables):
+    first: InitVar[str]  # type: ignore
+    second: InitVar[int]  # type: ignore
+
+
+@dataclass
 class DisagreeingBases(OptionalInitVariableBase, RequiredInitVariableBase):
     pass
 
@@ -317,6 +389,141 @@ def test_ordinary_field_cannot_loosen_a_required_base_init_variable() -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    "target,valid,invalid,base_types,property_type",
+    [
+        (StringInitVariableOverride, "ok", 1, 'Omit<RequiredInitVariableBase, "value">', "string"),
+        (StringFieldOverride, "ok", 1, 'Omit<RequiredInitVariableBase, "value">', "string"),
+        (
+            ConflictingInitVariableTypes,
+            1,
+            "bad",
+            'Omit<RequiredInitVariableBase, "value">, Omit<StringInitVariableBase, "value">',
+            "number",
+        ),
+        (
+            ReversedConflictingInitVariableTypes,
+            "ok",
+            1,
+            'Omit<StringInitVariableBase, "value">, Omit<RequiredInitVariableBase, "value">',
+            "string",
+        ),
+    ],
+)
+def test_changed_init_variable_types_project_base_properties(
+    target: type[Any], valid: object, invalid: object, base_types: str, property_type: str
+) -> None:
+    validator = TypeChatValidator(target)
+    assert isinstance(validator.validate_object({"value": valid}), Success)
+    assert isinstance(validator.validate_object({"value": invalid}), Failure)
+
+    body = interface_body(target)
+    assert body.startswith(f"interface {target.__name__} extends {base_types} {{\n")
+    assert f"    value: {property_type};\n" in body
+
+
+def test_changed_init_variable_projection_is_preserved_in_subclasses() -> None:
+    body = interface_body(InheritedStringInitVariableOverride)
+    assert body.startswith("interface InheritedStringInitVariableOverride extends StringInitVariableOverride {\n")
+    assert "value" not in body
+    assert isinstance(TypeChatValidator(InheritedStringInitVariableOverride).validate_object({"value": "ok"}), Success)
+    schema = python_type_to_typescript_schema(InheritedStringInitVariableOverride).typescript_schema_str
+    assert 'interface StringInitVariableOverride extends Omit<RequiredInitVariableBase, "value">' in schema
+
+
+def test_changed_generic_init_variable_keeps_base_type_arguments() -> None:
+    body = interface_body(GenericInitVariableOverride)
+    assert body.startswith(
+        'interface GenericInitVariableOverride extends Omit<GenericInitVariable<number>, "value"> {\n'
+    )
+    assert "    value: number;\n" in body
+    validator = TypeChatValidator(GenericInitVariableOverride)
+    assert isinstance(validator.validate_object({"name": "ab", "value": 1}), Success)
+    assert isinstance(validator.validate_object({"name": "ab", "value": "bad"}), Failure)
+
+
+def test_changed_generic_init_variable_is_not_substituted_twice() -> None:
+    body = interface_body(GenericListInitVariableOverride)
+    assert body.startswith(
+        'interface GenericListInitVariableOverride<T> extends Omit<GenericInitVariable<T[]>, "value"> {\n'
+    )
+    assert "    value: T[];\n" in body
+    body = interface_body(ConcreteListInitVariableOverride)
+    assert body.startswith(
+        "interface ConcreteListInitVariableOverride extends GenericListInitVariableOverride<string> {\n"
+    )
+    assert "value" not in body
+
+
+def test_changed_generic_init_variable_projects_the_instantiated_base_type() -> None:
+    body = interface_body(GenericInitVariableTypeChange)
+    assert body.startswith(
+        'interface GenericInitVariableTypeChange<T> extends Omit<GenericInitVariable<T[]>, "value"> {\n'
+    )
+    assert "    value: T;\n" in body
+
+
+def test_conflicting_generic_init_variables_use_the_winning_type_arguments() -> None:
+    body = interface_body(ConflictingGenericInitVariables)
+    assert body.startswith(
+        'interface ConflictingGenericInitVariables extends Omit<GenericInitVariable<number>, "value">, '
+        + 'Omit<OtherGenericInitVariable<string>, "value"> {\n'
+    )
+    assert "    value: number;\n" in body
+
+
+def test_multiple_changed_init_variables_share_a_base_projection() -> None:
+    body = interface_body(ChangedInitVariables)
+    assert body.startswith('interface ChangedInitVariables extends Omit<TwoInitVariables, "first" | "second"> {\n')
+    assert "    first: string;\n" in body
+    assert "    second: number;\n" in body
+    validator = TypeChatValidator(ChangedInitVariables)
+    assert isinstance(validator.validate_object({"first": "ok", "second": 1}), Success)
+    assert isinstance(validator.validate_object({"first": 1, "second": "bad"}), Failure)
+
+
+def test_changed_init_variable_reports_a_conflicting_omit_type_name() -> None:
+    @dataclass
+    class Omit(RequiredInitVariableBase):
+        value: InitVar[str]  # type: ignore
+
+    result = python_type_to_typescript_schema(Omit)
+    assert result.errors == [
+        "Cannot use the schema type name 'Omit' when InitVar inheritance requires TypeScript's built-in Omit utility."
+    ]
+
+
+def test_omit_type_name_is_allowed_without_a_base_projection() -> None:
+    @dataclass
+    class Omit:
+        value: InitVar[int]
+
+    assert not python_type_to_typescript_schema(Omit).errors
+
+
+def test_changed_init_variable_reports_a_conflicting_omit_type_parameter() -> None:
+    Omit = TypeVar("Omit")
+
+    @dataclass
+    class GenericOverride(GenericInitVariable[Omit], Generic[Omit]):
+        value: InitVar[str]  # type: ignore
+
+    result = python_type_to_typescript_schema(GenericOverride)
+    assert result.errors == [
+        "Cannot use the type parameter name 'Omit' in 'GenericOverride' when InitVar inheritance requires TypeScript's built-in Omit utility."
+    ]
+
+
+def test_omit_type_parameter_is_allowed_without_a_base_projection() -> None:
+    Omit = TypeVar("Omit")
+
+    @dataclass
+    class GenericInput(Generic[Omit]):
+        value: InitVar[Omit]
+
+    assert not python_type_to_typescript_schema(GenericInput).errors
+
+
 def test_inherited_init_variable_is_checked_against_every_base() -> None:
     result = python_type_to_typescript_schema(DisagreeingBases)
     assert result.errors == [
@@ -331,7 +538,10 @@ def test_inherited_init_variable_is_checked_against_every_base() -> None:
 
 def test_required_inherited_init_variable_satisfies_an_optional_base() -> None:
     body = interface_body(RequiredBaseFirst)
-    assert body.startswith("interface RequiredBaseFirst extends RequiredInitVariableBase, OptionalInitVariableBase {\n")
+    assert body.startswith(
+        'interface RequiredBaseFirst extends Omit<RequiredInitVariableBase, "value">, '
+        + 'Omit<OptionalInitVariableBase, "value"> {\n'
+    )
     assert "    value: number;\n" in body
 
     json_schema = TypeAdapter(RequiredBaseFirst).json_schema()

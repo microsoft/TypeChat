@@ -557,6 +557,15 @@ If source is unavailable, conversion still uses the type annotations and explici
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
+Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
+`ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared
+or shared by multiple bases,
+TypeChat uses TypeScript's built-in `Omit` utility to project the affected properties
+out of the base interfaces and redeclare the winning constructor types. This does
+not change Pydantic validation or the returned Python class. Unsupported constructor
+exclusions and required-to-optional changes still report conversion errors, as does
+an application schema type or projected interface's type parameter named `Omit` when
+the projection needs that built-in utility.
 
 ## Creating a Validator
 

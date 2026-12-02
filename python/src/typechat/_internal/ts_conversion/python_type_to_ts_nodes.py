@@ -312,6 +312,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     undeclared_types: OrderedDict[object, object] = OrderedDict({root_py_type: root_py_type}) # just a set, really
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
+    uses_omit = False
 
     def skip_annotations(py_type: object) -> object:
         origin = py_type
@@ -506,6 +507,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             used_names[type_name] = val
 
     def declare_type(py_type: object):
+        nonlocal uses_omit
         if (is_typeddict(py_type) or is_dataclass(py_type)) and isinstance(py_type, type):
             comment = py_type.__doc__ or ""
 
@@ -537,7 +539,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 base_type_hints.append((base_origin, type_hints_of_base))
                 for prop, type_hint in type_hints_of_base.items():
                     base_attributes.setdefault(prop, set()).add(type_hint)
-            bases = [convert_to_type_node(base) for base in raw_but_filtered_bases]
+            bases: list[TypeNode] = [convert_to_type_node(base) for base in raw_but_filtered_bases]
 
             try:
                 inline_comments = _extract_inline_field_comments(py_type)
@@ -568,6 +570,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     own_annotations = annotated_members
 
                 inherited_type_arguments = _inherited_type_arguments(py_type)
+                projected_init_vars: dict[str, None] = {}
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
                     type_hint = annotated_members[attr_name]
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
@@ -587,16 +590,20 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     redeclared = attr_name in own_annotations
                     bases_disagree = len({required for required, _ in base_properties}) > 1
                     if base_properties and (is_init_var or base_has_init_var):
-                        # The interface of this class extends the ones of its bases, so it cannot
-                        # make a property of a base optional, or take it away, and the bases
-                        # have to agree with each other when the property is left to them.
+                        inheritance_error: str | None = None
                         if not in_constructor:
-                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
+                            inheritance_error = f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented."
                         elif is_init_var and not redeclared:
                             if bases_disagree and optional:
-                                errors.append(f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented.")
+                                inheritance_error = f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented."
                         elif optional and any(required for required, _ in base_properties):
-                            errors.append(f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented.")
+                            inheritance_error = f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented."
+                        if inheritance_error is not None:
+                            errors.append(inheritance_error)
+                        elif redeclared or len(base_properties) > 1:
+                            # Python overrides need not be TypeScript subtypes. Project the
+                            # inherited input away and declare the winning constructor type.
+                            projected_init_vars[attr_name] = None
                     if is_init_var:
                         if not in_constructor:
                             continue
@@ -604,7 +611,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         # which already has it with the base's type arguments applied. When the
                         # bases disagree, the required one that wins is declared here as well,
                         # which satisfies the base that has it as optional.
-                        if not redeclared and attr_name in base_attributes and (optional or not bases_disagree):
+                        if (
+                            not redeclared
+                            and attr_name in base_attributes
+                            and attr_name not in projected_init_vars
+                            and (optional or not bases_disagree)
+                        ):
                             continue
                     if type_hint is InitVar:
                         type_hint = cast(Any, Any)
@@ -624,6 +636,18 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     )
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
+
+                if projected_init_vars:
+                    uses_omit = True
+                    if any(parameter.name == "Omit" for parameter in type_params or []):
+                        errors.append(
+                            f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when InitVar inheritance requires TypeScript's built-in Omit utility."
+                        )
+                    projected_keys = UnionTypeNode([LiteralTypeNode(name) for name in projected_init_vars])
+                    bases = [
+                        TypeReferenceNode(IdentifierNode("Omit"), [base, projected_keys])
+                        for base in bases
+                    ]
 
             reserve_name(py_type)
             return InterfaceDeclarationNode(py_type.__name__, type_params, comment, bases, properties)
@@ -674,5 +698,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     type_declarations = cast(list[TopLevelDeclarationNode], list(declared_types.values()))
     assert None not in type_declarations
+
+    if uses_omit and "Omit" in used_names:
+        errors.append(
+            "Cannot use the schema type name 'Omit' when InitVar inheritance requires TypeScript's built-in Omit utility."
+        )
 
     return TypeScriptNodeTranslationResult(type_declarations, errors)
