@@ -216,6 +216,20 @@ and explicit documentation without inline comments. If available source cannot b
 the problem is reported in `TypeScriptSchemaConversionResult.errors` rather than silently
 discarding the comments.
 
+## Dataclass constructor inputs
+
+Dataclass `InitVar[T]` constructor inputs appear in the prompt schema using `T`,
+including inherited inputs. `ClassVar` annotations are not constructor inputs.
+When a constructor input involving `InitVar` is redeclared or shared by multiple bases,
+the schema uses TypeScript's built-in `Omit` utility to project out the inherited
+property and redeclare the winning constructor type. Pydantic validation and
+the returned Python class remain unchanged.
+
+Unsupported constructor exclusions and required-to-optional changes still produce
+explicit conversion errors. When inheritance requires the `Omit` utility, avoid
+naming an application schema type or the projected interface's type parameter `Omit`;
+those collisions are reported as errors too.
+
 ## Accessing failed output
 
 `Failure` retains its existing `message` and can also carry an unvalidated `value: object` and
