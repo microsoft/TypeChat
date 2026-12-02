@@ -481,10 +481,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 for base in get_original_bases(py_type)
                 if not(base is object or base in _KNOWN_SPECIAL_BASES or get_origin(base) in _KNOWN_GENERIC_SPECIAL_FORMS)
             ]
-            base_attributes: OrderedDict[str, set[object]] = OrderedDict()
+            base_attributes: OrderedDict[str, list[object]] = OrderedDict()
             for base in raw_but_filtered_bases:
                 for prop, type_hint in get_type_hints(get_origin(base) or base, include_extras=True).items():
-                    base_attributes.setdefault(prop, set()).add(type_hint)
+                    base_attributes.setdefault(prop, []).append(type_hint)
             bases = [convert_to_type_node(base) for base in raw_but_filtered_bases]
 
             try:
@@ -547,12 +547,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
         raise RuntimeError(f"Cannot declare type {py_type}.")
 
-    def attribute_identical_in_all_bases(attr_name: str, type_hint: object, base_attributes: dict[str, set[object]]) -> bool:
+    def attribute_identical_in_all_bases(attr_name: str, type_hint: object, base_attributes: dict[str, list[object]]) -> bool:
         """
         We typically want to omit attributes with type hints that are
         identical to those declared in all base types.
         """
-        return attr_name in base_attributes and len(base_attributes[attr_name]) == 1 and type_hint in base_attributes[attr_name]
+        return attr_name in base_attributes and all(base_hint == type_hint for base_hint in base_attributes[attr_name])
 
     def get_type_argument_nodes(py_type: object, count: int, default: TypeNode) -> list[TypeNode]:
         py_type_args = get_args(py_type)
