@@ -1,6 +1,6 @@
 import asyncio
 import re
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, make_dataclass
 from typing import Annotated, Any, ClassVar, Generic, TypeVar
 
 import pytest
@@ -117,6 +117,21 @@ class DisagreeingBases(OptionalInitVariableBase, RequiredInitVariableBase):
 @dataclass
 class RequiredBaseFirst(RequiredInitVariableBase, OptionalInitVariableBase):
     pass
+
+
+@dataclass
+class ExcludedInitVariableBase:
+    value: InitVar[int] = field(init=False)
+
+
+@dataclass
+class ExcludedBaseFirst(ExcludedInitVariableBase, RequiredInitVariableBase):
+    pass
+
+
+@dataclass
+class InitVariableToClassVariable(RequiredInitVariableBase):
+    value: ClassVar[int] = 3  # type: ignore
 
 
 @dataclass
@@ -322,6 +337,53 @@ def test_required_inherited_init_variable_satisfies_an_optional_base() -> None:
     json_schema = TypeAdapter(RequiredBaseFirst).json_schema()
     assert json_schema["required"] == ["value"]
     assert required_by_property(RequiredBaseFirst) == {"value": True}
+
+
+def test_inherited_exclusion_cannot_remove_a_property_of_another_base() -> None:
+    # The validator does not ask for `value`, but the interface would still
+    # inherit it as required from the other base.
+    assert isinstance(TypeChatValidator(ExcludedBaseFirst).validate_object({}), Success)
+    assert "value" not in TypeAdapter(ExcludedBaseFirst).json_schema().get("required", [])
+
+    result = python_type_to_typescript_schema(ExcludedBaseFirst)
+    assert result.errors == [
+        "'ExcludedBaseFirst.value' is excluded from the constructor, but a base class accepts it, which cannot be represented."
+    ]
+
+
+def test_class_variable_cannot_remove_a_base_init_variable() -> None:
+    assert isinstance(TypeChatValidator(InitVariableToClassVariable).validate_object({}), Success)
+    assert "value" not in TypeAdapter(InitVariableToClassVariable).json_schema().get("required", [])
+
+    result = python_type_to_typescript_schema(InitVariableToClassVariable)
+    assert result.errors == [
+        "'InitVariableToClassVariable.value' is a class variable, but a base class accepts it, which cannot be represented."
+    ]
+
+
+def test_base_type_hints_are_resolved_once_per_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    from typechat._internal.ts_conversion import python_type_to_ts_nodes
+
+    def count_calls(field_count: int) -> int:
+        base = make_dataclass(f"Wide{field_count}", [(f"field_{index}", int) for index in range(field_count)])
+        derived = make_dataclass(f"WideChild{field_count}", [("extra", int, 0)], bases=(base,))
+        calls = 0
+        original = python_type_to_ts_nodes.get_type_hints
+
+        def counting_get_type_hints(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            calls += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(python_type_to_ts_nodes, "get_type_hints", counting_get_type_hints)
+        try:
+            result = python_type_to_ts_nodes.python_type_to_typescript_nodes(derived)
+        finally:
+            monkeypatch.setattr(python_type_to_ts_nodes, "get_type_hints", original)
+        assert not result.errors
+        return calls
+
+    assert count_calls(50) == count_calls(5)
 
 
 def test_init_variable_can_replace_a_class_variable_of_the_base() -> None:

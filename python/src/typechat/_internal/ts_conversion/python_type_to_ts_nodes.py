@@ -257,22 +257,21 @@ def _declaring_class(py_type: type, attr_name: str) -> type:
     return py_type
 
 
-def _base_interface_properties(bases: list[type], attr_name: str) -> list[tuple[bool, bool]]:
+def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
     """
-    For each of `bases` whose interface has a property named `attr_name`:
-    whether that property is required, and whether it comes from an `InitVar`.
+    For each base whose interface has a property named `attr_name`: whether that
+    property is required, and whether it comes from an `InitVar`.
+
+    `base_type_hints` pairs each base with its resolved type hints, so that
+    they are resolved once per class and not once per field.
     """
     result: list[tuple[bool, bool]] = []
-    for base in bases:
-        origin = get_origin(base) or base
-        base_fields: dict[str, Field[Any]] = getattr(origin, "__dataclass_fields__", {})
+    for base, type_hints in base_type_hints:
+        base_fields: dict[str, Field[Any]] = getattr(base, "__dataclass_fields__", {})
         base_field = base_fields.get(attr_name)
         if base_field is None:
             continue
-        try:
-            base_hint = get_type_hints(origin, include_extras=True).get(attr_name)
-        except Exception:
-            continue
+        base_hint = type_hints.get(attr_name)
         # A ClassVar is not a property of the base interface at all.
         if base_hint is ClassVar or get_origin(base_hint) is ClassVar:
             continue
@@ -531,8 +530,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 if not(base is object or base in _KNOWN_SPECIAL_BASES or get_origin(base) in _KNOWN_GENERIC_SPECIAL_FORMS)
             ]
             base_attributes: OrderedDict[str, set[object]] = OrderedDict()
+            base_type_hints: list[tuple[type, dict[str, Any]]] = []
             for base in raw_but_filtered_bases:
-                for prop, type_hint in get_type_hints(get_origin(base) or base, include_extras=True).items():
+                base_origin = get_origin(base) or base
+                type_hints_of_base = get_type_hints(base_origin, include_extras=True)
+                base_type_hints.append((base_origin, type_hints_of_base))
+                for prop, type_hint in type_hints_of_base.items():
                     base_attributes.setdefault(prop, set()).add(type_hint)
             bases = [convert_to_type_node(base) for base in raw_but_filtered_bases]
 
@@ -567,7 +570,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
                     type_hint = annotated_members[attr_name]
+                    base_properties = _base_interface_properties(base_type_hints, attr_name)
+                    base_has_init_var = any(from_init_var for _, from_init_var in base_properties)
                     if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
+                        # A class variable is not a property of this interface, but the
+                        # interface still inherits the one a base declares for its InitVar.
+                        if base_has_init_var:
+                            errors.append(f"'{py_type.__name__}.{attr_name}' is a class variable, but a base class accepts it, which cannot be represented.")
                         continue
                     optional = not(field.default is MISSING and field.default_factory is MISSING)
                     # An InitVar is not stored on the instance, but it is a constructor
@@ -576,27 +585,26 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     # Without a default, `field(init=False)` takes an InitVar out of the constructor.
                     in_constructor = field.init or optional or not is_init_var
                     redeclared = attr_name in own_annotations
-                    base_properties = _base_interface_properties(raw_but_filtered_bases, attr_name)
                     bases_disagree = len({required for required, _ in base_properties}) > 1
-                    if base_properties and (is_init_var or any(from_init_var for _, from_init_var in base_properties)):
+                    if base_properties and (is_init_var or base_has_init_var):
                         # The interface of this class extends the ones of its bases, so it cannot
                         # make a property of a base optional, or take it away, and the bases
                         # have to agree with each other when the property is left to them.
-                        if is_init_var and not redeclared:
+                        if not in_constructor:
+                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
+                        elif is_init_var and not redeclared:
                             if bases_disagree and optional:
                                 errors.append(f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented.")
-                        elif not in_constructor:
-                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
                         elif optional and any(required for required, _ in base_properties):
                             errors.append(f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented.")
                     if is_init_var:
+                        if not in_constructor:
+                            continue
                         # An InitVar this class does not redeclare is left to the base interface,
                         # which already has it with the base's type arguments applied. When the
                         # bases disagree, the required one that wins is declared here as well,
                         # which satisfies the base that has it as optional.
                         if not redeclared and attr_name in base_attributes and (optional or not bases_disagree):
-                            continue
-                        if not in_constructor:
                             continue
                     if type_hint is InitVar:
                         type_hint = cast(Any, Any)
