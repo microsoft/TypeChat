@@ -244,7 +244,16 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
     return result
 
 
-def _declaring_class(py_type: type, attr_name: str) -> type:
+def _declaring_class(py_type: type, attr_name: str, field: object = None) -> type:
+    """
+    Find the class that declares `attr_name` as `py_type` sees it.
+
+    With multiple inheritance, the first annotation in the MRO is not always the
+    dataclass field that wins: `@dataclass` takes every field of the first base,
+    including the ones that base only inherits. Passing the winning `field` finds
+    the class that created it, since a base's fields are inherited as the same objects.
+    """
+    fallback: type | None = None
     for base in py_type.__mro__:
         # `inspect.get_annotations` returns only the annotations a class declares itself,
         # and also works when they are evaluated lazily (Python 3.14).
@@ -252,9 +261,13 @@ def _declaring_class(py_type: type, attr_name: str) -> type:
             own_annotations = inspect.get_annotations(base)
         except Exception:
             continue
-        if attr_name in own_annotations:
+        if attr_name not in own_annotations:
+            continue
+        if field is None or getattr(base, "__dataclass_fields__", {}).get(attr_name) is field:
             return base
-    return py_type
+        if fallback is None:
+            fallback = base
+    return fallback or py_type
 
 
 def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
@@ -283,10 +296,8 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
     return result
 
 
-def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object) -> Any:
+def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
     """Resolve quoted types inside `InitVar[...]`, which `get_type_hints` does not look into."""
-    owner = _declaring_class(py_type, attr_name)
-
     def holder() -> None: ...
 
     holder.__annotations__ = {"value": init_var_type}
@@ -571,8 +582,17 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 projected_init_vars: dict[str, None] = {}
+                type_hints_by_owner: dict[type, dict[str, Any]] = {}
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
-                    type_hint = annotated_members[attr_name]
+                    owner = _declaring_class(py_type, attr_name, field)
+                    if owner is _declaring_class(py_type, attr_name):
+                        type_hint = annotated_members[attr_name]
+                    else:
+                        # The merged annotations follow the MRO, but with multiple inheritance
+                        # the winning dataclass field can come from a class later in it.
+                        if owner not in type_hints_by_owner:
+                            type_hints_by_owner[owner] = get_type_hints(owner, include_extras=True)
+                        type_hint = type_hints_by_owner[owner][attr_name]
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
                     base_has_init_var = any(from_init_var for _, from_init_var in base_properties)
                     if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
@@ -622,7 +642,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         type_hint = cast(Any, Any)
                     elif isinstance(type_hint, InitVar):
                         try:
-                            type_hint = _resolve_init_var_type(py_type, attr_name, cast(Any, type_hint).type)
+                            type_hint = _resolve_init_var_type(owner, cast(Any, type_hint).type)
                         except NameError as exc:
                             errors.append(
                                 f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
@@ -632,7 +652,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     # parameter, which is not a type parameter of the class being declared.
                     type_hint = _substitute_type_arguments(
                         type_hint,
-                        inherited_type_arguments.get(_declaring_class(py_type, attr_name), {}),
+                        inherited_type_arguments.get(owner, {}),
                     )
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
