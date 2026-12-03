@@ -671,12 +671,31 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
         raise RuntimeError(f"Cannot declare type {py_type}.")
 
-    def attribute_identical_in_all_bases(attr_name: str, type_hint: object, base_attributes: dict[str, list[object]]) -> bool:
+    def hints_match(a: object, b: object) -> bool:
+        """
+        Whether two type hints are the same. Hints that are hashable and hash differently are
+        different without running their `__eq__`, which some metadata (like `httpx.URL`) can raise
+        from. Anything else, including unhashable metadata, is compared with `==`.
+        """
+        if a is b:
+            return True
+        try:
+            if hash(a) != hash(b):
+                return False
+        except TypeError:
+            pass
+        return a == b
+
+    def attribute_identical_in_all_bases(
+        attr_name: str, type_hint: object, base_attributes: dict[str, list[object]]
+    ) -> bool:
         """
         We typically want to omit attributes with type hints that are
         identical to those declared in all base types.
         """
-        return attr_name in base_attributes and all(base_hint == type_hint for base_hint in base_attributes[attr_name])
+        return attr_name in base_attributes and all(
+            hints_match(base_hint, type_hint) for base_hint in base_attributes[attr_name]
+        )
 
     def get_type_argument_nodes(py_type: object, count: int, default: TypeNode) -> list[TypeNode]:
         py_type_args = get_args(py_type)
