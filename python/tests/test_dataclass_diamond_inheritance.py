@@ -35,6 +35,21 @@ class InitVariableDiamondChangedFirst(ChangedInitVariable, UnchangedInitVariable
 
 
 @dataclass
+class ChangedToField(InitVariableBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class InitVariableOverFieldDiamond(UnchangedInitVariable, ChangedToField):
+    pass
+
+
+@dataclass
+class DiamondDescendant(InitVariableOverFieldDiamond):
+    value: str
+
+
+@dataclass
 class FieldBase:
     value: int
 
@@ -143,3 +158,10 @@ def test_diamond_projects_the_losing_init_variable_away() -> None:
     assert interface_body(InitVariableDiamond).startswith(
         'interface InitVariableDiamond extends Omit<UnchangedInitVariable, "value">, Omit<ChangedInitVariable, "value"> {\n'
     )
+
+
+def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
+    assert "    value: number;\n" in interface_body(InitVariableOverFieldDiamond)
+    body = interface_body(DiamondDescendant)
+    assert body.startswith('interface DiamondDescendant extends Omit<InitVariableOverFieldDiamond, "value"> {\n')
+    assert "    value: string;\n" in body

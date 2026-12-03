@@ -244,30 +244,58 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
     return result
 
 
-def _declaring_class(py_type: type, attr_name: str, field: object = None) -> type:
+def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
     """
-    Find the class that declares `attr_name` as `py_type` sees it.
+    Map each dataclass field of `py_type` to the class that declares it, and whether
+    that class is also the first one in the MRO to annotate the name.
 
-    With multiple inheritance, the first annotation in the MRO is not always the
-    dataclass field that wins: `@dataclass` takes every field of the first base,
-    including the ones that base only inherits. Passing the winning `field` finds
-    the class that created it, since a base's fields are inherited as the same objects.
+    With multiple inheritance the two can differ: `@dataclass` takes every field of
+    the first base, including the ones that base only inherits, while the merged
+    annotations follow the MRO. A base's fields are inherited as the same objects,
+    so the class that declares the winning field is the one holding that object.
     """
-    fallback: type | None = None
+    declared: list[tuple[type, dict[str, Any]]] = []
     for base in py_type.__mro__:
         # `inspect.get_annotations` returns only the annotations a class declares itself,
         # and also works when they are evaluated lazily (Python 3.14).
         try:
-            own_annotations = inspect.get_annotations(base)
+            declared.append((base, inspect.get_annotations(base)))
         except Exception:
             continue
-        if attr_name not in own_annotations:
+    result: dict[str, tuple[type, bool]] = {}
+    fields: dict[str, Field[Any]] = getattr(py_type, "__dataclass_fields__", {})
+    for attr_name, field in fields.items():
+        first: type | None = None
+        owner: type | None = None
+        for base, annotations in declared:
+            if attr_name not in annotations:
+                continue
+            if first is None:
+                first = base
+            if getattr(base, "__dataclass_fields__", {}).get(attr_name) is field:
+                owner = base
+                break
+        owner = owner or first or py_type
+        result[attr_name] = (owner, owner is (first or py_type))
+    return result
+
+
+def _winning_type_hints(py_type: type, field_owners: dict[str, tuple[type, bool]] | None = None) -> dict[str, Any]:
+    """
+    The type hints of `py_type`, with each dataclass field typed by the class that
+    declares the winning field. Other classes are only resolved when they are needed.
+    """
+    type_hints = get_type_hints(py_type, include_extras=True)
+    if field_owners is None:
+        field_owners = _field_owners(py_type)
+    type_hints_by_owner: dict[type, dict[str, Any]] = {}
+    for attr_name, (owner, is_first) in field_owners.items():
+        if is_first:
             continue
-        if field is None or getattr(base, "__dataclass_fields__", {}).get(attr_name) is field:
-            return base
-        if fallback is None:
-            fallback = base
-    return fallback or py_type
+        if owner not in type_hints_by_owner:
+            type_hints_by_owner[owner] = get_type_hints(owner, include_extras=True)
+        type_hints[attr_name] = type_hints_by_owner[owner][attr_name]
+    return type_hints
 
 
 def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
@@ -535,7 +563,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             else:
                 type_params = None
 
-            annotated_members = get_type_hints(py_type, include_extras=True)
+            # The merged annotations follow the MRO, but with multiple inheritance the
+            # winning dataclass field can come from a class later in it.
+            field_owners = _field_owners(py_type)
+            annotated_members = _winning_type_hints(py_type, field_owners)
 
             raw_but_filtered_bases: list[type] = [
                 base
@@ -546,7 +577,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
             for base in raw_but_filtered_bases:
                 base_origin = get_origin(base) or base
-                type_hints_of_base = get_type_hints(base_origin, include_extras=True)
+                type_hints_of_base = _winning_type_hints(base_origin)
                 base_type_hints.append((base_origin, type_hints_of_base))
                 for prop, type_hint in type_hints_of_base.items():
                     base_attributes.setdefault(prop, set()).add(type_hint)
@@ -582,17 +613,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 projected_init_vars: dict[str, None] = {}
-                type_hints_by_owner: dict[type, dict[str, Any]] = {}
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
-                    owner = _declaring_class(py_type, attr_name, field)
-                    if owner is _declaring_class(py_type, attr_name):
-                        type_hint = annotated_members[attr_name]
-                    else:
-                        # The merged annotations follow the MRO, but with multiple inheritance
-                        # the winning dataclass field can come from a class later in it.
-                        if owner not in type_hints_by_owner:
-                            type_hints_by_owner[owner] = get_type_hints(owner, include_extras=True)
-                        type_hint = type_hints_by_owner[owner][attr_name]
+                    owner = field_owners[attr_name][0]
+                    type_hint = annotated_members[attr_name]
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
                     base_has_init_var = any(from_init_var for _, from_init_var in base_properties)
                     if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
