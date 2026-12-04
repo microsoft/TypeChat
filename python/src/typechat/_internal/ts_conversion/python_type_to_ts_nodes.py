@@ -531,14 +531,14 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 for base in get_original_bases(py_type)
                 if not(base is object or base in _KNOWN_SPECIAL_BASES or get_origin(base) in _KNOWN_GENERIC_SPECIAL_FORMS)
             ]
-            base_attributes: OrderedDict[str, set[object]] = OrderedDict()
+            base_attributes: OrderedDict[str, list[object]] = OrderedDict()
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
             for base in raw_but_filtered_bases:
                 base_origin = get_origin(base) or base
                 type_hints_of_base = get_type_hints(base_origin, include_extras=True)
                 base_type_hints.append((base_origin, type_hints_of_base))
                 for prop, type_hint in type_hints_of_base.items():
-                    base_attributes.setdefault(prop, set()).add(type_hint)
+                    base_attributes.setdefault(prop, []).append(type_hint)
             bases: list[TypeNode] = [convert_to_type_node(base) for base in raw_but_filtered_bases]
 
             try:
@@ -671,12 +671,31 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
         raise RuntimeError(f"Cannot declare type {py_type}.")
 
-    def attribute_identical_in_all_bases(attr_name: str, type_hint: object, base_attributes: dict[str, set[object]]) -> bool:
+    def hints_match(a: object, b: object) -> bool:
+        """
+        Whether two type hints are the same. Hints that are hashable and hash differently are
+        different without running their `__eq__`, which some metadata (like `httpx.URL`) can raise
+        from. Anything else, including unhashable metadata, is compared with `==`.
+        """
+        if a is b:
+            return True
+        try:
+            if hash(a) != hash(b):
+                return False
+        except TypeError:
+            pass
+        return a == b
+
+    def attribute_identical_in_all_bases(
+        attr_name: str, type_hint: object, base_attributes: dict[str, list[object]]
+    ) -> bool:
         """
         We typically want to omit attributes with type hints that are
         identical to those declared in all base types.
         """
-        return attr_name in base_attributes and len(base_attributes[attr_name]) == 1 and type_hint in base_attributes[attr_name]
+        return attr_name in base_attributes and all(
+            hints_match(base_hint, type_hint) for base_hint in base_attributes[attr_name]
+        )
 
     def get_type_argument_nodes(py_type: object, count: int, default: TypeNode) -> list[TypeNode]:
         py_type_args = get_args(py_type)
