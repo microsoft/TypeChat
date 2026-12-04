@@ -1,7 +1,7 @@
 from typing import Annotated, Any
 
 from httpx import URL
-from typing_extensions import TypedDict
+from typing_extensions import TypedDict, override
 
 from typechat import Success, TypeChatValidator, python_type_to_typescript_schema
 
@@ -85,11 +85,14 @@ class NeverCompared:
     """Metadata whose `__eq__` fails, to show it is not called for hints that hash differently."""
 
     def __init__(self, tag: str) -> None:
+        super().__init__()
         self.tag = tag
 
+    @override
     def __hash__(self) -> int:
         return hash(self.tag)
 
+    @override
     def __eq__(self, other: object) -> bool:
         message = "__eq__ ran for hints that hash differently"
         raise AssertionError(message)
@@ -111,11 +114,14 @@ class SameHash:
     """Metadata that always hashes alike, so only `__eq__` tells two of them apart."""
 
     def __init__(self, tag: str) -> None:
+        super().__init__()
         self.tag = tag
 
+    @override
     def __hash__(self) -> int:
         return 1
 
+    @override
     def __eq__(self, other: object) -> bool:
         return isinstance(other, SameHash) and self.tag == other.tag
 
