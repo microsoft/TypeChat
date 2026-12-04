@@ -94,6 +94,10 @@ class NeverCompared:
 
     @override
     def __eq__(self, other: object) -> bool:
+        # Python 3.14 evaluates the annotations again inside get_type_hints, and typing's
+        # cache compares the equal tag; only a different tag means the converter compared.
+        if isinstance(other, NeverCompared) and other.tag == self.tag:
+            return True
         message = "__eq__ ran for hints that hash differently"
         raise AssertionError(message)
 
