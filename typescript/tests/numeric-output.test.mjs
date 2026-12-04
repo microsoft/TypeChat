@@ -54,28 +54,24 @@ function numericOutputTests(createJsonTranslator, createTypeScriptJsonValidator)
             success: true, data: { value: 42 }
         });
         assert.equal(prompts.length, 2);
-        assert.deepEqual(prompts[1].slice(-2, -1), [{ role: "assistant", content: responseText }]);
+        assert.deepEqual(prompts[1].at(-2), { role: "assistant", content: responseText });
         assert.equal(prompts[1].at(-1).role, "user");
         assert.match(prompts[1].at(-1).content, /JSON number.*finite/);
     });
 
-    it("stops after one overflowing repair response", async t => {
-        const { translator, prompts } = translatorFor(t, ['{"value":1e400}', '{"value":-1e400}']);
-        const result = await translator.translate("Return a number");
-        assert.equal(result.success, false);
-        assert.match(result.message, /JSON number.*finite/);
-        assert.equal(result.responseText, '{"value":-1e400}');
-        assert.equal(prompts.length, 2);
-    });
-
-    it("does not grant another repair when overflow follows a schema error", async t => {
-        const { translator, prompts } = translatorFor(t, ['{"value":"invalid"}', '{"value":1e400}']);
-        const result = await translator.translate("Return a number");
-        assert.equal(result.success, false);
-        assert.match(result.message, /JSON number.*finite/);
-        assert.equal(result.responseText, '{"value":1e400}');
-        assert.equal(prompts.length, 2);
-    });
+    for (const [failure, responseText, repairText] of [
+        ["overflow", '{"value":1e400}', '{"value":-1e400}'],
+        ["a schema error", '{"value":"invalid"}', '{"value":1e400}']
+    ]) {
+        it(`does not grant another repair when overflow follows ${failure}`, async t => {
+            const { translator, prompts } = translatorFor(t, [responseText, repairText]);
+            const result = await translator.translate("Return a number");
+            assert.equal(result.success, false);
+            assert.match(result.message, /JSON number.*finite/);
+            assert.equal(result.responseText, repairText);
+            assert.equal(prompts.length, 2);
+        });
+    }
 
     it("rejects overflow before null stripping or instance validation", async t => {
         const { translator, prompts } = translatorFor(t, ['{"value":null,"nested":[[null,-1e400]]}']);
