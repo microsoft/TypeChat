@@ -1,0 +1,327 @@
+import shutil
+import subprocess
+from dataclasses import InitVar, dataclass
+from pathlib import Path
+from typing import Any, Generic, TypeVar
+
+import pytest
+from pydantic import TypeAdapter, ValidationError
+
+from typechat import python_type_to_typescript_schema
+
+T = TypeVar("T")
+
+
+@dataclass
+class InitVariableBase:
+    value: InitVar[int]
+
+
+@dataclass
+class UnchangedInitVariable(InitVariableBase):
+    pass
+
+
+@dataclass
+class ChangedInitVariable(InitVariableBase):
+    value: InitVar[str]  # type: ignore
+
+
+@dataclass
+class InitVariableDiamond(UnchangedInitVariable, ChangedInitVariable):
+    pass
+
+
+@dataclass
+class InitVariableDiamondChangedFirst(ChangedInitVariable, UnchangedInitVariable):  # type: ignore
+    pass
+
+
+@dataclass
+class ChangedToField(InitVariableBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class InitVariableOverFieldDiamond(UnchangedInitVariable, ChangedToField):
+    pass
+
+
+@dataclass
+class DiamondDescendant(InitVariableOverFieldDiamond):
+    value: str
+
+
+@dataclass
+class FieldBase:
+    value: int
+
+
+@dataclass
+class UnchangedField(FieldBase):
+    pass
+
+
+@dataclass
+class ChangedField(FieldBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class FieldDiamond(UnchangedField, ChangedField):
+    pass
+
+
+@dataclass
+class UnionFieldBase:
+    value: int | str
+
+
+@dataclass
+class UnchangedUnionField(UnionFieldBase):
+    pass
+
+
+@dataclass
+class NarrowedUnionField(UnionFieldBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class NarrowedUnionFieldDiamond(UnchangedUnionField, NarrowedUnionField):
+    pass
+
+
+@dataclass
+class AgreeingLeft:
+    value: int
+
+
+@dataclass
+class AgreeingRight:
+    value: int
+
+
+@dataclass
+class AgreeingFields(AgreeingLeft, AgreeingRight):
+    pass
+
+
+@dataclass
+class GenericFieldBase(Generic[T]):
+    value: T
+
+
+@dataclass
+class IntGenericField(GenericFieldBase[int]):
+    pass
+
+
+@dataclass
+class AgreeingGenericFields(IntGenericField, AgreeingRight):
+    pass
+
+
+@dataclass
+class DefaultedLeft:
+    value: int = 0
+
+
+@dataclass
+class DefaultWinsOverRequired(DefaultedLeft, AgreeingRight):
+    pass
+
+
+@dataclass
+class UndecoratedInitVariableBase:
+    value: InitVar[int]
+
+
+class UndecoratedInitVariable(UndecoratedInitVariableBase):
+    # Not decorated, so it creates no field of its own.
+    value: InitVar[str]  # type: ignore
+
+
+@dataclass
+class UndecoratedUnchangedInitVariable(UndecoratedInitVariable):
+    pass
+
+
+@dataclass
+class UndecoratedChangedInitVariable(UndecoratedInitVariable):
+    value: InitVar[int]  # type: ignore
+
+
+@dataclass
+class UndecoratedInitVariableDiamond(UndecoratedUnchangedInitVariable, UndecoratedChangedInitVariable):
+    pass
+
+
+@dataclass
+class GenericInitVariableBase(Generic[T]):
+    value: InitVar[T]
+
+
+@dataclass
+class UnchangedGenericInitVariable(GenericInitVariableBase[int]):
+    pass
+
+
+@dataclass
+class ChangedGenericInitVariable(GenericInitVariableBase[int]):
+    value: InitVar[str]  # type: ignore
+
+
+@dataclass
+class GenericInitVariableDiamond(UnchangedGenericInitVariable, ChangedGenericInitVariable):
+    pass
+
+
+@dataclass
+class QuotedTarget:
+    name: str
+
+
+@dataclass
+class QuotedInitVariableBase:
+    value: InitVar["list[QuotedTarget]"]
+
+
+@dataclass
+class UnchangedQuotedInitVariable(QuotedInitVariableBase):
+    pass
+
+
+@dataclass
+class ChangedQuotedInitVariable(QuotedInitVariableBase):
+    value: InitVar[str]  # type: ignore
+
+
+@dataclass
+class QuotedInitVariableDiamond(UnchangedQuotedInitVariable, ChangedQuotedInitVariable):
+    pass
+
+
+def interface_body(target: type[Any]) -> str:
+    result = python_type_to_typescript_schema(target)
+    assert not result.errors
+    schema = result.typescript_schema_str
+    start = schema.index(f"interface {target.__name__}")
+    return schema[start : schema.index("}\n", start)]
+
+
+def accepts(target: type[Any], value: object) -> bool:
+    try:
+        TypeAdapter(target).validate_python({"value": value})
+    except ValidationError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("target", "expected", "accepted", "rejected"),
+    [
+        (InitVariableDiamond, "number", 1, "text"),
+        (InitVariableDiamondChangedFirst, "string", "text", 1),
+        (FieldDiamond, "number", 1, "text"),
+        (NarrowedUnionFieldDiamond, "number | string", 1, None),
+        (UndecoratedInitVariableDiamond, "number", 1, "text"),
+    ],
+)
+def test_diamond_uses_the_type_of_the_winning_field(
+    target: type[Any], expected: str, accepted: object, rejected: object
+) -> None:
+    assert f"    value: {expected};\n" in interface_body(target)
+    assert accepts(target, accepted)
+    assert not accepts(target, rejected)
+
+
+def test_diamond_applies_the_type_arguments_of_the_winning_field() -> None:
+    assert "    value: number;\n" in interface_body(GenericInitVariableDiamond)
+
+
+def test_diamond_resolves_a_quoted_type_where_the_winning_field_is_declared() -> None:
+    assert "    value: QuotedTarget[];\n" in interface_body(QuotedInitVariableDiamond)
+
+
+def test_diamond_projects_the_losing_init_variable_away() -> None:
+    assert interface_body(InitVariableDiamond).startswith(
+        'interface InitVariableDiamond extends Omit<UnchangedInitVariable, "value">, Omit<ChangedInitVariable, "value"> {\n'
+    )
+
+
+def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
+    assert "    value: number;\n" in interface_body(InitVariableOverFieldDiamond)
+    body = interface_body(DiamondDescendant)
+    assert body.startswith('interface DiamondDescendant extends Omit<InitVariableOverFieldDiamond, "value"> {\n')
+    assert "    value: string;\n" in body
+
+
+@pytest.mark.parametrize(
+    ("target", "header"),
+    [
+        (
+            NarrowedUnionFieldDiamond,
+            'interface NarrowedUnionFieldDiamond extends UnchangedUnionField, Omit<NarrowedUnionField, "value"> {\n',
+        ),
+        (
+            DefaultWinsOverRequired,
+            'interface DefaultWinsOverRequired extends DefaultedLeft, Omit<AgreeingRight, "value"> {\n',
+        ),
+        (AgreeingFields, "interface AgreeingFields extends AgreeingLeft, AgreeingRight {\n"),
+        (AgreeingGenericFields, "interface AgreeingGenericFields extends IntGenericField, AgreeingRight {\n"),
+    ],
+)
+def test_diamond_projects_the_losing_field_away_only_where_it_differs(target: type[Any], header: str) -> None:
+    assert interface_body(target).startswith(header)
+
+
+def test_agreeing_bases_do_not_need_the_omit_utility() -> None:
+    @dataclass
+    class Omit(AgreeingLeft, AgreeingRight):
+        pass
+
+    assert not python_type_to_typescript_schema(Omit).errors
+
+
+def test_undecorated_subclass_does_not_own_the_inherited_field() -> None:
+    # The class reannotates the name but creates no field, so the constructor
+    # still takes the type of the field its base declares.
+    assert "    value: number;\n" in interface_body(UndecoratedInitVariable)
+    assert accepts(UndecoratedInitVariable, 1)
+    assert not accepts(UndecoratedInitVariable, "text")
+
+
+_TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        InitVariableDiamond,
+        InitVariableDiamondChangedFirst,
+        DiamondDescendant,
+        NarrowedUnionFieldDiamond,
+        DefaultWinsOverRequired,
+        AgreeingFields,
+        AgreeingGenericFields,
+        UndecoratedInitVariableDiamond,
+        GenericInitVariableDiamond,
+        QuotedInitVariableDiamond,
+    ],
+)
+def test_diamond_schema_compiles(target: type[Any], tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None or not _TSC.exists():
+        pytest.skip("TypeScript is not installed; run `npm ci` in the python directory.")
+    result = python_type_to_typescript_schema(target)
+    assert not result.errors
+    schema = tmp_path / "schema.ts"
+    schema.write_text(result.typescript_schema_str, encoding="utf-8")
+    completed = subprocess.run(
+        [node, str(_TSC), "--strict", "--noEmit", str(schema)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

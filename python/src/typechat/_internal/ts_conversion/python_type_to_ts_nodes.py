@@ -244,17 +244,60 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
     return result
 
 
-def _declaring_class(py_type: type, attr_name: str) -> type:
+def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
+    """
+    Map each dataclass field of `py_type` to the class that declares it, and whether
+    that class is also the first one in the MRO to annotate the name.
+
+    With multiple inheritance the two can differ: `@dataclass` takes every field of
+    the first base, including the ones that base only inherits, while the merged
+    annotations follow the MRO. A base's fields are inherited as the same objects,
+    so the class that declares the winning field is the one that annotates the name
+    and holds that object in its own field table. A subclass that is not decorated
+    reaches the table of its base through attribute lookup, but creates no field.
+    """
+    declared: list[tuple[type, dict[str, Any]]] = []
     for base in py_type.__mro__:
         # `inspect.get_annotations` returns only the annotations a class declares itself,
         # and also works when they are evaluated lazily (Python 3.14).
         try:
-            own_annotations = inspect.get_annotations(base)
+            declared.append((base, inspect.get_annotations(base)))
         except Exception:
             continue
-        if attr_name in own_annotations:
-            return base
-    return py_type
+    result: dict[str, tuple[type, bool]] = {}
+    fields: dict[str, Field[Any]] = getattr(py_type, "__dataclass_fields__", {})
+    for attr_name, field in fields.items():
+        first: type | None = None
+        owner: type | None = None
+        for base, annotations in declared:
+            if attr_name not in annotations:
+                continue
+            if first is None:
+                first = base
+            if vars(base).get("__dataclass_fields__", {}).get(attr_name) is field:
+                owner = base
+                break
+        owner = owner or first or py_type
+        result[attr_name] = (owner, owner is (first or py_type))
+    return result
+
+
+def _winning_type_hints(py_type: type, field_owners: dict[str, tuple[type, bool]] | None = None) -> dict[str, Any]:
+    """
+    The type hints of `py_type`, with each dataclass field typed by the class that
+    declares the winning field. Other classes are only resolved when they are needed.
+    """
+    type_hints = get_type_hints(py_type, include_extras=True)
+    if field_owners is None:
+        field_owners = _field_owners(py_type)
+    type_hints_by_owner: dict[type, dict[str, Any]] = {}
+    for attr_name, (owner, is_first) in field_owners.items():
+        if is_first:
+            continue
+        if owner not in type_hints_by_owner:
+            type_hints_by_owner[owner] = get_type_hints(owner, include_extras=True)
+        type_hints[attr_name] = type_hints_by_owner[owner][attr_name]
+    return type_hints
 
 
 def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
@@ -283,10 +326,8 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
     return result
 
 
-def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object) -> Any:
+def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
     """Resolve quoted types inside `InitVar[...]`, which `get_type_hints` does not look into."""
-    owner = _declaring_class(py_type, attr_name)
-
     def holder() -> None: ...
 
     holder.__annotations__ = {"value": init_var_type}
@@ -524,7 +565,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             else:
                 type_params = None
 
-            annotated_members = get_type_hints(py_type, include_extras=True)
+            # The merged annotations follow the MRO, but with multiple inheritance the
+            # winning dataclass field can come from a class later in it.
+            field_owners = _field_owners(py_type)
+            annotated_members = _winning_type_hints(py_type, field_owners)
 
             raw_but_filtered_bases: list[type] = [
                 base
@@ -533,10 +577,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             ]
             base_attributes: OrderedDict[str, list[object]] = OrderedDict()
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
+            base_field_owners: list[dict[str, tuple[type, bool]]] = []
             for base in raw_but_filtered_bases:
                 base_origin = get_origin(base) or base
-                type_hints_of_base = get_type_hints(base_origin, include_extras=True)
+                field_owners_of_base = _field_owners(base_origin)
+                type_hints_of_base = _winning_type_hints(base_origin, field_owners_of_base)
                 base_type_hints.append((base_origin, type_hints_of_base))
+                base_field_owners.append(field_owners_of_base)
                 for prop, type_hint in type_hints_of_base.items():
                     base_attributes.setdefault(prop, []).append(type_hint)
             bases: list[TypeNode] = [convert_to_type_node(base) for base in raw_but_filtered_bases]
@@ -571,7 +618,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 projected_init_vars: dict[str, None] = {}
+                projected_fields_by_base: list[dict[str, None]] = [{} for _ in base_type_hints]
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
+                    owner = field_owners[attr_name][0]
                     type_hint = annotated_members[attr_name]
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
                     base_has_init_var = any(from_init_var for _, from_init_var in base_properties)
@@ -604,6 +653,28 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
                             projected_init_vars[attr_name] = None
+                    if not is_init_var and owner is not py_type:
+                        # A field this class only inherits keeps the type of the winning field.
+                        # With multiple inheritance, another base can declare the name with a
+                        # field of its own, whose type the winning one need not satisfy, so
+                        # that base's declaration is projected away unless the two agree.
+                        declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
+                        for index, (base, base_hints) in enumerate(base_type_hints):
+                            base_field = getattr(base, "__dataclass_fields__", {}).get(attr_name)
+                            base_hint = base_hints.get(attr_name)
+                            if (
+                                base_field is None
+                                or base_field is field
+                                or base_hint is ClassVar
+                                or get_origin(base_hint) is ClassVar
+                            ):
+                                continue
+                            base_owner = base_field_owners[index].get(attr_name, (base, True))[0]
+                            base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
+                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
+                            if base_type == declared_type and base_optional == optional:
+                                continue
+                            projected_fields_by_base[index][attr_name] = None
                     if is_init_var:
                         if not in_constructor:
                             continue
@@ -622,7 +693,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         type_hint = cast(Any, Any)
                     elif isinstance(type_hint, InitVar):
                         try:
-                            type_hint = _resolve_init_var_type(py_type, attr_name, cast(Any, type_hint).type)
+                            type_hint = _resolve_init_var_type(owner, cast(Any, type_hint).type)
                         except NameError as exc:
                             errors.append(
                                 f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
@@ -632,21 +703,29 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     # parameter, which is not a type parameter of the class being declared.
                     type_hint = _substitute_type_arguments(
                         type_hint,
-                        inherited_type_arguments.get(_declaring_class(py_type, attr_name), {}),
+                        inherited_type_arguments.get(owner, {}),
                     )
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
 
-                if projected_init_vars:
+                projected_by_base = [
+                    {**projected_init_vars, **projected_fields}
+                    for projected_fields in projected_fields_by_base
+                ]
+                if any(projected_by_base):
                     uses_omit = True
                     if any(parameter.name == "Omit" for parameter in type_params or []):
                         errors.append(
-                            f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when InitVar inheritance requires TypeScript's built-in Omit utility."
+                            f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when dataclass inheritance requires TypeScript's built-in Omit utility."
                         )
-                    projected_keys = UnionTypeNode([LiteralTypeNode(name) for name in projected_init_vars])
                     bases = [
-                        TypeReferenceNode(IdentifierNode("Omit"), [base, projected_keys])
-                        for base in bases
+                        TypeReferenceNode(
+                            IdentifierNode("Omit"),
+                            [base, UnionTypeNode([LiteralTypeNode(name) for name in projected])],
+                        )
+                        if projected
+                        else base
+                        for base, projected in zip(bases, projected_by_base)
                     ]
 
             reserve_name(py_type)
@@ -720,7 +799,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     if uses_omit and "Omit" in used_names:
         errors.append(
-            "Cannot use the schema type name 'Omit' when InitVar inheritance requires TypeScript's built-in Omit utility."
+            "Cannot use the schema type name 'Omit' when dataclass inheritance requires TypeScript's built-in Omit utility."
         )
 
     return TypeScriptNodeTranslationResult(type_declarations, errors)
