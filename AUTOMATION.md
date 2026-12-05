@@ -98,12 +98,23 @@ issues, PRs, and discussions, but its transport is simulated in this workflow.
 
 The report links threads explicitly labeled `factory:owner-decision` or
 `factory:needs-response`; the pilot does not create or apply these labels, infer
-intent from discussion text, draft replies, or recommend approval from unverified
-PR checks. If a surface cannot be fully paginated or validated, the report marks
-the scan incomplete and preserves findings only from completed surfaces. A quiet
-report means no matching labels were found in that completed scan, not that no
-community member needs help. Live API access, recurring schedules, and cross-run
-deduplication and delivery have not been qualified.
+intent from discussion text, or draft replies. Failed surface scans are marked
+incomplete without suppressing findings from completed surfaces.
+
+The PR pilot adds advisory review candidates with the observed head SHA. It
+requires GitHub to request a review, distinguishes a missing approval from an
+owner approval on an older commit, and checks named base-branch requirements
+against the current candidate. It prefers check evidence from GitHub's test
+merge commit when available, and never substitutes an older green result.
+Waiting PRs are listed separately from action items; unavailable evidence and
+unsupported check policies are reported rather than inferred to be passing.
+This is not a determination that GitHub will permit a merge after approval.
+
+One live read-only scan verified basic collection of all three surfaces. The PR
+readiness evidence has only been exercised with fixtures. A quiet report means
+no action items matched the verified signals, not that no community member
+needs help. Recurring schedules, cross-run deduplication, and delivery have not
+been qualified.
 
 ## Human-guided first
 

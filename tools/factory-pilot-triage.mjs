@@ -12,14 +12,14 @@ function route(kind, item) {
     }
 
     if (kind === "pull_request" &&
-        (!checkStates.includes(item.checks) || !reviewStates.includes(item.review))) {
+        (!checkStates.includes(item.checks) || !reviewStates.includes(item.review) || typeof item.reviewRequested !== "boolean")) {
         throw new Error("Missing or invalid pull request check or review state.");
     }
 
     if (item.ownerDecision) return "needs-owner-decision";
     if (kind === "pull_request" && item.checks === "blocked") return "checks-blocked";
     if (item.needsResponse) return "draft-response";
-    if (kind === "pull_request" && item.checks === "passing" && item.review !== "current") {
+    if (kind === "pull_request" && item.checks === "passing" && item.reviewRequested && item.review !== "current") {
         return "ready-for-owner-approval";
     }
     return "no-maintainer-action";

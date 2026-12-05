@@ -6,7 +6,7 @@ import test from "node:test";
 import { triageSnapshot } from "../factory-pilot-triage.mjs";
 
 const thread = (number, signals = {}) => ({ number, ownerDecision: false, needsResponse: false, ...signals });
-const pull = (number, signals = {}) => thread(number, { checks: "passing", review: "missing", ...signals });
+const pull = (number, signals = {}) => thread(number, { checks: "passing", review: "missing", reviewRequested: true, ...signals });
 
 test("triage distinguishes a reply draft, owner decision, and blocked PR across surfaces", () => {
     assert.deepEqual(triageSnapshot({
@@ -22,12 +22,13 @@ test("triage distinguishes a reply draft, owner decision, and blocked PR across 
     });
 });
 
-test("only a passing PR with no current approval enters the owner approval queue", () => {
+test("only a passing PR with a required review and no current approval enters the owner approval queue", () => {
     const result = triageSnapshot({
         issue: [],
         pull_request: [
             pull(1), pull(2, { review: "stale" }), pull(3, { review: "current" }),
             pull(4, { checks: "pending" }), pull(5, { checks: "blocked", review: "current" }),
+            pull(6, { reviewRequested: false }),
         ],
         discussion: [],
     });

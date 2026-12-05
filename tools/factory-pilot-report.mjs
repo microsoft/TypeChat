@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 import { triageSnapshot } from "./factory-pilot-triage.mjs";
+import { assessPullRequest, pullFields } from "./factory-pilot-pr.mjs";
 
 const endpoint = "https://api.github.com/graphql";
 const links = "https://github.com/microsoft/TypeChat";
@@ -48,10 +49,11 @@ async function readPage(fetchPage, token, query, after) {
 
 async function scanSurface(kind, fetchPage, token) {
     const field = surfaces[kind];
+    const extraFields = kind === "pull_request" ? pullFields : kind === "discussion" ? "closed" : "";
     const query = `query FactoryPilot($after: String) {
         repository(owner: "microsoft", name: "TypeChat") {
             ${field}(states: OPEN, first: 25, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
-                nodes { number ${kind === "discussion" ? "closed" : ""} ${labels} }
+                nodes { number ${extraFields} ${labels} }
                 pageInfo { hasNextPage endCursor }
             }
         }
@@ -86,8 +88,7 @@ async function scanSurface(kind, fetchPage, token) {
                 ownerDecision: names.has("factory:owner-decision"),
                 needsResponse: names.has("factory:needs-response"),
             };
-            // Until required-check and review evidence is qualified, never recommend PR approval.
-            records.push(kind === "pull_request" ? { ...record, checks: "pending", review: "missing" } : record);
+            records.push(kind === "pull_request" ? { ...record, ...assessPullRequest(node) } : record);
         }
         if (!connection.pageInfo.hasNextPage) return records;
         const cursor = connection.pageInfo.endCursor;
@@ -114,11 +115,24 @@ export async function collectMaintainerReport(fetchPage, token) {
             errors.push({ kind, reason: error.message });
         }
     }
-    const { complete, findings } = triageSnapshot(snapshot);
-    const items = findings.map(({ kind, number, disposition }) => ({
-        kind, number, disposition,
-        url: `${links}/${paths[kind]}/${number}`,
-        reason: reasons[disposition],
-    }));
-    return { status: !complete ? "incomplete" : items.length ? "attention" : "quiet", items, errors };
+    const { findings } = triageSnapshot(snapshot);
+    const pulls = new Map((snapshot.pull_request ?? []).map(record => [record.number, record]));
+    const actionPulls = new Set();
+    const items = findings.map(({ kind, number, disposition }) => {
+        if (kind === "pull_request") actionPulls.add(number);
+        const item = { kind, number, disposition, url: `${links}/${paths[kind]}/${number}` };
+        if (disposition === "ready-for-owner-approval" || disposition === "checks-blocked") {
+            const { reason, headSha } = pulls.get(number);
+            return { ...item, reason, headSha };
+        }
+        return { ...item, reason: reasons[disposition] };
+    });
+    const waiting = [];
+    for (const { number, evidenceError, waitReason, headSha } of pulls.values()) {
+        if (evidenceError) errors.push({ kind: "pull_request", number, reason: evidenceError });
+        if (waitReason && !actionPulls.has(number)) {
+            waiting.push({ kind: "pull_request", number, url: `${links}/pull/${number}`, reason: waitReason, headSha });
+        }
+    }
+    return { status: errors.length ? "incomplete" : items.length ? "attention" : "quiet", items, waiting, errors };
 }
