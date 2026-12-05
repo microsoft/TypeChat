@@ -113,8 +113,19 @@ This is not a determination that GitHub will permit a merge after approval.
 One live read-only scan verified basic collection of all three surfaces. The PR
 readiness evidence has only been exercised with fixtures. A quiet report means
 no action items matched the verified signals, not that no community member
-needs help. Recurring schedules, cross-run deduplication, and delivery have not
-been qualified.
+needs help.
+
+The workflow's job summary shows a **dry run** of the
+[notification plan](./tools/factory-pilot-notifications.mjs). A review-ready PR
+may produce a GitHub review request for the owner, but not if GitHub already
+shows an open request for that owner or the same head has a confirmed request.
+Explicit response or owner-decision signals may go in one private email digest
+per UTC day, only when those signals are new or changed. A failed scan holds
+normal notifications and plans a separate alert; the same incident stays quiet
+after a confirmed alert until a complete scan. Uncertain delivery must be
+reconciled before another attempt. The dry run uses simulated receipts only:
+durable receipt storage, real notification delivery, and recurring schedules
+have not been enabled or qualified.
 
 ## Human-guided first
 

@@ -25,4 +25,6 @@ jobs:
         with:
           node-version: "24.22.1"
           package-manager-cache: false
-      - run: node --test tools/tests/factory-pilot-triage.test.mjs tools/tests/factory-pilot-report.test.mjs
+      - run: node --test tools/tests/factory-pilot-triage.test.mjs tools/tests/factory-pilot-report.test.mjs tools/tests/factory-pilot-notifications.test.mjs
+      - name: Preview synthetic notifications
+        run: node tools/factory-pilot-notification-preview.mjs >> "$GITHUB_STEP_SUMMARY"

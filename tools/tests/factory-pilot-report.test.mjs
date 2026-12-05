@@ -30,11 +30,12 @@ const requiresChecks = (...requiredStatusChecks) => ({
 });
 const baseRef = (...rules) => ({ target: { oid: base }, branchProtectionRule: null, rules: connection(...rules) });
 const ownerReview = (sha, state = "APPROVED") => ({ author: { login: "RobGruen" }, state, commit: { oid: sha } });
+const userRequest = login => ({ requestedReviewer: { __typename: "User", login } });
 const pull = (number, fields = {}, ...names) => ({
     ...node(number, ...names),
     isDraft: false, author: { login: "contributor" }, headRefOid: head, baseRefOid: base,
     mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED",
-    latestOpinionatedReviews: connection(),
+    latestOpinionatedReviews: connection(), reviewRequests: connection(),
     baseRef: baseRef(requiresChecks({ context: "verify", integrationId: 7 })),
     statusCheckRollup: rollup(head, check()), potentialMergeCommit: mergeCandidate(null), ...fields,
 });
@@ -150,7 +151,7 @@ test("a surface exceeding the page limit is explicitly incomplete", async () => 
 test("identifies review candidates with passed required checks and a missing or stale owner approval", async () => {
     const { report, requests } = fixture([page("issues"), page("pullRequests", [
         pull(1),
-        pull(2, { latestOpinionatedReviews: connection(ownerReview(previous)) }),
+        pull(2, { latestOpinionatedReviews: connection(ownerReview(previous)), reviewRequests: connection(userRequest("RobGruen")) }),
         pull(3, { latestOpinionatedReviews: connection(ownerReview(head)) }),
         pull(4, { isDraft: true }),
         pull(5, { author: { login: "RobGruen" } }),
@@ -163,11 +164,12 @@ test("identifies review candidates with passed required checks and a missing or 
     assert.deepEqual(result.errors, []);
     assert.deepEqual(result.items, [
         { kind: "pull_request", number: 1, disposition: "ready-for-owner-approval",
-            url: "https://github.com/microsoft/TypeChat/pull/1", reason: "Required checks passed and GitHub requests a review.", headSha: head },
+            url: "https://github.com/microsoft/TypeChat/pull/1", reason: "Required checks passed and GitHub requests a review.",
+            headSha: head, ownerReviewRequested: false },
         { kind: "pull_request", number: 2, disposition: "ready-for-owner-approval",
             url: "https://github.com/microsoft/TypeChat/pull/2",
             reason: "Required checks passed and GitHub requests a review. The previous owner approval was for a different commit.",
-            headSha: head },
+            headSha: head, ownerReviewRequested: true },
     ]);
     assert.deepEqual(result.waiting.map(({ number, reason }) => [number, reason]), [
         [3, "The owner already approved this head; GitHub still requires a review."],
@@ -176,7 +178,7 @@ test("identifies review candidates with passed required checks and a missing or 
     ]);
     const { query } = JSON.parse(requests[1].options.body);
     for (const field of ["headRefOid", "latestOpinionatedReviews", "branchProtectionRule",
-        "RequiredStatusChecksParameters", "potentialMergeCommit", "statusCheckRollup"]) assert.ok(query.includes(field), field);
+        "RequiredStatusChecksParameters", "potentialMergeCommit", "statusCheckRollup", "reviewRequests"]) assert.ok(query.includes(field), field);
 });
 
 test("distinguishes missing, pending, and failed checks from review readiness", async () => {
@@ -239,6 +241,8 @@ test("unqualified policies and incomplete PR evidence are explicit without suppr
             pull(3, { latestOpinionatedReviews: { nodes: [], pageInfo: { hasNextPage: true } } }),
             pull(4, { statusCheckRollup: { ...rollup(head, check()), contexts: { nodes: [check()], pageInfo: { hasNextPage: true } } } }),
             pull(5, { latestOpinionatedReviews: connection(ownerReview(null)) }),
+            pull(6, { reviewRequests: { nodes: [], pageInfo: { hasNextPage: true } } }),
+            pull(7, { reviewRequests: connection({ requestedReviewer: null }) }),
         ]),
         page("discussions", [{ ...node(1, "factory:owner-decision"), closed: false }]),
     ]);
@@ -252,5 +256,7 @@ test("unqualified policies and incomplete PR evidence are explicit without suppr
         { kind: "pull_request", number: 3, reason: "Owner review evidence is unavailable or incomplete." },
         { kind: "pull_request", number: 4, reason: "Check evidence is unavailable or incomplete." },
         { kind: "pull_request", number: 5, reason: "Owner approval has no verified commit." },
+        { kind: "pull_request", number: 6, reason: "Open review request evidence is unavailable or incomplete." },
+        { kind: "pull_request", number: 7, reason: "An open review request has an unverified reviewer." },
     ]);
 });

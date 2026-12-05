@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
-const owner = "robgruen";
+export const ownerLogin = "robgruen";
 const oid = value => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 const passing = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 const failed = new Set(["ACTION_REQUIRED", "CANCELLED", "FAILURE", "STALE", "STARTUP_FAILURE", "TIMED_OUT"]);
@@ -25,6 +25,10 @@ export const pullFields = `isDraft author { login } headRefOid baseRefOid mergea
     latestOpinionatedReviews(first: 50, writersOnly: true) {
         pageInfo { hasNextPage }
         nodes { author { login } state commit { oid } }
+    }
+    reviewRequests(first: 50) {
+        pageInfo { hasNextPage }
+        nodes { requestedReviewer { __typename ... on User { login } } }
     }
     baseRef {
         target { oid }
@@ -60,13 +64,27 @@ function readOwnerReview(connection, headSha) {
             !["APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING"].includes(review.state)) {
             throw new EvidenceError("Invalid review metadata.");
         }
-        if (review.author.login.toLowerCase() !== owner) continue;
+        if (review.author.login.toLowerCase() !== ownerLogin) continue;
         if (ownerReview) throw new EvidenceError("Conflicting latest reviews for the owner.");
         ownerReview = review;
     }
     if (ownerReview?.state !== "APPROVED") return { state: "missing", changesRequested: ownerReview?.state === "CHANGES_REQUESTED" };
     if (!oid(ownerReview.commit?.oid)) throw new EvidenceError("Owner approval has no verified commit.");
     return { state: ownerReview.commit.oid === headSha ? "current" : "stale", changesRequested: false };
+}
+
+function ownerHasOpenRequest(connection) {
+    const requests = completeNodes(connection, "Open review request evidence is unavailable or incomplete.");
+    let requested = false;
+    for (const request of requests) {
+        const reviewer = request?.requestedReviewer;
+        if (reviewer?.__typename === "User" && typeof reviewer.login === "string" && reviewer.login) {
+            if (reviewer.login.toLowerCase() === ownerLogin) requested = true;
+        } else if (!["Bot", "EnterpriseTeam", "Mannequin", "Team"].includes(reviewer?.__typename)) {
+            throw new EvidenceError("An open review request has an unverified reviewer.");
+        }
+    }
+    return requested;
 }
 
 function namedChecks(baseRef) {
@@ -160,7 +178,7 @@ export function assessPullRequest(pr) {
         if (typeof pr.isDraft !== "boolean" || typeof pr.author?.login !== "string") {
             throw new EvidenceError("Pull request author or draft state is unavailable.");
         }
-        if (pr.isDraft || pr.author.login.toLowerCase() === owner) return idle;
+        if (pr.isDraft || pr.author.login.toLowerCase() === ownerLogin) return idle;
         if (!oid(pr.headRefOid) || !oid(pr.baseRefOid) ||
             ![null, "APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"].includes(pr.reviewDecision)) {
             throw new EvidenceError("Pull request head, base, or review decision is unavailable.");
@@ -191,6 +209,7 @@ export function assessPullRequest(pr) {
         return {
             checks, headSha, review: review.state, reviewRequested: true,
             reason: (checks === "blocked" ? "A required check failed." : "Required checks passed and GitHub requests a review.") + stale,
+            ...(checks === "passing" && { ownerReviewRequested: ownerHasOpenRequest(pr.reviewRequests) }),
         };
     } catch (error) {
         if (!(error instanceof EvidenceError)) throw error;

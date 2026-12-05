@@ -121,7 +121,11 @@ export async function collectMaintainerReport(fetchPage, token) {
     const items = findings.map(({ kind, number, disposition }) => {
         if (kind === "pull_request") actionPulls.add(number);
         const item = { kind, number, disposition, url: `${links}/${paths[kind]}/${number}` };
-        if (disposition === "ready-for-owner-approval" || disposition === "checks-blocked") {
+        if (disposition === "ready-for-owner-approval") {
+            const { reason, headSha, ownerReviewRequested } = pulls.get(number);
+            return { ...item, reason, headSha, ownerReviewRequested };
+        }
+        if (disposition === "checks-blocked") {
             const { reason, headSha } = pulls.get(number);
             return { ...item, reason, headSha };
         }
