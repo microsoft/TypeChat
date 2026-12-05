@@ -577,10 +577,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             ]
             base_attributes: OrderedDict[str, set[object]] = OrderedDict()
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
+            base_field_owners: list[dict[str, tuple[type, bool]]] = []
             for base in raw_but_filtered_bases:
                 base_origin = get_origin(base) or base
-                type_hints_of_base = _winning_type_hints(base_origin)
+                field_owners_of_base = _field_owners(base_origin)
+                type_hints_of_base = _winning_type_hints(base_origin, field_owners_of_base)
                 base_type_hints.append((base_origin, type_hints_of_base))
+                base_field_owners.append(field_owners_of_base)
                 for prop, type_hint in type_hints_of_base.items():
                     base_attributes.setdefault(prop, set()).add(type_hint)
             bases: list[TypeNode] = [convert_to_type_node(base) for base in raw_but_filtered_bases]
@@ -654,7 +657,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         # A field this class only inherits keeps the type of the winning field.
                         # With multiple inheritance, another base can declare the name with a
                         # field of its own, whose type the winning one need not satisfy, so
-                        # that base's declaration is projected away.
+                        # that base's declaration is projected away unless the two agree.
+                        declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
                         for index, (base, base_hints) in enumerate(base_type_hints):
                             base_field = getattr(base, "__dataclass_fields__", {}).get(attr_name)
                             base_hint = base_hints.get(attr_name)
@@ -664,6 +668,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                                 or base_hint is ClassVar
                                 or get_origin(base_hint) is ClassVar
                             ):
+                                continue
+                            base_owner = base_field_owners[index].get(attr_name, (base, True))[0]
+                            base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
+                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
+                            if base_type == declared_type and base_optional == optional:
                                 continue
                             projected_fields_by_base[index][attr_name] = None
                     if is_init_var:

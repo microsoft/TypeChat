@@ -93,6 +93,46 @@ class NarrowedUnionFieldDiamond(UnchangedUnionField, NarrowedUnionField):
 
 
 @dataclass
+class AgreeingLeft:
+    value: int
+
+
+@dataclass
+class AgreeingRight:
+    value: int
+
+
+@dataclass
+class AgreeingFields(AgreeingLeft, AgreeingRight):
+    pass
+
+
+@dataclass
+class GenericFieldBase(Generic[T]):
+    value: T
+
+
+@dataclass
+class IntGenericField(GenericFieldBase[int]):
+    pass
+
+
+@dataclass
+class AgreeingGenericFields(IntGenericField, AgreeingRight):
+    pass
+
+
+@dataclass
+class DefaultedLeft:
+    value: int = 0
+
+
+@dataclass
+class DefaultWinsOverRequired(DefaultedLeft, AgreeingRight):
+    pass
+
+
+@dataclass
 class UndecoratedInitVariableBase:
     value: InitVar[int]
 
@@ -217,10 +257,31 @@ def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
     assert "    value: string;\n" in body
 
 
-def test_diamond_projects_the_losing_field_away_only_where_it_differs() -> None:
-    assert interface_body(NarrowedUnionFieldDiamond).startswith(
-        'interface NarrowedUnionFieldDiamond extends UnchangedUnionField, Omit<NarrowedUnionField, "value"> {\n'
-    )
+@pytest.mark.parametrize(
+    ("target", "header"),
+    [
+        (
+            NarrowedUnionFieldDiamond,
+            'interface NarrowedUnionFieldDiamond extends UnchangedUnionField, Omit<NarrowedUnionField, "value"> {\n',
+        ),
+        (
+            DefaultWinsOverRequired,
+            'interface DefaultWinsOverRequired extends DefaultedLeft, Omit<AgreeingRight, "value"> {\n',
+        ),
+        (AgreeingFields, "interface AgreeingFields extends AgreeingLeft, AgreeingRight {\n"),
+        (AgreeingGenericFields, "interface AgreeingGenericFields extends IntGenericField, AgreeingRight {\n"),
+    ],
+)
+def test_diamond_projects_the_losing_field_away_only_where_it_differs(target: type[Any], header: str) -> None:
+    assert interface_body(target).startswith(header)
+
+
+def test_agreeing_bases_do_not_need_the_omit_utility() -> None:
+    @dataclass
+    class Omit(AgreeingLeft, AgreeingRight):
+        pass
+
+    assert not python_type_to_typescript_schema(Omit).errors
 
 
 def test_undecorated_subclass_does_not_own_the_inherited_field() -> None:
@@ -241,6 +302,9 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         InitVariableDiamondChangedFirst,
         DiamondDescendant,
         NarrowedUnionFieldDiamond,
+        DefaultWinsOverRequired,
+        AgreeingFields,
+        AgreeingGenericFields,
         UndecoratedInitVariableDiamond,
         GenericInitVariableDiamond,
         QuotedInitVariableDiamond,
