@@ -1,0 +1,79 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: TypeChat one-time review notification test
+
+on:
+  push:
+    branches: [factory/notification-test]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency: factory-notification-test
+
+jobs:
+  reviewer-notification:
+    if: github.repository == 'microsoft/TypeChat' && github.actor == 'robgruen' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open one test PR and request its owner's review
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=microsoft/TypeChat
+          head=factory/notification-test
+          base=factory/pilot
+          base_sha=aabd7089d717234b34810400398e6c678cd4d5a5
+          path="repos/$repo"
+
+          [[ "$GITHUB_REPOSITORY" == "$repo" && "$GITHUB_REF" == "refs/heads/$head" ]]
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(gh api "$path/git/ref/heads/$head" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          [[ "$(gh api "$path/git/ref/heads/$base" --jq .object.sha)" == "$base_sha" ]]
+          existing="$(gh api --method GET "$path/pulls" -f state=all -f "head=microsoft:$head" --jq '.[].number')"
+          if [[ -n "$existing" ]]; then
+            echo "::error::This test branch already has a PR. No new PR or review request was sent."
+            exit 1
+          fi
+
+          number="$(gh api --method POST "$path/pulls" -f "head=$head" -f "base=$base" -F draft=false \
+            -f 'title=Test the GitHub review notification (do not merge)' \
+            -f 'body=One-time notification test for the TypeChat factory pilot. Please verify you received a GitHub review request, then approve this PR to confirm the reviewer path. This targets only factory/pilot. Do not merge; no schedule or production notification is enabled.' \
+            --jq .number)"
+          [[ "$number" =~ ^[1-9][0-9]*$ ]]
+          echo "Created test PR: https://github.com/$repo/pull/$number"
+
+          pr_path="$path/pulls/$number"
+          verify_pr() {
+            local actual expected
+            actual="$(gh api "$pr_path" --jq '[.state, .draft, .user.login, .head.ref, .head.sha, .base.ref, .base.sha] | @tsv')"
+            printf -v expected 'open\tfalse\tgithub-actions[bot]\t%s\t%s\t%s\t%s' "$head" "$GITHUB_SHA" "$base" "$base_sha"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::The test PR no longer has the expected author, branches, and commits."
+              return 1
+            fi
+          }
+          owner_requested() {
+            gh api "$pr_path/requested_reviewers" \
+              --jq '.users | if type == "array" then any(.[]; .login == "robgruen") else error("Missing requested reviewers") end'
+          }
+
+          verify_pr
+          requested="$(owner_requested)"
+          case "$requested" in
+            true) echo "The owner already has an open review request; no additional request was sent." ;;
+            false) gh api --method POST "$pr_path/requested_reviewers" -f 'reviewers[]=robgruen' --silent ;;
+            *) echo "::error::Open review requests could not be verified."; exit 1 ;;
+          esac
+
+          verify_pr
+          if [[ "$(owner_requested)" != "true" ]]; then
+            echo "::error::The owner's review request could not be confirmed. Do not rerun without reconciliation."
+            exit 1
+          fi
+          echo "Confirmed: robgruen is requested for review on https://github.com/$repo/pull/$number"
