@@ -1,4 +1,7 @@
+import shutil
+import subprocess
 from dataclasses import InitVar, dataclass
+from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 import pytest
@@ -70,6 +73,51 @@ class FieldDiamond(UnchangedField, ChangedField):
 
 
 @dataclass
+class UnionFieldBase:
+    value: int | str
+
+
+@dataclass
+class UnchangedUnionField(UnionFieldBase):
+    pass
+
+
+@dataclass
+class NarrowedUnionField(UnionFieldBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class NarrowedUnionFieldDiamond(UnchangedUnionField, NarrowedUnionField):
+    pass
+
+
+@dataclass
+class UndecoratedInitVariableBase:
+    value: InitVar[int]
+
+
+class UndecoratedInitVariable(UndecoratedInitVariableBase):
+    # Not decorated, so it creates no field of its own.
+    value: InitVar[str]  # type: ignore
+
+
+@dataclass
+class UndecoratedUnchangedInitVariable(UndecoratedInitVariable):
+    pass
+
+
+@dataclass
+class UndecoratedChangedInitVariable(UndecoratedInitVariable):
+    value: InitVar[int]  # type: ignore
+
+
+@dataclass
+class UndecoratedInitVariableDiamond(UndecoratedUnchangedInitVariable, UndecoratedChangedInitVariable):
+    pass
+
+
+@dataclass
 class GenericInitVariableBase(Generic[T]):
     value: InitVar[T]
 
@@ -136,6 +184,8 @@ def accepts(target: type[Any], value: object) -> bool:
         (InitVariableDiamond, "number", 1, "text"),
         (InitVariableDiamondChangedFirst, "string", "text", 1),
         (FieldDiamond, "number", 1, "text"),
+        (NarrowedUnionFieldDiamond, "number | string", 1, None),
+        (UndecoratedInitVariableDiamond, "number", 1, "text"),
     ],
 )
 def test_diamond_uses_the_type_of_the_winning_field(
@@ -165,3 +215,49 @@ def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
     body = interface_body(DiamondDescendant)
     assert body.startswith('interface DiamondDescendant extends Omit<InitVariableOverFieldDiamond, "value"> {\n')
     assert "    value: string;\n" in body
+
+
+def test_diamond_projects_the_losing_field_away_only_where_it_differs() -> None:
+    assert interface_body(NarrowedUnionFieldDiamond).startswith(
+        'interface NarrowedUnionFieldDiamond extends UnchangedUnionField, Omit<NarrowedUnionField, "value"> {\n'
+    )
+
+
+def test_undecorated_subclass_does_not_own_the_inherited_field() -> None:
+    # The class reannotates the name but creates no field, so the constructor
+    # still takes the type of the field its base declares.
+    assert "    value: number;\n" in interface_body(UndecoratedInitVariable)
+    assert accepts(UndecoratedInitVariable, 1)
+    assert not accepts(UndecoratedInitVariable, "text")
+
+
+_TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        InitVariableDiamond,
+        InitVariableDiamondChangedFirst,
+        DiamondDescendant,
+        NarrowedUnionFieldDiamond,
+        UndecoratedInitVariableDiamond,
+        GenericInitVariableDiamond,
+        QuotedInitVariableDiamond,
+    ],
+)
+def test_diamond_schema_compiles(target: type[Any], tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None or not _TSC.exists():
+        pytest.skip("TypeScript is not installed; run `npm ci` in the python directory.")
+    result = python_type_to_typescript_schema(target)
+    assert not result.errors
+    schema = tmp_path / "schema.ts"
+    schema.write_text(result.typescript_schema_str, encoding="utf-8")
+    completed = subprocess.run(
+        [node, str(_TSC), "--strict", "--noEmit", str(schema)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr

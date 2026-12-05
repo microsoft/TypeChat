@@ -252,7 +252,9 @@ def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
     With multiple inheritance the two can differ: `@dataclass` takes every field of
     the first base, including the ones that base only inherits, while the merged
     annotations follow the MRO. A base's fields are inherited as the same objects,
-    so the class that declares the winning field is the one holding that object.
+    so the class that declares the winning field is the one that annotates the name
+    and holds that object in its own field table. A subclass that is not decorated
+    reaches the table of its base through attribute lookup, but creates no field.
     """
     declared: list[tuple[type, dict[str, Any]]] = []
     for base in py_type.__mro__:
@@ -272,7 +274,7 @@ def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
                 continue
             if first is None:
                 first = base
-            if getattr(base, "__dataclass_fields__", {}).get(attr_name) is field:
+            if vars(base).get("__dataclass_fields__", {}).get(attr_name) is field:
                 owner = base
                 break
         owner = owner or first or py_type
@@ -613,6 +615,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 projected_init_vars: dict[str, None] = {}
+                projected_fields_by_base: list[dict[str, None]] = [{} for _ in base_type_hints]
                 for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
                     owner = field_owners[attr_name][0]
                     type_hint = annotated_members[attr_name]
@@ -647,6 +650,22 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
                             projected_init_vars[attr_name] = None
+                    if not is_init_var and owner is not py_type:
+                        # A field this class only inherits keeps the type of the winning field.
+                        # With multiple inheritance, another base can declare the name with a
+                        # field of its own, whose type the winning one need not satisfy, so
+                        # that base's declaration is projected away.
+                        for index, (base, base_hints) in enumerate(base_type_hints):
+                            base_field = getattr(base, "__dataclass_fields__", {}).get(attr_name)
+                            base_hint = base_hints.get(attr_name)
+                            if (
+                                base_field is None
+                                or base_field is field
+                                or base_hint is ClassVar
+                                or get_origin(base_hint) is ClassVar
+                            ):
+                                continue
+                            projected_fields_by_base[index][attr_name] = None
                     if is_init_var:
                         if not in_constructor:
                             continue
@@ -680,16 +699,24 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
 
-                if projected_init_vars:
+                projected_by_base = [
+                    {**projected_init_vars, **projected_fields}
+                    for projected_fields in projected_fields_by_base
+                ]
+                if any(projected_by_base):
                     uses_omit = True
                     if any(parameter.name == "Omit" for parameter in type_params or []):
                         errors.append(
-                            f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when InitVar inheritance requires TypeScript's built-in Omit utility."
+                            f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when dataclass inheritance requires TypeScript's built-in Omit utility."
                         )
-                    projected_keys = UnionTypeNode([LiteralTypeNode(name) for name in projected_init_vars])
                     bases = [
-                        TypeReferenceNode(IdentifierNode("Omit"), [base, projected_keys])
-                        for base in bases
+                        TypeReferenceNode(
+                            IdentifierNode("Omit"),
+                            [base, UnionTypeNode([LiteralTypeNode(name) for name in projected])],
+                        )
+                        if projected
+                        else base
+                        for base, projected in zip(bases, projected_by_base)
                     ]
 
             reserve_name(py_type)
@@ -744,7 +771,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     if uses_omit and "Omit" in used_names:
         errors.append(
-            "Cannot use the schema type name 'Omit' when InitVar inheritance requires TypeScript's built-in Omit utility."
+            "Cannot use the schema type name 'Omit' when dataclass inheritance requires TypeScript's built-in Omit utility."
         )
 
     return TypeScriptNodeTranslationResult(type_declarations, errors)

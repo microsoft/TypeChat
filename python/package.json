@@ -12,6 +12,7 @@
     "node": ">=24.22.1"
   },
   "devDependencies": {
-    "pyright": "1.1.358"
+    "pyright": "1.1.358",
+    "typescript": "^7.0.2"
   }
 }
