@@ -88,6 +88,23 @@ milestone changes. When a capability is enabled on
 GitHub, record its activation date and link to the confirming pull request or
 workflow run; do not mark unverified capabilities as active.
 
+## Branch-only factory pilot
+
+The [`factory/pilot` workflow](./.github/workflows/factory-pilot.yml) runs synthetic
+triage and collector tests on branch pushes, without ATC, GitHub data queries,
+model calls, repository writes, or notifications. The
+[collector](./tools/factory-pilot-report.mjs) prepares read-only GraphQL queries for
+issues, PRs, and discussions, but its transport is simulated in this workflow.
+
+The report links threads explicitly labeled `factory:owner-decision` or
+`factory:needs-response`; the pilot does not create or apply these labels, infer
+intent from discussion text, draft replies, or recommend approval from unverified
+PR checks. If a surface cannot be fully paginated or validated, the report marks
+the scan incomplete and preserves findings only from completed surfaces. A quiet
+report means no matching labels were found in that completed scan, not that no
+community member needs help. Live API access, recurring schedules, and cross-run
+deduplication and delivery have not been qualified.
+
 ## Human-guided first
 
 The agent-assisted workflow requires human authorization for public responses.

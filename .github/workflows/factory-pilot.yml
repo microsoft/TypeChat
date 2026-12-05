@@ -4,7 +4,7 @@
 name: TypeChat factory pilot
 
 # A pilot-branch push or a rerun exercises only synthetic inputs. This does
-# not qualify scheduling, GitHub data collection, response drafting, or merge.
+# not qualify scheduling, live GitHub data collection, response drafting, or merge.
 on:
   push:
     branches: [factory/pilot]
@@ -25,4 +25,4 @@ jobs:
         with:
           node-version: "24.22.1"
           package-manager-cache: false
-      - run: node --test tools/tests/factory-pilot-triage.test.mjs
+      - run: node --test tools/tests/factory-pilot-triage.test.mjs tools/tests/factory-pilot-report.test.mjs
