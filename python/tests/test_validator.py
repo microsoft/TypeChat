@@ -1,3 +1,4 @@
+import json
 import types
 from dataclasses import dataclass, field
 from typing import Annotated, Never
@@ -95,3 +96,61 @@ def test_recursion_error_while_formatting_diagnostic_returns_failure(monkeypatch
     assert result.value is invalid
     assert "Validation path `b`" in result.message
     assert "<non-JSON str>" in result.message
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        pytest.param(r'{"a":"\ud800","b":42,"c":true}', id="high-surrogate"),
+        pytest.param(r'{"a":"\udfff","b":42,"c":true}', id="low-surrogate"),
+        pytest.param(r'{"a":"before\ud800after","b":42,"c":true}', id="unpaired-in-text"),
+    ],
+)
+def test_json_serialization_rejection_returns_failure(encoded: str) -> None:
+    # A caller can pass ordinary dict/str values decoded by Python's JSON
+    # module. The strict UTF-8 serialization step rejects these strings.
+    invalid = json.loads(encoded)
+
+    result = v.validate_object(invalid)
+
+    assert isinstance(result, typechat.Failure)
+    assert result.has_value
+    assert result.value is invalid
+    assert result.response_text is None
+    assert "serializ" in result.message.lower()
+
+
+@pytest.mark.parametrize(
+    ("encoded", "expected"),
+    [
+        pytest.param(r'{"a":"hello!","b":42,"c":true}', "hello!", id="ascii"),
+        pytest.param(r'{"a":"\u4e2d\u6587","b":42,"c":true}', "中文", id="unicode"),
+        pytest.param(r'{"a":"\ud83d\ude00","b":42,"c":true}', "😀", id="surrogate-pair"),
+    ],
+)
+def test_json_serialization_valid_unicode_is_preserved(encoded: str, expected: str) -> None:
+    assert v.validate_object(json.loads(encoded)) == typechat.Success(Example(a=expected, b=42, c=True))
+
+
+@pytest.mark.parametrize("value", [b"hello!", "中文".encode()])
+def test_json_serialization_valid_utf8_bytes_still_succeed(value: bytes) -> None:
+    assert v.validate_object({"a": value, "b": 42, "c": True}) == typechat.Success(
+        Example(a=value.decode(), b=42, c=True)
+    )
+
+
+def _raises_runtime_error(_value: object) -> Never:
+    message = "unexpected error raised by a validator"
+    raise RuntimeError(message)
+
+
+class ValidatorRuntimeError(TypedDict):
+    value: Annotated[int, BeforeValidator(_raises_runtime_error)]
+
+
+def test_unexpected_validation_errors_keep_their_behavior() -> None:
+    # Only the entry serialization is handled; errors from a custom validator
+    # must not be mistaken for an input-serialization failure.
+    validator = typechat.TypeChatValidator(ValidatorRuntimeError)
+    with pytest.raises(RuntimeError, match="raised by a validator"):
+        validator.validate_object({"value": 42})
