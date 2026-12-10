@@ -1,4 +1,8 @@
-from typing_extensions import NotRequired, ReadOnly, TypedDict
+from dataclasses import dataclass
+from typing import Annotated
+
+import pytest
+from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
 
 from typechat import python_type_to_typescript_schema
 
@@ -19,3 +23,47 @@ def test_readonly_typeddict_fields() -> None:
         "    bio?: string;\n"
         "}\n"
     )
+
+
+class Options(TypedDict, total=False):
+    serial: Annotated[ReadOnly[Annotated[Required[int], "inner"]], "outer"]
+
+
+def test_required_inside_nested_annotated_is_kept() -> None:
+    result = python_type_to_typescript_schema(Options)
+    assert result.errors == []
+    assert "    // outer\n    serial: number;\n" in result.typescript_schema_str
+
+
+class Draft(TypedDict, total=False):
+    serial: ReadOnly[int]
+
+
+class Issued(Draft):
+    serial: ReadOnly[int]
+
+
+def test_child_can_make_a_read_only_key_required() -> None:
+    result = python_type_to_typescript_schema(Issued)
+    assert result.errors == []
+    assert "interface Issued extends Draft {\n    serial: number;\n}" in result.typescript_schema_str
+    assert "interface Draft {\n    serial?: number;\n}" in result.typescript_schema_str
+
+
+class ReadOnlyListItem(TypedDict):
+    values: list[ReadOnly[int]]
+
+
+@dataclass
+class ReadOnlyDataclassField:
+    value: ReadOnly[int]
+
+
+class RepeatedReadOnly(TypedDict):
+    value: ReadOnly[ReadOnly[int]]
+
+
+@pytest.mark.parametrize("py_type", [ReadOnlyListItem, ReadOnlyDataclassField, RepeatedReadOnly])
+def test_read_only_outside_a_typeddict_item_is_an_error(py_type: type) -> None:
+    result = python_type_to_typescript_schema(py_type)
+    assert result.errors

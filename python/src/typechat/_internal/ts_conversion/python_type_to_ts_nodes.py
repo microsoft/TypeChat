@@ -91,6 +91,7 @@ class NewTypeish(Protocol):
 # https://github.com/microsoft/pyright/pull/6505#issuecomment-1834431725
 class TypeOfTypedDict(Protocol):
     __total__: bool
+    __required_keys__: frozenset[str]
 
 
 def is_new_type(py_type: object) -> TypeGuard[NewTypeish]:
@@ -123,7 +124,6 @@ _KNOWN_GENERIC_SPECIAL_FORMS: frozenset[Any] = frozenset(
     [
         Required,
         NotRequired,
-        ReadOnly,
         ClassVar,
         Final,
         Annotated,
@@ -467,18 +467,21 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         current_annotation: object = py_annotation
         origin: object
         optional: bool | None = None
+        read_only = False
         comment: str | None = None
         while origin := get_origin(current_annotation):
-            if origin is Annotated and comment is None:
+            if origin is Annotated:
                 current_annotation = cast(Annotatedish, current_annotation)
 
-                for metadata in current_annotation.__metadata__:
-                    if isinstance(metadata, Doc):
-                        comment = metadata.documentation
-                        break
-                    if isinstance(metadata, str):
-                        comment = metadata
-                        break
+                # The outermost comment wins, but keep walking so an inner `Required` still counts.
+                if comment is None:
+                    for metadata in current_annotation.__metadata__:
+                        if isinstance(metadata, Doc):
+                            comment = metadata.documentation
+                            break
+                        if isinstance(metadata, str):
+                            comment = metadata
+                            break
 
                 current_annotation = current_annotation.__origin__
 
@@ -493,6 +496,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
                 current_annotation = get_args(current_annotation)[0]
             elif origin is ReadOnly:
+                if not is_typeddict_attribute:
+                    errors.append(f"{origin} cannot be used outside of TypedDicts.")
+                if read_only:
+                    errors.append(f"{origin} cannot be used within another {origin} annotation.")
+                read_only = True
+
                 current_annotation = get_args(current_annotation)[0]
             else:
                 break
@@ -554,7 +563,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             properties: list[PropertyDeclarationNode | IndexSignatureDeclarationNode] = []
             if is_typeddict(py_type):
                 for attr_name, type_hint in annotated_members.items():
-                    if attribute_identical_in_all_bases(attr_name, type_hint, base_attributes):
+                    # A child can redeclare a read-only key to make it required, so the hint alone is not enough.
+                    if attribute_identical_in_all_bases(attr_name, type_hint, base_attributes) and all(
+                        (attr_name in cast(TypeOfTypedDict, py_type).__required_keys__)
+                        == (attr_name in cast(TypeOfTypedDict, base).__required_keys__)
+                        for base, base_hints in base_type_hints
+                        if attr_name in base_hints
+                    ):
                         continue
 
                     assume_optional = cast(TypeOfTypedDict, py_type).__total__ is False
