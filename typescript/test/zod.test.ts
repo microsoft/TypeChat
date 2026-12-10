@@ -529,6 +529,11 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
         });
 
+        it("leaves null out of a nullable record key", () => {
+            const key = z.string().nullable().transform(key => key ?? "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number().nullable())), /type T = Record<string, number \| null>;/);
+        });
+
     });
 
     // -----------------------------------------------------------------------
