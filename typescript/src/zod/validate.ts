@@ -61,6 +61,7 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
         case "optional": // emitted as `T | undefined`
+        case "nullable": // emitted as `T | null`
         case "union": // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3)
             return TypePrecedence.Union;
         case "literal": // a multi-value literal is emitted as a union of its values
@@ -203,6 +204,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return append(Object.values((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | "));
             case "optional":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
+            case "nullable":
+                return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
             case "readonly":
                 return appendReadonlyType(type);
             case "pipe":
