@@ -25,6 +25,7 @@ from typing_extensions import (
     NoReturn,
     NotRequired,
     Protocol,
+    ReadOnly,
     Required,
     Self,
     TypeAlias,
@@ -122,6 +123,7 @@ _KNOWN_GENERIC_SPECIAL_FORMS: frozenset[Any] = frozenset(
     [
         Required,
         NotRequired,
+        ReadOnly,
         ClassVar,
         Final,
         Annotated,
@@ -489,6 +491,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 else:
                     errors.append(f"{origin} cannot be used within another optionality annotation.")
 
+                current_annotation = get_args(current_annotation)[0]
+            elif origin is ReadOnly:
                 current_annotation = get_args(current_annotation)[0]
             else:
                 break
