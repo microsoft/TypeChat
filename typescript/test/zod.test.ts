@@ -515,6 +515,28 @@ describe("getZodSchemaAsTypeScript", () => {
     });
 
     // -----------------------------------------------------------------------
+    // Nullable
+    // -----------------------------------------------------------------------
+
+    describe("z.nullable()", () => {
+
+        it("emits T | null for a nullable property", () => {
+            const out = schemaOf("T", z.object({ name: z.string().nullable() }));
+            assert.match(out, /name: string \| null;/);
+        });
+
+        it("parenthesizes a nullable element type", () => {
+            assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
+        });
+
+        it("leaves null out of a nullable record key", () => {
+            const key = z.string().nullable().transform(key => key ?? "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number().nullable())), /type T = Record<string, number \| null>;/);
+        });
+
+    });
+
+    // -----------------------------------------------------------------------
     // Readonly
     // -----------------------------------------------------------------------
 
