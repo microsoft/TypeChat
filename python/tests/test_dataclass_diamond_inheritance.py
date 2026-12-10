@@ -108,6 +108,16 @@ class AgreeingFields(AgreeingLeft, AgreeingRight):
 
 
 @dataclass
+class FloatRight:
+    value: float
+
+
+@dataclass
+class NumberFields(AgreeingLeft, FloatRight):  # type: ignore
+    pass
+
+
+@dataclass
 class GenericFieldBase(Generic[T]):
     value: T
 
@@ -269,6 +279,7 @@ def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
             'interface DefaultWinsOverRequired extends DefaultedLeft, Omit<AgreeingRight, "value"> {\n',
         ),
         (AgreeingFields, "interface AgreeingFields extends AgreeingLeft, AgreeingRight {\n"),
+        (NumberFields, "interface NumberFields extends AgreeingLeft, FloatRight {\n"),
         (AgreeingGenericFields, "interface AgreeingGenericFields extends IntGenericField, AgreeingRight {\n"),
     ],
 )
@@ -276,12 +287,23 @@ def test_diamond_projects_the_losing_field_away_only_where_it_differs(target: ty
     assert interface_body(target).startswith(header)
 
 
-def test_agreeing_bases_do_not_need_the_omit_utility() -> None:
+@pytest.mark.parametrize("right", [AgreeingRight, FloatRight])
+def test_agreeing_bases_do_not_need_the_omit_utility(right: type[Any]) -> None:
     @dataclass
-    class Omit(AgreeingLeft, AgreeingRight):
+    class Omit(AgreeingLeft, right):
         pass
 
     assert not python_type_to_typescript_schema(Omit).errors
+
+
+def test_agreeing_bases_allow_a_type_parameter_named_omit() -> None:
+    Omit = TypeVar("Omit")
+
+    @dataclass
+    class GenericNumberFields(AgreeingLeft, FloatRight, Generic[Omit]):  # type: ignore
+        other: Omit
+
+    assert not python_type_to_typescript_schema(GenericNumberFields).errors
 
 
 def test_undecorated_subclass_does_not_own_the_inherited_field() -> None:
@@ -304,6 +326,7 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         NarrowedUnionFieldDiamond,
         DefaultWinsOverRequired,
         AgreeingFields,
+        NumberFields,
         AgreeingGenericFields,
         UndecoratedInitVariableDiamond,
         GenericInitVariableDiamond,

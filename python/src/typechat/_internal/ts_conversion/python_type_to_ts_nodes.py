@@ -40,6 +40,7 @@ from typing_extensions import (
     is_typeddict,
 )
 
+from typechat._internal.ts_conversion.ts_node_to_string import ts_type_to_str
 from typechat._internal.ts_conversion.ts_type_nodes import (
     AnyTypeReferenceNode,
     ArrayTypeNode,
@@ -498,6 +499,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         errors.append(f"'{py_type}' cannot be used as a type annotation.")
         return AnyTypeReferenceNode
 
+    def emitted_type_text(py_type: object) -> str:
+        """The TypeScript text of a property declared with `py_type`, without reporting its errors twice."""
+        error_count = len(errors)
+        text = ts_type_to_str(convert_to_type_node(py_type))
+        del errors[error_count:]
+        return text
+
     def declare_property(name: str, py_annotation: type | TypeAliasType, is_typeddict_attribute: bool, optionality_default: bool, fallback_comment: str = ""):
         """
         Declare a property for a given type.
@@ -672,7 +680,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             base_owner = base_field_owners[index].get(attr_name, (base, True))[0]
                             base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
                             base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
-                            if base_type == declared_type and base_optional == optional:
+                            # Different annotations can emit the same property, such as `int` and `float`.
+                            if base_optional == optional and emitted_type_text(base_type) == emitted_type_text(declared_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None
                     if is_init_var:
