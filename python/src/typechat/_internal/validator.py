@@ -31,6 +31,7 @@ class TypeChatValidator(Generic[T]):
 
         Returns a `Success[T]` object containing the object if validation was successful.
         Otherwise, returns a `Failure` with an error message and the rejected object in `value`.
+        Inputs that cannot be serialized to JSON also return a `Failure`.
         """
         try:
             # TODO: Switch to `validate_python` when validation modes are exposed.
@@ -39,7 +40,10 @@ class TypeChatValidator(Generic[T]):
             # allow translators to concern themselves with the JSON instead.
             # However, under Pydantic's `strict` mode, a `dict` isn't considered compatible
             # with a dataclass. So for now, jump back to JSON and validate the string.
-            json_str = pydantic_core.to_json(obj)
+            try:
+                json_str = pydantic_core.to_json(obj)
+            except pydantic_core.PydanticSerializationError as serialization_error:
+                return Failure(f"Input cannot be serialized to JSON: {serialization_error}", value=obj)
             typed_dict = self._adapted_type.validate_json(json_str, strict=True)
             return Success(typed_dict)
         except pydantic.ValidationError as validation_error:
