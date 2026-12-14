@@ -277,7 +277,7 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
             continue
         has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
         is_init_var = base_hint is InitVar or isinstance(base_hint, InitVar)
-        if is_init_var and not (base_field.init or has_default):
+        if not (base_field.init or has_default):
             continue
         result.append((not has_default, is_init_var))
     return result
@@ -585,15 +585,17 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     # An InitVar is not stored on the instance, but it is a constructor
                     # argument, so the JSON object has to provide it like any other field.
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
-                    # Without a default, `field(init=False)` takes an InitVar out of the constructor.
-                    in_constructor = field.init or optional or not is_init_var
+                    # Pydantic's input schema excludes init=False fields with no default,
+                    # including ordinary fields computed by __post_init__.
+                    if not field.init and not optional:
+                        if base_properties:
+                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
+                        continue
                     redeclared = attr_name in own_annotations
                     bases_disagree = len({required for required, _ in base_properties}) > 1
                     if base_properties and (is_init_var or base_has_init_var):
                         inheritance_error: str | None = None
-                        if not in_constructor:
-                            inheritance_error = f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented."
-                        elif is_init_var and not redeclared:
+                        if is_init_var and not redeclared:
                             if bases_disagree and optional:
                                 inheritance_error = f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented."
                         elif optional and any(required for required, _ in base_properties):
@@ -605,8 +607,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             # inherited input away and declare the winning constructor type.
                             projected_init_vars[attr_name] = None
                     if is_init_var:
-                        if not in_constructor:
-                            continue
                         # An InitVar this class does not redeclare is left to the base interface,
                         # which already has it with the base's type arguments applied. When the
                         # bases disagree, the required one that wins is declared here as well,
