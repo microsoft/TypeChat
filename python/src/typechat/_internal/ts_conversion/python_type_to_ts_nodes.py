@@ -347,6 +347,20 @@ def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
     )["value"]
 
 
+def _order_independent_type_text(type_node: TypeNode) -> str:
+    """Render `type_node` with sorted union members, so `A | B` and `B | A` render alike."""
+    if isinstance(type_node, UnionTypeNode):
+        return " | ".join(sorted({_order_independent_type_text(member) for member in type_node.types}))
+    if isinstance(type_node, ArrayTypeNode):
+        return f"Array<{_order_independent_type_text(type_node.element_type)}>"
+    if isinstance(type_node, TupleTypeNode):
+        return f"[{', '.join(_order_independent_type_text(element) for element in type_node.element_types)}]"
+    if isinstance(type_node, TypeReferenceNode) and type_node.type_arguments:
+        type_arguments = ", ".join(_order_independent_type_text(argument) for argument in type_node.type_arguments)
+        return f"{ts_type_to_str(TypeReferenceNode(type_node.name))}<{type_arguments}>"
+    return ts_type_to_str(type_node)
+
+
 def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTranslationResult:
     # TODO: handle conflicting names
 
@@ -500,9 +514,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         return AnyTypeReferenceNode
 
     def emitted_type_text(py_type: object) -> str:
-        """The TypeScript text of a property declared with `py_type`, without reporting its errors twice."""
+        """
+        The TypeScript type of a property declared with `py_type`, with union members
+        in a fixed order, and without reporting its errors twice.
+        """
         error_count = len(errors)
-        text = ts_type_to_str(convert_to_type_node(py_type))
+        text = _order_independent_type_text(convert_to_type_node(py_type))
         del errors[error_count:]
         return text
 

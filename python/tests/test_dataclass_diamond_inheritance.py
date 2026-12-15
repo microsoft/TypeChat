@@ -118,6 +118,16 @@ class NumberFields(AgreeingLeft, FloatRight):  # type: ignore
 
 
 @dataclass
+class ReorderedUnionRight:
+    value: str | int
+
+
+@dataclass
+class ReorderedUnionFields(UnionFieldBase, ReorderedUnionRight):
+    pass
+
+
+@dataclass
 class GenericFieldBase(Generic[T]):
     value: T
 
@@ -280,6 +290,7 @@ def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
         ),
         (AgreeingFields, "interface AgreeingFields extends AgreeingLeft, AgreeingRight {\n"),
         (NumberFields, "interface NumberFields extends AgreeingLeft, FloatRight {\n"),
+        (ReorderedUnionFields, "interface ReorderedUnionFields extends UnionFieldBase, ReorderedUnionRight {\n"),
         (AgreeingGenericFields, "interface AgreeingGenericFields extends IntGenericField, AgreeingRight {\n"),
     ],
 )
@@ -287,10 +298,17 @@ def test_diamond_projects_the_losing_field_away_only_where_it_differs(target: ty
     assert interface_body(target).startswith(header)
 
 
-@pytest.mark.parametrize("right", [AgreeingRight, FloatRight])
-def test_agreeing_bases_do_not_need_the_omit_utility(right: type[Any]) -> None:
+@pytest.mark.parametrize(
+    ("left", "right"),
+    [
+        (AgreeingLeft, AgreeingRight),
+        (AgreeingLeft, FloatRight),
+        (UnionFieldBase, ReorderedUnionRight),
+    ],
+)
+def test_agreeing_bases_do_not_need_the_omit_utility(left: type[Any], right: type[Any]) -> None:
     @dataclass
-    class Omit(AgreeingLeft, right):
+    class Omit(left, right):
         pass
 
     assert not python_type_to_typescript_schema(Omit).errors
@@ -327,6 +345,7 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         DefaultWinsOverRequired,
         AgreeingFields,
         NumberFields,
+        ReorderedUnionFields,
         AgreeingGenericFields,
         UndecoratedInitVariableDiamond,
         GenericInitVariableDiamond,
