@@ -51,6 +51,24 @@ function getTypeIdentity(type: z.ZodType): object {
     return type;
 }
 
+// Whether the emitted type includes null or undefined.
+function acceptsNullish(type: z.ZodType): boolean {
+    switch (getTypeKind(type)) {
+        case "null":
+        case "undefined":
+        case "nullable":
+        case "optional":
+            return true;
+        case "literal":
+            return (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values.includes(null);
+        case "union":
+            return ((type._zod.def as z.core.$ZodUnionDef).options as readonly z.ZodType[]).some(acceptsNullish);
+        case "pipe":
+            return acceptsNullish((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+    }
+    return false;
+}
+
 const enum TypePrecedence {
     Union = 0,
     Intersection = 1,
@@ -143,7 +161,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
-            append(name);
+            append(inRecordKey && acceptsNullish(type) ? `NonNullable<${name}>` : name);
             return;
         }
         if (expandingTypes.has(identity)) {
@@ -188,7 +206,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendObjectType(type);
             case "union": { // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3); both have an `options` array
                 const unionDef = type._zod.def as z.core.$ZodDiscriminatedUnionDef | z.core.$ZodUnionDef;
-                return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union);
+                let options = unionDef.options as readonly z.ZodType[];
+                if (inRecordKey) options = options.filter(option => !["null", "undefined"].includes(getTypeKind(option)));
+                return appendUnionOrIntersectionTypes(options, TypePrecedence.Union);
             }
             case "intersection": {
                 const intersectionDef = type._zod.def as z.core.$ZodIntersectionDef;
