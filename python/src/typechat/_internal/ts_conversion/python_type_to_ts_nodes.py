@@ -572,7 +572,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     ):
                         continue
 
-                    assume_optional = cast(TypeOfTypedDict, py_type).__total__ is False
+                    # `__total__` only covers the keys this class declares, an inherited key keeps its own requiredness.
+                    assume_optional = attr_name not in cast(TypeOfTypedDict, py_type).__required_keys__
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=True, optionality_default=assume_optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
             else:

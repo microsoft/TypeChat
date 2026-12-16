@@ -50,6 +50,29 @@ def test_child_can_make_a_read_only_key_required() -> None:
     assert "interface Draft {\n    serial?: number;\n}" in result.typescript_schema_str
 
 
+class OptionalBase(TypedDict, total=False):
+    value: ReadOnly[int]
+
+
+class RequiredBase(TypedDict):
+    value: ReadOnly[int]
+
+
+class RequiredByOneBase(OptionalBase, RequiredBase, total=False):
+    other: int
+
+
+def test_inherited_required_key_stays_required_in_a_non_total_child() -> None:
+    result = python_type_to_typescript_schema(RequiredByOneBase)
+    assert result.errors == []
+    assert (
+        "interface RequiredByOneBase extends OptionalBase, RequiredBase {\n"
+        "    value: number;\n"
+        "    other?: number;\n"
+        "}"
+    ) in result.typescript_schema_str
+
+
 class ReadOnlyListItem(TypedDict):
     values: list[ReadOnly[int]]
 
