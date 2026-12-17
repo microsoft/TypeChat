@@ -161,7 +161,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
-            append(inRecordKey && acceptsNullish(type) ? `NonNullable<${name}>` : name);
+            // `& {}` drops null and undefined like NonNullable, which a schema entry could shadow.
+            append(inRecordKey && acceptsNullish(type) ? `${name} & {}` : name);
             return;
         }
         if (expandingTypes.has(identity)) {
@@ -208,6 +209,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const unionDef = type._zod.def as z.core.$ZodDiscriminatedUnionDef | z.core.$ZodUnionDef;
                 let options = unionDef.options as readonly z.ZodType[];
                 if (inRecordKey) options = options.filter(option => !["null", "undefined"].includes(getTypeKind(option)));
+                if (!options.length) return append("never");
                 return appendUnionOrIntersectionTypes(options, TypePrecedence.Union);
             }
             case "intersection": {
