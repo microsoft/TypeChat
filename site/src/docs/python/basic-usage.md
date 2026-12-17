@@ -560,6 +560,11 @@ If a read-only field changes type or becomes optional, the generated interface
 uses TypeScript's `Omit` to remove the inherited field and declare the child's
 version. This does not change runtime validation or enforce immutability.
 
+When a child reuses a base's `TypeVar`, TypeChat checks the child's source to
+distinguish a redeclared `ReadOnly[T]` from an inherited one. Without source,
+TypeChat uses the child's binding if the child binds all the field's type
+variables. Use a distinct `TypeVar` in the child to avoid this ambiguity.
+
 [`typing.NewType`](https://docs.python.org/3/library/typing.html#typing.NewType) (and `typing_extensions.NewType`) is also supported.
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.

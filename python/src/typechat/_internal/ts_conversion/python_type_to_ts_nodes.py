@@ -170,12 +170,12 @@ _DICT_TYPES: set[type] = {
 }
 
 
-def _extract_inline_field_comments(py_type: type) -> dict[str, str]:
-    """Extract comments for directly declared fields when the class source is available."""
+def _extract_declared_fields(py_type: type) -> dict[str, str] | None:
+    """Map directly declared fields to their inline comments, or return None if source is unavailable."""
     try:
         source_lines, _ = inspect.getsourcelines(py_type)
     except (OSError, TypeError):
-        return {}
+        return None
 
     source = "".join(source_lines)
     try:
@@ -195,7 +195,7 @@ def _extract_inline_field_comments(py_type: type) -> dict[str, str]:
         if token.type == tokenize.COMMENT and not re.match(r"#\s*type:\s*ignore\b", token.string)
     }
     lines = source.split("\n")
-    comments: dict[str, str] = {}
+    fields: dict[str, str] = {}
     for stmt in statements[0].body:
         if (
             isinstance(stmt, ast.AnnAssign)
@@ -203,13 +203,14 @@ def _extract_inline_field_comments(py_type: type) -> dict[str, str]:
             and stmt.end_lineno is not None
             and stmt.end_col_offset is not None
         ):
+            fields[stmt.target.id] = ""
             comment = comments_by_line.get(stmt.end_lineno)
             if comment:
                 # AST column offsets count UTF-8 bytes, not characters.
                 trailing = lines[stmt.end_lineno - 1].encode("utf-8")[stmt.end_col_offset:].decode("utf-8")
                 if trailing.lstrip(" \t;").startswith("#"):
-                    comments[stmt.target.id] = comment
-    return comments
+                    fields[stmt.target.id] = comment
+    return fields
 
 
 def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, object]) -> Any:
@@ -521,6 +522,26 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             used_names[type_name] = val
 
     @cache
+    def fields_in_source(cls: type) -> dict[str, str] | None:
+        try:
+            return _extract_declared_fields(cls)
+        except (SyntaxError, tokenize.TokenError, ValueError) as exc:
+            errors.append(f"Cannot extract inline field comments for {cls.__name__}: {exc}")
+            return None
+
+    def redeclares_item(cls: type, name: str, hint: object) -> bool:
+        fields = fields_in_source(cls)
+        if fields is not None:
+            return name in fields
+
+        # Without source, inheriting and redeclaring ReadOnly[T] can look identical.
+        # Follow the validator's binding only when the child binds every type variable.
+        params: tuple[object, ...] = getattr(hint, "__parameters__", ())
+        return bool(params) and get_origin(skip_annotations(hint)) is ReadOnly and all(
+            param in getattr(cls, "__parameters__", ()) for param in params
+        )
+
+    @cache
     def typed_dict_items(cls: type) -> dict[str, tuple[type, Any]]:
         # TypedDict flattens annotations from left to right and erases the bases from
         # its MRO. Keep the declaring class so even indirect generic bases specialize correctly.
@@ -530,7 +551,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             if is_typeddict(origin):
                 items.update(typed_dict_items(origin))
         for name, hint in get_type_hints(cls, include_extras=True).items():
-            if name not in items or not hints_match(items[name][1], hint):
+            if name not in items or not hints_match(items[name][1], hint) or redeclares_item(cls, name, hint):
                 items[name] = (cls, hint)
         return items
 
@@ -578,11 +599,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     base_attributes.setdefault(prop, []).append((base_origin, type_hint))
             bases: list[TypeNode] = [convert_to_type_node(base) for base in raw_but_filtered_bases]
 
-            try:
-                inline_comments = _extract_inline_field_comments(py_type)
-            except (SyntaxError, tokenize.TokenError, ValueError) as exc:
-                errors.append(f"Cannot extract inline field comments for {py_type.__name__}: {exc}")
-                inline_comments = {}
+            inline_comments = fields_in_source(py_type) or {}
 
             properties: list[PropertyDeclarationNode | IndexSignatureDeclarationNode] = []
             projected_fields: dict[str, None] = {}

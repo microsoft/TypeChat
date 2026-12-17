@@ -1,3 +1,4 @@
+import inspect
 from dataclasses import dataclass
 from typing import Annotated, Generic, TypeVar
 
@@ -117,6 +118,35 @@ class Left(TypedDict, Generic[T]):
 
 class Right(TypedDict, Generic[U]):
     value: ReadOnly[U]
+
+
+class Narrowed(Left[object], Generic[T]):
+    value: ReadOnly[T]
+
+
+class Inherited(Left[object], Generic[T]):
+    other: T
+
+
+@pytest.mark.parametrize("source_available", [True, False])
+def test_read_only_redeclaration_uses_the_child_type_variable(
+    monkeypatch: pytest.MonkeyPatch, source_available: bool
+) -> None:
+    if not source_available:
+        def unavailable(_obj: object) -> tuple[list[str], int]:
+            raise OSError("source unavailable")
+
+        monkeypatch.setattr(inspect, "getsourcelines", unavailable)
+
+    result = python_type_to_typescript_schema(Narrowed)
+    assert result.errors == []
+    assert 'interface Narrowed<T> extends Omit<Left<any>, "value"> {\n    value: T;\n}' in result.typescript_schema_str
+
+
+def test_reusing_a_type_variable_does_not_redeclare_an_inherited_key() -> None:
+    result = python_type_to_typescript_schema(Inherited)
+    assert result.errors == []
+    assert "interface Inherited<T> extends Left<any> {\n    other: T;\n}" in result.typescript_schema_str
 
 
 class Numbers(Left[int], Right[int]):
