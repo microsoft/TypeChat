@@ -557,6 +557,11 @@ If source is unavailable, conversion still uses the type annotations and explici
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
+TypeChat omits dataclass fields declared with `field(init=False)` and no default or
+default factory, including inherited fields. Their annotations and generic arguments
+used only by those fields need no TypeScript representation. Defaulted and
+factory-backed fields remain optional.
+
 Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
 `ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared
 or shared by multiple bases,

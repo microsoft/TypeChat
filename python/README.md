@@ -218,6 +218,12 @@ discarding the comments.
 
 ## Dataclass constructor inputs
 
+The prompt schema omits `field(init=False)` fields with neither a default nor a
+default factory, including inherited fields. TypeChat does not resolve their
+annotations or translate generic arguments used only by those fields. For example,
+`__post_init__` can compute a date from an input string. Defaulted and factory-backed
+fields remain optional, and types used by inputs must still resolve and be supported.
+
 Dataclass `InitVar[T]` constructor inputs appear in the prompt schema using `T`,
 including inherited inputs. `ClassVar` annotations are not constructor inputs.
 When a constructor input involving `InitVar` is redeclared or shared by multiple bases,
