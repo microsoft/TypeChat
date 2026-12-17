@@ -58,7 +58,7 @@ class RequiredBase(TypedDict):
     value: ReadOnly[int]
 
 
-class RequiredByOneBase(OptionalBase, RequiredBase, total=False):
+class RequiredByOneBase(OptionalBase, RequiredBase, total=False):  # type: ignore
     other: int
 
 
@@ -79,11 +79,11 @@ class ReadOnlyListItem(TypedDict):
 
 @dataclass
 class ReadOnlyDataclassField:
-    value: ReadOnly[int]
+    value: ReadOnly[int]  # type: ignore
 
 
 class RepeatedReadOnly(TypedDict):
-    value: ReadOnly[ReadOnly[int]]
+    value: ReadOnly[ReadOnly[int]]  # type: ignore
 
 
 @pytest.mark.parametrize("py_type", [ReadOnlyListItem, ReadOnlyDataclassField, RepeatedReadOnly])
