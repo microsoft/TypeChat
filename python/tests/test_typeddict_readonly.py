@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Annotated
+from typing import Annotated, Generic, TypeVar
 
 import pytest
 from typing_extensions import NotRequired, ReadOnly, Required, TypedDict
@@ -71,6 +71,88 @@ def test_inherited_required_key_stays_required_in_a_non_total_child() -> None:
         "    other?: number;\n"
         "}"
     ) in result.typescript_schema_str
+
+
+class BooleanValue(RequiredBase):
+    value: bool
+
+
+def test_read_only_override_can_change_the_json_type() -> None:
+    result = python_type_to_typescript_schema(BooleanValue)
+    assert result.errors == []
+    assert (
+        'interface BooleanValue extends Omit<RequiredBase, "value"> {\n    value: boolean;\n}'
+        in result.typescript_schema_str
+    )
+    assert "interface RequiredBase {\n    value: number;\n}" in result.typescript_schema_str
+
+
+class RequiredBaseFirst(RequiredBase, OptionalBase, total=False):
+    other: int
+
+
+def test_reversed_bases_preserve_effective_requiredness() -> None:
+    result = python_type_to_typescript_schema(RequiredBaseFirst)
+    assert result.errors == []
+    # Older typing_extensions includes the key in both sets; newer versions let the last base win.
+    if "value" in RequiredBaseFirst.__required_keys__:
+        assert (
+            "interface RequiredBaseFirst extends RequiredBase, OptionalBase {\n"
+            "    value: number;\n    other?: number;\n}"
+        ) in result.typescript_schema_str
+    else:
+        assert (
+            'interface RequiredBaseFirst extends Omit<RequiredBase, "value">, Omit<OptionalBase, "value"> {\n'
+            "    value?: number;\n    other?: number;\n}"
+        ) in result.typescript_schema_str
+
+
+T = TypeVar("T")
+U = TypeVar("U")
+
+
+class Left(TypedDict, Generic[T]):
+    value: ReadOnly[T]
+
+
+class Right(TypedDict, Generic[U]):
+    value: ReadOnly[U]
+
+
+class Numbers(Left[int], Right[int]):
+    pass
+
+
+class IntLeft(Left[int]):
+    pass
+
+
+class IntRight(Right[int]):
+    pass
+
+
+class IndirectNumbers(IntLeft, IntRight):
+    pass
+
+
+@pytest.mark.parametrize(
+    "py_type, bases",
+    [(Numbers, "Left<number>, Right<number>"), (IndirectNumbers, "IntLeft, IntRight")],
+)
+def test_matching_generic_bases_do_not_leak_their_type_parameters(py_type: type, bases: str) -> None:
+    result = python_type_to_typescript_schema(py_type)
+    assert result.errors == []
+    assert f"interface {py_type.__name__} extends {bases} {{\n}}" in result.typescript_schema_str
+
+
+def test_read_only_override_reports_shadowed_omit() -> None:
+    class Omit(RequiredBase):
+        value: bool
+
+    result = python_type_to_typescript_schema(Omit)
+    assert result.errors == [
+        "Cannot use the schema type name 'Omit' when TypedDict inheritance requires TypeScript's built-in Omit utility."
+    ]
 
 
 class ReadOnlyListItem(TypedDict):

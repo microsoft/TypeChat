@@ -216,6 +216,14 @@ and explicit documentation without inline comments. If available source cannot b
 the problem is reported in `TypeScriptSchemaConversionResult.errors` rather than silently
 discarding the comments.
 
+## Read-only TypedDict fields
+
+`ReadOnly` affects mutation, not JSON input. TypeChat keeps the field's type
+and requiredness without adding a TypeScript `readonly` modifier. When an
+inherited read-only field changes type or becomes optional, the schema uses
+`Omit` to remove the inherited field before declaring the child's version.
+This changes neither Pydantic validation nor the dictionary returned to the caller.
+
 ## Dataclass constructor inputs
 
 Dataclass `InitVar[T]` constructor inputs appear in the prompt schema using `T`,
