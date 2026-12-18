@@ -216,7 +216,40 @@ and explicit documentation without inline comments. If available source cannot b
 the problem is reported in `TypeScriptSchemaConversionResult.errors` rather than silently
 discarding the comments.
 
+## Read-only TypedDict fields
+
+`ReadOnly` affects mutation, not JSON input. TypeChat keeps the field's type
+and requiredness without adding a TypeScript `readonly` modifier. When an
+inherited read-only field changes type or becomes optional, the schema uses
+`Omit` to remove the inherited field before declaring the child's version.
+This changes neither Pydantic validation nor the dictionary returned to the caller.
+
+TypeChat specializes each generic base separately. If two bases specialize the
+same read-only field differently, the later base's type applies unless the
+child redeclares the field.
+
+When a child reuses a base's `TypeVar`, TypeChat checks the child's source to
+distinguish a redeclared `ReadOnly[T]` from an inherited one. Without source,
+TypeChat uses the child's binding if the child binds all the field's type
+variables. Use a distinct `TypeVar` in the child to avoid this ambiguity.
+
+Runtime validation requires a Pydantic version that supports `ReadOnly`.
+Pydantic can lose an inherited generic argument or bind a shared `TypeVar`
+to the child even when the prompt schema uses the base's type. To enforce
+a concrete type, redeclare the key on the child, for example `value: ReadOnly[int]`.
+
 ## Dataclass constructor inputs
+
+The prompt schema omits `field(init=False)` fields with neither a default nor a
+default factory, including inherited fields. TypeChat does not resolve their
+annotations or translate generic arguments used only by those fields, even when
+passed through mutually recursive dataclasses. For example, `__post_init__` can
+compute a date from an input string. Defaulted and factory-backed fields remain
+optional, and types used by inputs must still resolve and be supported.
+
+The prompt uses a subclass's own annotations for inherited inputs. If you
+narrow a field, decorate the subclass with `@dataclass` too; otherwise
+Pydantic may still validate against the base field's type.
 
 Dataclass `InitVar[T]` constructor inputs appear in the prompt schema using `T`,
 including inherited inputs. `ClassVar` annotations are not constructor inputs.
