@@ -553,10 +553,48 @@ Trailing inline comments on directly declared `TypedDict` and dataclass fields a
 Explicit `Annotated` documentation takes precedence over inline comments, even when that explicit documentation is empty.
 If source is unavailable, conversion still uses the type annotations and explicit documentation, but cannot include inline comments.
 
+`ReadOnly` on a `TypedDict` item restricts mutation, not JSON input. For example,
+`ReadOnly[NotRequired[str]]` becomes an optional `string` property. TypeChat
+uses the effective requiredness of inherited keys and specializes each generic
+base separately. If two bases specialize the same read-only field differently,
+the later base's type applies unless the child redeclares the field.
+If a read-only field changes type or becomes optional, the generated interface
+uses TypeScript's `Omit` to remove the inherited field and declare the child's
+version. This does not change runtime validation or enforce immutability.
+
+When a child reuses a base's `TypeVar`, TypeChat checks the child's source to
+distinguish a redeclared `ReadOnly[T]` from an inherited one. Without source,
+TypeChat uses the child's binding if the child binds all the field's type
+variables. Use a distinct `TypeVar` in the child to avoid this ambiguity.
+
+Runtime validation requires a Pydantic version that supports `ReadOnly`.
+Pydantic can lose an inherited generic argument or bind a shared `TypeVar`
+to the child even when the prompt schema uses the base's type. To enforce
+a concrete type, redeclare the key on the child, for example `value: ReadOnly[int]`.
+
 [`typing.NewType`](https://docs.python.org/3/library/typing.html#typing.NewType) (and `typing_extensions.NewType`) is also supported.
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
+TypeChat omits dataclass fields declared with `field(init=False)` and no default or
+default factory, including inherited fields. Their annotations and generic arguments
+used only by those fields need no TypeScript representation, even when passed
+through mutually recursive dataclasses. Defaulted and factory-backed fields remain
+optional.
+
+The prompt uses a subclass's own annotations for inherited inputs. If you
+narrow a field, decorate the subclass with `@dataclass` too; otherwise
+Pydantic may still validate against the base field's type.
+
+Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
+`ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared
+or shared by multiple bases,
+TypeChat uses TypeScript's built-in `Omit` utility to project the affected properties
+out of the base interfaces and redeclare the winning constructor types. This does
+not change Pydantic validation or the returned Python class. Unsupported constructor
+exclusions and required-to-optional changes still report conversion errors, as does
+an application schema type or projected interface's type parameter named `Omit` when
+the projection needs that built-in utility.
 
 ## Creating a Validator
 
