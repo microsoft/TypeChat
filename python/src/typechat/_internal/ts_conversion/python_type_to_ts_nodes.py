@@ -26,6 +26,7 @@ from typing_extensions import (
     NoReturn,
     NotRequired,
     Protocol,
+    ReadOnly,
     Required,
     Self,
     TypeAlias,
@@ -97,6 +98,7 @@ class NewTypeish(Protocol):
 # https://github.com/microsoft/pyright/pull/6505#issuecomment-1834431725
 class TypeOfTypedDict(Protocol):
     __total__: bool
+    __required_keys__: frozenset[str]
 
 
 def is_new_type(py_type: object) -> TypeGuard[NewTypeish]:
@@ -174,12 +176,12 @@ _DICT_TYPES: set[type] = {
 }
 
 
-def _extract_inline_field_comments(py_type: type) -> dict[str, str]:
-    """Extract comments for directly declared fields when the class source is available."""
+def _extract_declared_fields(py_type: type) -> dict[str, str] | None:
+    """Map directly declared fields to their inline comments, or return None if source is unavailable."""
     try:
         source_lines, _ = inspect.getsourcelines(py_type)
     except (OSError, TypeError):
-        return {}
+        return None
 
     source = "".join(source_lines)
     try:
@@ -199,7 +201,7 @@ def _extract_inline_field_comments(py_type: type) -> dict[str, str]:
         if token.type == tokenize.COMMENT and not re.match(r"#\s*type:\s*ignore\b", token.string)
     }
     lines = source.split("\n")
-    comments: dict[str, str] = {}
+    fields: dict[str, str] = {}
     for stmt in statements[0].body:
         if (
             isinstance(stmt, ast.AnnAssign)
@@ -207,13 +209,14 @@ def _extract_inline_field_comments(py_type: type) -> dict[str, str]:
             and stmt.end_lineno is not None
             and stmt.end_col_offset is not None
         ):
+            fields[stmt.target.id] = ""
             comment = comments_by_line.get(stmt.end_lineno)
             if comment:
                 # AST column offsets count UTF-8 bytes, not characters.
                 trailing = lines[stmt.end_lineno - 1].encode("utf-8")[stmt.end_col_offset:].decode("utf-8")
                 if trailing.lstrip(" \t;").startswith("#"):
-                    comments[stmt.target.id] = comment
-    return comments
+                    fields[stmt.target.id] = comment
+    return fields
 
 
 def _type_parameters(py_type: type) -> tuple[TypeVar, ...]:
@@ -240,6 +243,11 @@ def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, obje
     return type_hint[tuple(type_arguments.get(type_param, type_param) for type_param in type_params)]
 
 
+def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
+    type_params = _type_parameters(origin)
+    return dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
+
+
 def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]:
     """
     Map each base class of `py_type` to the type arguments it is inherited with.
@@ -253,11 +261,8 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
             origin = get_origin(base) or base
             if not isinstance(origin, type) or origin is Generic or origin in result:
                 continue
-            type_params = _type_parameters(origin)
-            type_args = [_substitute_type_arguments(type_arg, current_type_arguments) for type_arg in get_args(base)]
-            type_arguments: dict[object, object] = (
-                dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
-            )
+            type_args = tuple(_substitute_type_arguments(arg, current_type_arguments) for arg in get_args(base))
+            type_arguments = _bind_type_arguments(origin, type_args)
             result[origin] = type_arguments
             visit(origin, type_arguments)
 
@@ -366,13 +371,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     undeclared_types: OrderedDict[object, object] = OrderedDict({root_py_type: root_py_type}) # just a set, really
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
-    uses_omit = False
-    input_hints = cache(_input_type_hints)
+    omit_context: str | None = None
+    unspecialized_hints = cache(_input_type_hints)
 
     @cache
     def init_var_type(py_type: type, attr_name: str) -> Any:
         try:
-            return _resolve_init_var_type(py_type, attr_name, input_hints(py_type)[attr_name].type)
+            return _resolve_init_var_type(py_type, attr_name, unspecialized_hints(py_type)[attr_name].type)
         except NameError as exc:
             errors.append(f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'.")
             return Any
@@ -408,7 +413,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         # TypeVars, which may be reordered or reused in the subclass.
         for base in _interface_bases(py_type):
             include(base)
-        hints = input_hints(py_type)
+        hints = unspecialized_hints(py_type)
         for name in _declared_names(py_type):
             hint = hints.get(name)
             if hint is ClassVar or get_origin(hint) is ClassVar:
@@ -578,18 +583,21 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         current_annotation: object = py_annotation
         origin: object
         optional: bool | None = None
+        read_only = False
         comment: str | None = None
         while origin := get_origin(current_annotation):
-            if origin is Annotated and comment is None:
+            if origin is Annotated:
                 current_annotation = cast(Annotatedish, current_annotation)
 
-                for metadata in current_annotation.__metadata__:
-                    if isinstance(metadata, Doc):
-                        comment = metadata.documentation
-                        break
-                    if isinstance(metadata, str):
-                        comment = metadata
-                        break
+                # The outermost comment wins, but keep walking so an inner `Required` still counts.
+                if comment is None:
+                    for metadata in current_annotation.__metadata__:
+                        if isinstance(metadata, Doc):
+                            comment = metadata.documentation
+                            break
+                        if isinstance(metadata, str):
+                            comment = metadata
+                            break
 
                 current_annotation = current_annotation.__origin__
 
@@ -601,6 +609,14 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     optional = origin is NotRequired
                 else:
                     errors.append(f"{origin} cannot be used within another optionality annotation.")
+
+                current_annotation = get_args(current_annotation)[0]
+            elif origin is ReadOnly:
+                if not is_typeddict_attribute:
+                    errors.append(f"{origin} cannot be used outside of TypedDicts.")
+                if read_only:
+                    errors.append(f"{origin} cannot be used within another {origin} annotation.")
+                read_only = True
 
                 current_annotation = get_args(current_annotation)[0]
             else:
@@ -619,40 +635,100 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         else:
             used_names[type_name] = val
 
+    @cache
+    def fields_in_source(cls: type) -> dict[str, str] | None:
+        try:
+            return _extract_declared_fields(cls)
+        except (SyntaxError, tokenize.TokenError, ValueError) as exc:
+            errors.append(f"Cannot extract inline field comments for {cls.__name__}: {exc}")
+            return None
+
+    def redeclares_item(cls: type, name: str, hint: object) -> bool:
+        fields = fields_in_source(cls)
+        if fields is not None:
+            return name in fields
+
+        # Without source, inheriting and redeclaring ReadOnly[T] can look identical.
+        # Follow the validator's binding only when the child binds every type variable.
+        params: tuple[object, ...] = getattr(hint, "__parameters__", ())
+        return bool(params) and get_origin(skip_annotations(hint)) is ReadOnly and all(
+            param in getattr(cls, "__parameters__", ()) for param in params
+        )
+
+    @cache
+    def typed_dict_items(cls: type) -> dict[str, Any]:
+        # TypedDict flattens unspecialized annotations from left to right. Compare
+        # those to detect redeclarations, but specialize each path before merging
+        # so two bases can bind a shared ancestor's type variables differently.
+        inherited: dict[str, Any] = {}
+        items: dict[str, Any] = {}
+        for base in get_original_bases(cls):
+            origin = get_origin(base) or base
+            if is_typeddict(origin):
+                inherited.update(unspecialized_hints(origin))
+                items.update(member_hints(base))
+        for name, hint in unspecialized_hints(cls).items():
+            if name not in inherited or not hints_match(inherited[name], hint) or redeclares_item(cls, name, hint):
+                items[name] = hint
+        return items
+
+    def member_hints(base: type) -> dict[str, Any]:
+        cls = get_origin(base) or base
+        if not is_typeddict(cls):
+            return unspecialized_hints(cls)
+        items = typed_dict_items(cls)
+        type_arguments = _bind_type_arguments(cls, get_args(base))
+        if not type_arguments:
+            return items
+        return {name: _substitute_type_arguments(hint, type_arguments) for name, hint in items.items()}
+
     def declare_type(py_type: object):
-        nonlocal uses_omit
+        nonlocal omit_context
         if (is_typeddict(py_type) or is_dataclass(py_type)) and isinstance(py_type, type):
             comment = py_type.__doc__ or ""
 
             type_params = [TypeParameterDeclarationNode(param.__name__) for param in input_parameters(py_type)] or None
-            annotated_members = input_hints(py_type)
+            annotated_members = member_hints(py_type)
             raw_but_filtered_bases = _interface_bases(py_type)
-            base_attributes: OrderedDict[str, list[object]] = OrderedDict()
+            base_attributes: dict[str, list[tuple[type, object]]] = {}
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
             for base in raw_but_filtered_bases:
                 base_origin = get_origin(base) or base
-                type_hints_of_base = input_hints(base_origin)
+                type_hints_of_base = member_hints(base)
                 base_type_hints.append((base_origin, type_hints_of_base))
                 for prop, type_hint in type_hints_of_base.items():
-                    base_attributes.setdefault(prop, []).append(type_hint)
+                    base_attributes.setdefault(prop, []).append((base_origin, type_hint))
             bases: list[TypeNode] = [convert_to_type_node(base) for base in raw_but_filtered_bases]
 
-            try:
-                inline_comments = _extract_inline_field_comments(py_type)
-            except (SyntaxError, tokenize.TokenError, ValueError) as exc:
-                errors.append(f"Cannot extract inline field comments for {py_type.__name__}: {exc}")
-                inline_comments = {}
+            inline_comments = fields_in_source(py_type) or {}
 
             properties: list[PropertyDeclarationNode | IndexSignatureDeclarationNode] = []
+            projected_fields: dict[str, None] = {}
             if is_typeddict(py_type):
+                required_keys = cast(TypeOfTypedDict, py_type).__required_keys__
                 for attr_name, type_hint in annotated_members.items():
-                    if attribute_identical_in_all_bases(attr_name, type_hint, base_attributes):
+                    base_items = base_attributes.get(attr_name, [])
+                    required = attr_name in required_keys
+                    same_type = all(hints_match(hint, type_hint) for _, hint in base_items)
+                    if base_items and same_type and all(
+                        required == (attr_name in cast(TypeOfTypedDict, base).__required_keys__)
+                        for base, _ in base_items
+                    ):
                         continue
 
-                    assume_optional = cast(TypeOfTypedDict, py_type).__total__ is False
-                    prop = declare_property(attr_name, type_hint, is_typeddict_attribute=True, optionality_default=assume_optional, fallback_comment=inline_comments.get(attr_name, ""))
+                    prop = declare_property(
+                        attr_name, type_hint, is_typeddict_attribute=True,
+                        optionality_default=not required, fallback_comment=inline_comments.get(attr_name, ""),
+                    )
+                    # Python permits narrowing ReadOnly[int] to bool, but TypeScript's boolean
+                    # is not a number. An optional key also cannot extend a required one.
+                    if (not same_type or prop.is_optional) and any(
+                        get_origin(skip_annotations(hint)) is ReadOnly for _, hint in base_items
+                    ):
+                        projected_fields[attr_name] = None
                     properties.append(prop)
             else:
+                inherited_type_arguments = _inherited_type_arguments(py_type)
                 # When a dataclass is created with no explicit docstring, @dataclass will
                 # generate one for us; however, we don't want these in the default output.
                 cleaned_signature = str(inspect.signature(py_type, **_SIGNATURE_OPTIONS)).replace(" -> None", "")
@@ -665,8 +741,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 except Exception:
                     own_annotations = annotated_members
 
-                inherited_type_arguments = _inherited_type_arguments(py_type)
-                projected_init_vars: dict[str, None] = {}
                 for attr_name, field in _dataclass_fields(py_type).items():
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
                     if _is_computed(field):
@@ -699,7 +773,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         elif redeclared or len(base_properties) > 1:
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
-                            projected_init_vars[attr_name] = None
+                            projected_fields[attr_name] = None
                     if is_init_var:
                         # An InitVar this class does not redeclare is left to the base interface,
                         # which already has it with the base's type arguments applied. When the
@@ -708,7 +782,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         if (
                             not redeclared
                             and attr_name in base_attributes
-                            and attr_name not in projected_init_vars
+                            and attr_name not in projected_fields
                             and (optional or not bases_disagree)
                         ):
                             continue
@@ -725,17 +799,17 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
 
-                if projected_init_vars:
-                    uses_omit = True
-                    if any(parameter.name == "Omit" for parameter in type_params or []):
-                        errors.append(
-                            f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when InitVar inheritance requires TypeScript's built-in Omit utility."
-                        )
-                    projected_keys = UnionTypeNode([LiteralTypeNode(name) for name in projected_init_vars])
-                    bases = [
-                        TypeReferenceNode(IdentifierNode("Omit"), [base, projected_keys])
-                        for base in bases
-                    ]
+            if projected_fields:
+                omit_context = "TypedDict" if is_typeddict(py_type) else "InitVar"
+                if any(parameter.name == "Omit" for parameter in type_params or []):
+                    errors.append(
+                        f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when {omit_context} inheritance requires TypeScript's built-in Omit utility."
+                    )
+                projected_keys = UnionTypeNode([LiteralTypeNode(name) for name in projected_fields])
+                bases = [
+                    TypeReferenceNode(IdentifierNode("Omit"), [base, projected_keys])
+                    for base in bases
+                ]
 
             reserve_name(py_type)
             return InterfaceDeclarationNode(py_type.__name__, type_params, comment, bases, properties)
@@ -774,17 +848,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             pass
         return a == b
 
-    def attribute_identical_in_all_bases(
-        attr_name: str, type_hint: object, base_attributes: dict[str, list[object]]
-    ) -> bool:
-        """
-        We typically want to omit attributes with type hints that are
-        identical to those declared in all base types.
-        """
-        return attr_name in base_attributes and all(
-            hints_match(base_hint, type_hint) for base_hint in base_attributes[attr_name]
-        )
-
     def get_type_argument_nodes(py_type: object, count: int, default: TypeNode) -> list[TypeNode]:
         py_type_args = get_args(py_type)
         result: list[TypeNode] = []
@@ -806,9 +869,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     type_declarations = cast(list[TopLevelDeclarationNode], list(declared_types.values()))
     assert None not in type_declarations
 
-    if uses_omit and "Omit" in used_names:
+    if omit_context and "Omit" in used_names:
         errors.append(
-            "Cannot use the schema type name 'Omit' when InitVar inheritance requires TypeScript's built-in Omit utility."
+            f"Cannot use the schema type name 'Omit' when {omit_context} inheritance requires TypeScript's built-in Omit utility."
         )
 
     return TypeScriptNodeTranslationResult(type_declarations, errors)
