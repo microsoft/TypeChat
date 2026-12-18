@@ -582,6 +582,10 @@ used only by those fields need no TypeScript representation, even when passed
 through mutually recursive dataclasses. Defaulted and factory-backed fields remain
 optional.
 
+The prompt uses a subclass's own annotations for inherited inputs. If you
+narrow a field, decorate the subclass with `@dataclass` too; otherwise
+Pydantic may still validate against the base field's type.
+
 Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
 `ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared
 or shared by multiple bases,

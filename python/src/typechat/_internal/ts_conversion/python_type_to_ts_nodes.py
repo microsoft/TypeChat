@@ -65,13 +65,16 @@ from typechat._internal.ts_conversion.ts_type_nodes import (
     UnionTypeNode,
 )
 
+_ANNOTATION_NAME_OPTIONS: dict[str, Any] = {}
 _ANNOTATION_OPTIONS: dict[str, Any] = {}
 _SIGNATURE_OPTIONS: dict[str, Any] = {}
 if sys.version_info >= (3, 14):
     from annotationlib import Format  # pyright: ignore[reportMissingTypeStubs]
 
+    # Strings suffice for names, but input values need to retain local type bindings.
+    _ANNOTATION_NAME_OPTIONS["format"] = Format.STRING
+    _ANNOTATION_OPTIONS["format"] = Format.FORWARDREF
     # Even inspecting a generated __init__ can evaluate the class's lazy annotations.
-    _ANNOTATION_OPTIONS["format"] = Format.STRING
     _SIGNATURE_OPTIONS["annotation_format"] = Format.FORWARDREF
 
 
@@ -272,7 +275,7 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
 
 
 def _declared_names(py_type: type) -> collections.abc.KeysView[str]:
-    return inspect.get_annotations(py_type, **_ANNOTATION_OPTIONS).keys()
+    return inspect.get_annotations(py_type, **_ANNOTATION_NAME_OPTIONS).keys()
 
 
 def _declaring_class(py_type: type, attr_name: str) -> type:
@@ -305,8 +308,9 @@ def _input_type_hints(py_type: type) -> dict[str, Any]:
         fields = _dataclass_fields(owner)
         if not fields:
             continue
+        # An undecorated subclass inherits Field.type even when it overrides the annotation.
         annotations = {
-            name: fields[name].type for name in _declared_names(owner)
+            name: hint for name, hint in inspect.get_annotations(owner, **_ANNOTATION_OPTIONS).items()
             if name in fields and not _is_computed(fields[name])
         }
         if not annotations:

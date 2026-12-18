@@ -214,6 +214,29 @@ def test_unresolved_input_is_not_hidden_by_a_computed_field() -> None:
         python_type_to_typescript_schema(Input)
 
 
+def test_undecorated_subclass_uses_its_own_input_annotations() -> None:
+    @dataclass(frozen=True)
+    class Parent:
+        value: object
+        details: object
+        day: "date" = field(init=False)
+
+    @dataclass
+    class Details:
+        note: str
+
+    class Child(Parent):
+        value: str
+        details: Details
+
+    result = python_type_to_typescript_schema(Child)
+    assert not result.errors
+    assert (
+        "interface Child extends Parent {\n    value: string;\n    details: Details;\n}"
+        in result.typescript_schema_str
+    )
+
+
 def test_redeclaring_a_computed_field_as_an_input_checks_the_new_type() -> None:
     @dataclass
     class Input(CheckedBooking):
