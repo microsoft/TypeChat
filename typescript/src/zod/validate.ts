@@ -51,6 +51,24 @@ function getTypeIdentity(type: z.ZodType): object {
     return type;
 }
 
+// Whether the emitted type includes null or undefined.
+function acceptsNullish(type: z.ZodType): boolean {
+    switch (getTypeKind(type)) {
+        case "null":
+        case "undefined":
+        case "nullable":
+        case "optional":
+            return true;
+        case "literal":
+            return (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values.includes(null);
+        case "union":
+            return ((type._zod.def as z.core.$ZodUnionDef).options as readonly z.ZodType[]).some(acceptsNullish);
+        case "pipe":
+            return acceptsNullish((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+    }
+    return false;
+}
+
 const enum TypePrecedence {
     Union = 0,
     Intersection = 1,
@@ -61,6 +79,7 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
         case "optional": // emitted as `T | undefined`
+        case "nullable": // emitted as `T | null`
         case "union": // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3)
             return TypePrecedence.Union;
         case "literal": // a multi-value literal is emitted as a union of its values
@@ -99,6 +118,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    // Record keys must be property keys, so a nullable or optional key is emitted without its null or undefined.
+    let inRecordKey = false;
     for (const [name, type] of entries) {
         if (result) {
             appendNewLine();
@@ -140,7 +161,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
-            append(name);
+            // `& {}` drops null and undefined like NonNullable, which a schema entry could shadow.
+            append(inRecordKey && acceptsNullish(type) ? `${name} & {}` : name);
             return;
         }
         if (expandingTypes.has(identity)) {
@@ -185,7 +207,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendObjectType(type);
             case "union": { // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3); both have an `options` array
                 const unionDef = type._zod.def as z.core.$ZodDiscriminatedUnionDef | z.core.$ZodUnionDef;
-                return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union);
+                let options = unionDef.options as readonly z.ZodType[];
+                if (inRecordKey) options = options.filter(option => !["null", "undefined"].includes(getTypeKind(option)));
+                if (!options.length) return append("never");
+                return appendUnionOrIntersectionTypes(options, TypePrecedence.Union);
             }
             case "intersection": {
                 const intersectionDef = type._zod.def as z.core.$ZodIntersectionDef;
@@ -202,7 +227,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "enum":
                 return append(Object.values((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | "));
             case "optional":
+                if (inRecordKey) return appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType);
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
+            case "nullable":
+                if (inRecordKey) return appendType((type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType);
+                return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
             case "readonly":
                 return appendReadonlyType(type);
             case "pipe":
@@ -299,7 +328,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
 
     function appendRecordType(recordType: z.ZodType) {
         append("Record<");
-        appendType((recordType._zod.def as z.core.$ZodRecordDef).keyType as z.ZodType);
+        inRecordKey = true;
+        try {
+            appendType((recordType._zod.def as z.core.$ZodRecordDef).keyType as z.ZodType);
+        }
+        finally {
+            inRecordKey = false;
+        }
         append(", ");
         appendType((recordType._zod.def as z.core.$ZodRecordDef).valueType as z.ZodType);
         append(">");

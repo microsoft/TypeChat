@@ -515,6 +515,50 @@ describe("getZodSchemaAsTypeScript", () => {
     });
 
     // -----------------------------------------------------------------------
+    // Nullable
+    // -----------------------------------------------------------------------
+
+    describe("z.nullable()", () => {
+
+        it("emits T | null for a nullable property", () => {
+            const out = schemaOf("T", z.object({ name: z.string().nullable() }));
+            assert.match(out, /name: string \| null;/);
+        });
+
+        it("parenthesizes a nullable element type", () => {
+            assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
+        });
+
+        it("leaves null out of a nullable record key", () => {
+            const key = z.string().nullable().transform(key => key ?? "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number().nullable())), /type T = Record<string, number \| null>;/);
+        });
+
+        it("leaves null out of a named record key", () => {
+            const Key = z.string().nullable().transform(key => key ?? "unknown");
+            const output = schemasOf({ Key, T: z.record(Key, z.number()) });
+            assert.match(output, /type Key = string \| null;/);
+            assert.match(output, /type T = Record<Key & \{\}, number>;/);
+        });
+
+        it("keeps a named record key that can't be null as it is", () => {
+            const Key = z.enum(["a", "b"]);
+            assert.match(schemasOf({ Key, T: z.record(Key, z.number()) }), /type T = Record<Key, number>;/);
+        });
+
+        it("leaves null out of a union record key", () => {
+            const key = z.union([z.string(), z.null()]).transform(key => key ?? "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<string, number>;/);
+        });
+
+        it("emits never for a record key that is only null", () => {
+            const key = z.union([z.null(), z.undefined()]).transform(() => "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<never, number>;/);
+        });
+
+    });
+
+    // -----------------------------------------------------------------------
     // Readonly
     // -----------------------------------------------------------------------
 
