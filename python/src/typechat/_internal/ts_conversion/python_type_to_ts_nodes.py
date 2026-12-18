@@ -65,9 +65,18 @@ from typechat._internal.ts_conversion.ts_type_nodes import (
     UnionTypeNode,
 )
 
-class GenericDeclarationish(Protocol):
-    __parameters__: list[TypeVar]
-    __type_params__: list[TypeVar] # NOTE: may not be present unless running in 3.12
+_ANNOTATION_NAME_OPTIONS: dict[str, Any] = {}
+_ANNOTATION_OPTIONS: dict[str, Any] = {}
+_SIGNATURE_OPTIONS: dict[str, Any] = {}
+if sys.version_info >= (3, 14):
+    from annotationlib import Format  # pyright: ignore[reportMissingTypeStubs]
+
+    # Strings suffice for names, but input values need to retain local type bindings.
+    _ANNOTATION_NAME_OPTIONS["format"] = Format.STRING
+    _ANNOTATION_OPTIONS["format"] = Format.FORWARDREF
+    # Even inspecting a generated __init__ can evaluate the class's lazy annotations.
+    _SIGNATURE_OPTIONS["annotation_format"] = Format.FORWARDREF
+
 
 class GenericAliasish(Protocol):
     __origin__: object
@@ -116,6 +125,7 @@ def is_dataclass(py_type: object) -> TypeGuard[Dataclassish]:
     return hasattr(py_type, "__dataclass_fields__") and isinstance(cast(Any, py_type).__dataclass_fields__, dict)
 
 TypeReferenceTarget: TypeAlias = type | TypeAliasType | TypeVar | GenericAliasish
+_ParameterSlot: TypeAlias = tuple[type, TypeVar]
 
 def is_python_type_or_alias(origin: object) -> TypeGuard[type | TypeAliasType]:
     return isinstance(origin, type) or is_type_alias_type(origin)
@@ -213,6 +223,18 @@ def _extract_declared_fields(py_type: type) -> dict[str, str] | None:
     return fields
 
 
+def _type_parameters(py_type: type) -> tuple[TypeVar, ...]:
+    return getattr(py_type, "__type_params__", ()) or getattr(py_type, "__parameters__", ())
+
+
+def _interface_bases(py_type: type) -> list[type]:
+    return [
+        base
+        for base in get_original_bases(py_type)
+        if not (base is object or base in _KNOWN_SPECIAL_BASES or get_origin(base) in _KNOWN_GENERIC_SPECIAL_FORMS)
+    ]
+
+
 def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, object]) -> Any:
     """Replace the type parameters in `type_hint` that have an entry in `type_arguments`."""
     if isinstance(type_hint, TypeVar):
@@ -226,7 +248,7 @@ def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, obje
 
 
 def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
-    type_params: tuple[object, ...] = getattr(origin, "__type_params__", ()) or getattr(origin, "__parameters__", ())
+    type_params = _type_parameters(origin)
     return dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
 
 
@@ -252,17 +274,57 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
     return result
 
 
+def _declared_names(py_type: type) -> collections.abc.KeysView[str]:
+    return inspect.get_annotations(py_type, **_ANNOTATION_NAME_OPTIONS).keys()
+
+
 def _declaring_class(py_type: type, attr_name: str) -> type:
     for base in py_type.__mro__:
-        # `inspect.get_annotations` returns only the annotations a class declares itself,
-        # and also works when they are evaluated lazily (Python 3.14).
         try:
-            own_annotations = inspect.get_annotations(base)
+            own_annotations = _declared_names(base)
         except Exception:
             continue
         if attr_name in own_annotations:
             return base
     return py_type
+
+
+def _is_computed(field: Field[Any]) -> bool:
+    return not field.init and field.default is MISSING and field.default_factory is MISSING
+
+
+def _dataclass_fields(py_type: type) -> dict[str, Field[Any]]:
+    return getattr(py_type, "__dataclass_fields__", {})
+
+
+def _input_type_hints(py_type: type) -> dict[str, Any]:
+    if not any(_is_computed(field) for base in py_type.__mro__ for field in _dataclass_fields(base).values()):
+        return get_type_hints(py_type, include_extras=True)
+
+    # get_type_hints(cls) evaluates every annotation in the MRO, even overridden
+    # ones. Resolve only the input annotations in each declaring class's scope.
+    hints: dict[str, Any] = {}
+    for owner in reversed(py_type.__mro__):
+        fields = _dataclass_fields(owner)
+        if not fields:
+            continue
+        # An undecorated subclass inherits Field.type even when it overrides the annotation.
+        annotations = {
+            name: hint for name, hint in inspect.get_annotations(owner, **_ANNOTATION_OPTIONS).items()
+            if name in fields and not _is_computed(fields[name])
+        }
+        if not annotations:
+            continue
+        # A class (not a function) preserves class-only forms such as ClassVar.
+        inputs = type("_Inputs", (), {"__annotations__": annotations})
+        module = sys.modules.get(owner.__module__)
+        # Match get_type_hints' module-before-class lookup, also making local
+        # generic parameters visible on Python versions before PEP 695.
+        scope = dict(vars(module)) if module is not None else {}
+        scope[owner.__name__] = owner
+        scope.update((param.__name__, param) for param in _type_parameters(owner))
+        hints.update(get_type_hints(inputs, globalns=dict(vars(owner)), localns=scope, include_extras=True))
+    return hints
 
 
 def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
@@ -275,9 +337,8 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
     """
     result: list[tuple[bool, bool]] = []
     for base, type_hints in base_type_hints:
-        base_fields: dict[str, Field[Any]] = getattr(base, "__dataclass_fields__", {})
-        base_field = base_fields.get(attr_name)
-        if base_field is None:
+        base_field = _dataclass_fields(base).get(attr_name)
+        if base_field is None or _is_computed(base_field):
             continue
         base_hint = type_hints.get(attr_name)
         # A ClassVar is not a property of the base interface at all.
@@ -285,8 +346,6 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
             continue
         has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
         is_init_var = base_hint is InitVar or isinstance(base_hint, InitVar)
-        if not (base_field.init or has_default):
-            continue
         result.append((not has_default, is_init_var))
     return result
 
@@ -299,10 +358,7 @@ def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object)
 
     holder.__annotations__ = {"value": init_var_type}
     module = sys.modules.get(owner.__module__)
-    type_params: dict[str, object] = {
-        type_param.__name__: type_param
-        for type_param in getattr(owner, "__type_params__", ()) or getattr(owner, "__parameters__", ())
-    }
+    type_params = {type_param.__name__: type_param for type_param in _type_parameters(owner)}
     return get_type_hints(
         holder,
         globalns=dict(vars(module)) if module is not None else {},
@@ -321,6 +377,117 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
     omit_context: str | None = None
+    unspecialized_hints = cache(_input_type_hints)
+
+    @cache
+    def init_var_type(py_type: type, attr_name: str) -> Any:
+        try:
+            return _resolve_init_var_type(py_type, attr_name, unspecialized_hints(py_type)[attr_name].type)
+        except NameError as exc:
+            errors.append(f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'.")
+            return Any
+
+    def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
+        origin = get_origin(hint)
+        if not isinstance(origin, type) or not _dataclass_fields(origin):
+            return ()
+        parameters = _type_parameters(origin)
+        if len(parameters) != len(get_args(hint)):
+            return ()
+        return tuple((origin, param) for param in parameters)
+
+    @cache
+    def parameter_uses(py_type: type) -> dict[TypeVar, list[tuple[_ParameterSlot, ...]]]:
+        # In Outer[Inner[T]], T is needed only if both enclosing arguments survive.
+        # Identify slots by class as well as TypeVar: classes can reuse the same T.
+        uses: dict[TypeVar, list[tuple[_ParameterSlot, ...]]] = {p: [] for p in _type_parameters(py_type)}
+
+        def include(hint: object, through: tuple[_ParameterSlot, ...] = ()) -> None:
+            if isinstance(hint, TypeVar):
+                if hint in uses:
+                    uses[hint].append(through)
+            elif getattr(hint, "__parameters__", ()):
+                arguments = get_args(hint)
+                if get_origin(hint) is Annotated:
+                    include(arguments[0], through)
+                elif slots := dataclass_slots(hint):
+                    for slot, argument in zip(slots, arguments):
+                        include(argument, through + (slot,))
+                else:
+                    for argument in arguments:
+                        include(argument, through)
+
+        # Inherited inputs use the base's surviving arguments, not its raw
+        # TypeVars, which may be reordered or reused in the subclass.
+        for base in _interface_bases(py_type):
+            include(base)
+        hints = unspecialized_hints(py_type)
+        for name in _declared_names(py_type):
+            hint = hints.get(name)
+            if hint is ClassVar or get_origin(hint) is ClassVar:
+                continue
+            include(init_var_type(py_type, name) if isinstance(hint, InitVar) else hint)
+        return uses
+
+    @cache
+    def reaches_computed_field(slot: _ParameterSlot) -> bool:
+        # Search outer slots first: a projected argument can make an entire
+        # nested type (and its annotations) irrelevant to the input.
+        seen: set[_ParameterSlot] = set()
+        pending = [slot]
+        nested: list[_ParameterSlot] = []
+        while pending or nested:
+            current = pending.pop() if pending else nested.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            owner, param = current
+            if any(_is_computed(f) for f in _dataclass_fields(owner).values()):
+                return True
+            for path in parameter_uses(owner)[param]:
+                if path:
+                    pending.append(path[0])
+                    nested.extend(reversed(path[1:]))
+        return False
+
+    retained: dict[_ParameterSlot, bool] = {}
+
+    @cache
+    def input_parameters(py_type: type) -> tuple[TypeVar, ...]:
+        parameters = _type_parameters(py_type)
+        if not parameters or not _dataclass_fields(py_type):
+            return parameters
+
+        pending = {(py_type, param) for param in parameters if (py_type, param) not in retained}
+
+        def required(slot: _ParameterSlot) -> bool:
+            if slot in retained:
+                return retained[slot]
+            pending.add(slot)
+            return False
+
+        # Preserve unrelated generics and seed the fixed point with direct
+        # inputs (empty paths). A forwarding cycle alone cannot seed a use.
+        while pending:
+            before = len(pending), len(retained)
+            for slot in pending.copy():
+                owner, param = slot
+                if not reaches_computed_field(slot) or any(
+                    all(required(dependency) for dependency in path) for path in parameter_uses(owner)[param]
+                ):
+                    retained[slot] = True
+                    pending.remove(slot)
+            if before == (len(pending), len(retained)):
+                retained.update(dict.fromkeys(pending, False))
+                break
+        return tuple(param for param in parameters if retained[py_type, param])
+
+    def input_arguments(py_type: object) -> tuple[Any, ...]:
+        arguments = get_args(py_type)
+        slots = dataclass_slots(py_type)
+        if not slots:
+            return arguments
+        return tuple(arg for (owner, param), arg in zip(slots, arguments) if param in input_parameters(owner))
 
     def skip_annotations(py_type: object) -> object:
         origin = py_type
@@ -355,8 +522,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         origin = get_origin(py_type)
         assert origin is not None
         name = origin.__name__
-        type_arguments = list(map(convert_to_type_node, get_args(py_type)))
-        return TypeReferenceNode(IdentifierNode(name), type_arguments)
+        type_arguments = list(map(convert_to_type_node, input_arguments(py_type)))
+        return TypeReferenceNode(IdentifierNode(name), type_arguments or None)
 
     def convert_literal_type_arg_to_type_node(py_type: object) -> TypeNode:
         py_type = skip_annotations(py_type)
@@ -546,10 +713,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         )
 
     @cache
-    def unspecialized_hints(cls: type) -> dict[str, Any]:
-        return get_type_hints(cls, include_extras=True)
-
-    @cache
     def typed_dict_items(cls: type) -> dict[str, Any]:
         # TypedDict flattens unspecialized annotations from left to right. Compare
         # those to detect redeclarations, but specialize each path before merging
@@ -581,26 +744,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         if (is_typeddict(py_type) or is_dataclass(py_type)) and isinstance(py_type, type):
             comment = py_type.__doc__ or ""
 
-            if hasattr(py_type, "__type_params__") and cast(GenericDeclarationish, py_type).__type_params__:
-                type_params = [
-                    TypeParameterDeclarationNode(type_param.__name__)
-                    for type_param in cast(GenericDeclarationish, py_type).__type_params__
-                ]
-            elif hasattr(py_type, "__parameters__") and cast(GenericDeclarationish, py_type).__parameters__:
-                type_params = [
-                    TypeParameterDeclarationNode(type_param.__name__)
-                    for type_param in cast(GenericDeclarationish, py_type).__parameters__
-                ]
-            else:
-                type_params = None
-
+            type_params = [TypeParameterDeclarationNode(param.__name__) for param in input_parameters(py_type)] or None
             annotated_members = member_hints(py_type)
-
-            raw_but_filtered_bases: list[type] = [
-                base
-                for base in get_original_bases(py_type)
-                if not(base is object or base in _KNOWN_SPECIAL_BASES or get_origin(base) in _KNOWN_GENERIC_SPECIAL_FORMS)
-            ]
+            raw_but_filtered_bases = _interface_bases(py_type)
             base_attributes: dict[str, list[tuple[type, object]]] = {}
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
             for base in raw_but_filtered_bases:
@@ -642,19 +788,23 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 inherited_type_arguments = _inherited_type_arguments(py_type)
                 # When a dataclass is created with no explicit docstring, @dataclass will
                 # generate one for us; however, we don't want these in the default output.
-                cleaned_signature = str(inspect.signature(py_type)).replace(" -> None", "")
+                cleaned_signature = str(inspect.signature(py_type, **_SIGNATURE_OPTIONS)).replace(" -> None", "")
                 dataclass_doc = f"{py_type.__name__}{cleaned_signature}"
                 if comment == dataclass_doc:
                     comment = ""
 
                 try:
-                    own_annotations = inspect.get_annotations(py_type)
+                    own_annotations = _declared_names(py_type)
                 except Exception:
                     own_annotations = annotated_members
 
-                for attr_name, field in cast(Dataclassish, py_type).__dataclass_fields__.items():
-                    type_hint = annotated_members[attr_name]
+                for attr_name, field in _dataclass_fields(py_type).items():
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
+                    if _is_computed(field):
+                        if base_properties:
+                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
+                        continue
+                    type_hint = annotated_members[attr_name]
                     base_has_init_var = any(from_init_var for _, from_init_var in base_properties)
                     if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
                         # A class variable is not a property of this interface, but the
@@ -666,12 +816,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     # An InitVar is not stored on the instance, but it is a constructor
                     # argument, so the JSON object has to provide it like any other field.
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
-                    # Pydantic's input schema excludes init=False fields with no default,
-                    # including ordinary fields computed by __post_init__.
-                    if not field.init and not optional:
-                        if base_properties:
-                            errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
-                        continue
                     redeclared = attr_name in own_annotations
                     bases_disagree = len({required for required, _ in base_properties}) > 1
                     if base_properties and (is_init_var or base_has_init_var):
@@ -702,13 +846,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     if type_hint is InitVar:
                         type_hint = cast(Any, Any)
                     elif isinstance(type_hint, InitVar):
-                        try:
-                            type_hint = _resolve_init_var_type(py_type, attr_name, cast(Any, type_hint).type)
-                        except NameError as exc:
-                            errors.append(
-                                f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
-                            )
-                            type_hint = cast(Any, Any)
+                        type_hint = init_var_type(py_type, attr_name)
                     # A field inherited from `Box[int]` is written in terms of `Box`'s own type
                     # parameter, which is not a type parameter of the class being declared.
                     type_hint = _substitute_type_arguments(
