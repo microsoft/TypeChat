@@ -224,6 +224,10 @@ inherited read-only field changes type or becomes optional, the schema uses
 `Omit` to remove the inherited field before declaring the child's version.
 This changes neither Pydantic validation nor the dictionary returned to the caller.
 
+TypeChat specializes each generic base separately. If two bases specialize the
+same read-only field differently, the later base's type applies unless the
+child redeclares the field.
+
 When a child reuses a base's `TypeVar`, TypeChat checks the child's source to
 distinguish a redeclared `ReadOnly[T]` from an inherited one. Without source,
 TypeChat uses the child's binding if the child binds all the field's type

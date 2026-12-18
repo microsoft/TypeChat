@@ -225,6 +225,11 @@ def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, obje
     return type_hint[tuple(type_arguments.get(type_param, type_param) for type_param in type_params)]
 
 
+def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
+    type_params: tuple[object, ...] = getattr(origin, "__type_params__", ()) or getattr(origin, "__parameters__", ())
+    return dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
+
+
 def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]:
     """
     Map each base class of `py_type` to the type arguments it is inherited with.
@@ -238,9 +243,8 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
             origin = get_origin(base) or base
             if not isinstance(origin, type) or origin is Generic or origin in result:
                 continue
-            type_params: tuple[object, ...] = getattr(origin, "__type_params__", ()) or getattr(origin, "__parameters__", ())
-            type_args = [_substitute_type_arguments(type_arg, current_type_arguments) for type_arg in get_args(base)]
-            type_arguments = dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
+            type_args = tuple(_substitute_type_arguments(arg, current_type_arguments) for arg in get_args(base))
+            type_arguments = _bind_type_arguments(origin, type_args)
             result[origin] = type_arguments
             visit(origin, type_arguments)
 
@@ -542,26 +546,35 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         )
 
     @cache
-    def typed_dict_items(cls: type) -> dict[str, tuple[type, Any]]:
-        # TypedDict flattens annotations from left to right and erases the bases from
-        # its MRO. Keep the declaring class so even indirect generic bases specialize correctly.
-        items: dict[str, tuple[type, Any]] = {}
+    def unspecialized_hints(cls: type) -> dict[str, Any]:
+        return get_type_hints(cls, include_extras=True)
+
+    @cache
+    def typed_dict_items(cls: type) -> dict[str, Any]:
+        # TypedDict flattens unspecialized annotations from left to right. Compare
+        # those to detect redeclarations, but specialize each path before merging
+        # so two bases can bind a shared ancestor's type variables differently.
+        inherited: dict[str, Any] = {}
+        items: dict[str, Any] = {}
         for base in get_original_bases(cls):
             origin = get_origin(base) or base
             if is_typeddict(origin):
-                items.update(typed_dict_items(origin))
-        for name, hint in get_type_hints(cls, include_extras=True).items():
-            if name not in items or not hints_match(items[name][1], hint) or redeclares_item(cls, name, hint):
-                items[name] = (cls, hint)
+                inherited.update(unspecialized_hints(origin))
+                items.update(member_hints(base))
+        for name, hint in unspecialized_hints(cls).items():
+            if name not in inherited or not hints_match(inherited[name], hint) or redeclares_item(cls, name, hint):
+                items[name] = hint
         return items
 
-    def member_hints(cls: type, type_arguments: dict[type, dict[object, object]]) -> dict[str, Any]:
+    def member_hints(base: type) -> dict[str, Any]:
+        cls = get_origin(base) or base
         if not is_typeddict(cls):
-            return get_type_hints(cls, include_extras=True)
-        return {
-            name: _substitute_type_arguments(hint, type_arguments.get(owner, {}))
-            for name, (owner, hint) in typed_dict_items(cls).items()
-        }
+            return unspecialized_hints(cls)
+        items = typed_dict_items(cls)
+        type_arguments = _bind_type_arguments(cls, get_args(base))
+        if not type_arguments:
+            return items
+        return {name: _substitute_type_arguments(hint, type_arguments) for name, hint in items.items()}
 
     def declare_type(py_type: object):
         nonlocal omit_context
@@ -581,8 +594,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             else:
                 type_params = None
 
-            inherited_type_arguments = _inherited_type_arguments(py_type)
-            annotated_members = member_hints(py_type, inherited_type_arguments)
+            annotated_members = member_hints(py_type)
 
             raw_but_filtered_bases: list[type] = [
                 base
@@ -593,7 +605,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             base_type_hints: list[tuple[type, dict[str, Any]]] = []
             for base in raw_but_filtered_bases:
                 base_origin = get_origin(base) or base
-                type_hints_of_base = member_hints(base_origin, inherited_type_arguments)
+                type_hints_of_base = member_hints(base)
                 base_type_hints.append((base_origin, type_hints_of_base))
                 for prop, type_hint in type_hints_of_base.items():
                     base_attributes.setdefault(prop, []).append((base_origin, type_hint))
@@ -627,6 +639,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         projected_fields[attr_name] = None
                     properties.append(prop)
             else:
+                inherited_type_arguments = _inherited_type_arguments(py_type)
                 # When a dataclass is created with no explicit docstring, @dataclass will
                 # generate one for us; however, we don't want these in the default output.
                 cleaned_signature = str(inspect.signature(py_type)).replace(" -> None", "")

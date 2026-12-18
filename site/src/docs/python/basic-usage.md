@@ -555,7 +555,9 @@ If source is unavailable, conversion still uses the type annotations and explici
 
 `ReadOnly` on a `TypedDict` item restricts mutation, not JSON input. For example,
 `ReadOnly[NotRequired[str]]` becomes an optional `string` property. TypeChat
-uses the effective requiredness of inherited keys and specializes generic bases.
+uses the effective requiredness of inherited keys and specializes each generic
+base separately. If two bases specialize the same read-only field differently,
+the later base's type applies unless the child redeclares the field.
 If a read-only field changes type or becomes optional, the generated interface
 uses TypeScript's `Omit` to remove the inherited field and declare the child's
 version. This does not change runtime validation or enforce immutability.

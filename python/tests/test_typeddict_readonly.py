@@ -165,9 +165,49 @@ class IndirectNumbers(IntLeft, IntRight):
     pass
 
 
+T_co = TypeVar("T_co", covariant=True)
+
+
+class Box(TypedDict, Generic[T_co]):
+    value: ReadOnly[T_co]
+
+
+class AnyBox(Box[object]):
+    pass
+
+
+class IntBox(Box[int]):
+    pass
+
+
+class Combined(AnyBox, IntBox):
+    pass
+
+
+def test_shared_generic_ancestor_is_specialized_per_path() -> None:
+    result = python_type_to_typescript_schema(Combined)
+    assert result.errors == []
+    assert (
+        'interface Combined extends Omit<AnyBox, "value">, Omit<IntBox, "value"> {\n'
+        "    value: number;\n}"
+    ) in result.typescript_schema_str
+
+
+class OtherIntBox(Box[int]):
+    pass
+
+
+class MatchingBoxes(IntBox, OtherIntBox):
+    pass
+
+
 @pytest.mark.parametrize(
     "py_type, bases",
-    [(Numbers, "Left<number>, Right<number>"), (IndirectNumbers, "IntLeft, IntRight")],
+    [
+        (Numbers, "Left<number>, Right<number>"),
+        (IndirectNumbers, "IntLeft, IntRight"),
+        (MatchingBoxes, "IntBox, OtherIntBox"),
+    ],
 )
 def test_matching_generic_bases_do_not_leak_their_type_parameters(py_type: type, bases: str) -> None:
     result = python_type_to_typescript_schema(py_type)
