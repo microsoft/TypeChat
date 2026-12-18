@@ -567,14 +567,20 @@ distinguish a redeclared `ReadOnly[T]` from an inherited one. Without source,
 TypeChat uses the child's binding if the child binds all the field's type
 variables. Use a distinct `TypeVar` in the child to avoid this ambiguity.
 
+Runtime validation requires a Pydantic version that supports `ReadOnly`.
+Pydantic can lose an inherited generic argument or bind a shared `TypeVar`
+to the child even when the prompt schema uses the base's type. To enforce
+a concrete type, redeclare the key on the child, for example `value: ReadOnly[int]`.
+
 [`typing.NewType`](https://docs.python.org/3/library/typing.html#typing.NewType) (and `typing_extensions.NewType`) is also supported.
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
 TypeChat omits dataclass fields declared with `field(init=False)` and no default or
 default factory, including inherited fields. Their annotations and generic arguments
-used only by those fields need no TypeScript representation. Defaulted and
-factory-backed fields remain optional.
+used only by those fields need no TypeScript representation, even when passed
+through mutually recursive dataclasses. Defaulted and factory-backed fields remain
+optional.
 
 Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
 `ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared

@@ -233,13 +233,19 @@ distinguish a redeclared `ReadOnly[T]` from an inherited one. Without source,
 TypeChat uses the child's binding if the child binds all the field's type
 variables. Use a distinct `TypeVar` in the child to avoid this ambiguity.
 
+Runtime validation requires a Pydantic version that supports `ReadOnly`.
+Pydantic can lose an inherited generic argument or bind a shared `TypeVar`
+to the child even when the prompt schema uses the base's type. To enforce
+a concrete type, redeclare the key on the child, for example `value: ReadOnly[int]`.
+
 ## Dataclass constructor inputs
 
 The prompt schema omits `field(init=False)` fields with neither a default nor a
 default factory, including inherited fields. TypeChat does not resolve their
-annotations or translate generic arguments used only by those fields. For example,
-`__post_init__` can compute a date from an input string. Defaulted and factory-backed
-fields remain optional, and types used by inputs must still resolve and be supported.
+annotations or translate generic arguments used only by those fields, even when
+passed through mutually recursive dataclasses. For example, `__post_init__` can
+compute a date from an input string. Defaulted and factory-backed fields remain
+optional, and types used by inputs must still resolve and be supported.
 
 Dataclass `InitVar[T]` constructor inputs appear in the prompt schema using `T`,
 including inherited inputs. `ClassVar` annotations are not constructor inputs.

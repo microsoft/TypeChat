@@ -122,6 +122,7 @@ def is_dataclass(py_type: object) -> TypeGuard[Dataclassish]:
     return hasattr(py_type, "__dataclass_fields__") and isinstance(cast(Any, py_type).__dataclass_fields__, dict)
 
 TypeReferenceTarget: TypeAlias = type | TypeAliasType | TypeVar | GenericAliasish
+_ParameterSlot: TypeAlias = tuple[type, TypeVar]
 
 def is_python_type_or_alias(origin: object) -> TypeGuard[type | TypeAliasType]:
     return isinstance(origin, type) or is_type_alias_type(origin)
@@ -382,32 +383,35 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             errors.append(f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'.")
             return Any
 
+    def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
+        origin = get_origin(hint)
+        if not isinstance(origin, type) or not _dataclass_fields(origin):
+            return ()
+        parameters = _type_parameters(origin)
+        if len(parameters) != len(get_args(hint)):
+            return ()
+        return tuple((origin, param) for param in parameters)
+
     @cache
-    def input_parameters(py_type: type, path: tuple[type, ...] = ()) -> tuple[TypeVar, ...]:
-        parameters = _type_parameters(py_type)
-        fields = _dataclass_fields(py_type)
-        if not parameters or not fields or py_type in path:
-            return parameters
+    def parameter_uses(py_type: type) -> dict[TypeVar, list[tuple[_ParameterSlot, ...]]]:
+        # In Outer[Inner[T]], T is needed only if both enclosing arguments survive.
+        # Identify slots by class as well as TypeVar: classes can reuse the same T.
+        uses: dict[TypeVar, list[tuple[_ParameterSlot, ...]]] = {p: [] for p in _type_parameters(py_type)}
 
-        # Keep unrelated generic declarations intact. Only a computed field or
-        # a projected argument of a nested dataclass can remove a parameter.
-        omitted = set(parameters) if any(_is_computed(f) for f in fields.values()) else set[TypeVar]()
-        used: set[TypeVar] = set()
-
-        def include(hint: object) -> None:
-            if get_origin(hint) is Annotated:
-                hint = get_args(hint)[0]
-            # A recursive reference to this same specialization introduces no new uses.
-            if get_origin(hint) is py_type and get_args(hint) == parameters:
-                return
+        def include(hint: object, through: tuple[_ParameterSlot, ...] = ()) -> None:
             if isinstance(hint, TypeVar):
-                used.add(hint)
-            elif referenced := getattr(hint, "__parameters__", ()):
-                arguments = input_arguments(hint, path + (py_type,))
-                if len(arguments) != len(get_args(hint)):
-                    omitted.update(referenced)
-                for argument in arguments:
-                    include(argument)
+                if hint in uses:
+                    uses[hint].append(through)
+            elif getattr(hint, "__parameters__", ()):
+                arguments = get_args(hint)
+                if get_origin(hint) is Annotated:
+                    include(arguments[0], through)
+                elif slots := dataclass_slots(hint):
+                    for slot, argument in zip(slots, arguments):
+                        include(argument, through + (slot,))
+                else:
+                    for argument in arguments:
+                        include(argument, through)
 
         # Inherited inputs use the base's surviving arguments, not its raw
         # TypeVars, which may be reordered or reused in the subclass.
@@ -419,18 +423,67 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             if hint is ClassVar or get_origin(hint) is ClassVar:
                 continue
             include(init_var_type(py_type, name) if isinstance(hint, InitVar) else hint)
-        return tuple(param for param in parameters if param not in omitted or param in used)
+        return uses
 
-    def input_arguments(py_type: object, path: tuple[type, ...] = ()) -> tuple[Any, ...]:
+    @cache
+    def reaches_computed_field(slot: _ParameterSlot) -> bool:
+        # Search outer slots first: a projected argument can make an entire
+        # nested type (and its annotations) irrelevant to the input.
+        seen: set[_ParameterSlot] = set()
+        pending = [slot]
+        nested: list[_ParameterSlot] = []
+        while pending or nested:
+            current = pending.pop() if pending else nested.pop()
+            if current in seen:
+                continue
+            seen.add(current)
+            owner, param = current
+            if any(_is_computed(f) for f in _dataclass_fields(owner).values()):
+                return True
+            for path in parameter_uses(owner)[param]:
+                if path:
+                    pending.append(path[0])
+                    nested.extend(reversed(path[1:]))
+        return False
+
+    retained: dict[_ParameterSlot, bool] = {}
+
+    @cache
+    def input_parameters(py_type: type) -> tuple[TypeVar, ...]:
+        parameters = _type_parameters(py_type)
+        if not parameters or not _dataclass_fields(py_type):
+            return parameters
+
+        pending = {(py_type, param) for param in parameters if (py_type, param) not in retained}
+
+        def required(slot: _ParameterSlot) -> bool:
+            if slot in retained:
+                return retained[slot]
+            pending.add(slot)
+            return False
+
+        # Preserve unrelated generics and seed the fixed point with direct
+        # inputs (empty paths). A forwarding cycle alone cannot seed a use.
+        while pending:
+            before = len(pending), len(retained)
+            for slot in pending.copy():
+                owner, param = slot
+                if not reaches_computed_field(slot) or any(
+                    all(required(dependency) for dependency in path) for path in parameter_uses(owner)[param]
+                ):
+                    retained[slot] = True
+                    pending.remove(slot)
+            if before == (len(pending), len(retained)):
+                retained.update(dict.fromkeys(pending, False))
+                break
+        return tuple(param for param in parameters if retained[py_type, param])
+
+    def input_arguments(py_type: object) -> tuple[Any, ...]:
         arguments = get_args(py_type)
-        origin = get_origin(py_type)
-        if not isinstance(origin, type) or not _dataclass_fields(origin):
+        slots = dataclass_slots(py_type)
+        if not slots:
             return arguments
-        parameters = _type_parameters(origin)
-        if not parameters or len(parameters) != len(arguments):
-            return arguments
-        kept = input_parameters(origin, path)
-        return tuple(arg for param, arg in zip(parameters, arguments) if param in kept)
+        return tuple(arg for (owner, param), arg in zip(slots, arguments) if param in input_parameters(owner))
 
     def skip_annotations(py_type: object) -> object:
         origin = py_type

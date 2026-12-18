@@ -90,7 +90,14 @@ def test_computed_only_parameter_is_omitted_from_declaration_and_references() ->
 
 
 @dataclass
+class Timed(Generic[T]):
+    start: "time"
+    item: T
+
+
+@dataclass
 class Schedule(Generic[T]):
+    previous: "Schedule[Timed[T]] | None"
     entries: list[Base[T]]
     following: "Schedule[T] | None" = None
 
@@ -104,8 +111,55 @@ def test_parameter_forwarded_only_to_a_nested_computed_field_is_omitted() -> Non
     assert not result.errors
     assert "interface Calendar extends Schedule {" in result.typescript_schema_str
     assert "interface Schedule {" in result.typescript_schema_str
+    assert "    previous: Schedule | null;" in result.typescript_schema_str
     assert "    entries: Base[];" in result.typescript_schema_str
     assert "    following?: Schedule | null;" in result.typescript_schema_str
+
+
+@dataclass
+class Left(Generic[T]):
+    computed: T = field(init=False)
+    right: "Right[T] | None" = None
+
+
+@dataclass
+class Right(Generic[T]):
+    left: Left[T] | None = None
+
+
+def test_mutually_recursive_fields_do_not_require_a_computed_only_parameter() -> None:
+    @dataclass
+    class Pair:
+        first: Left[dt.date]
+        second: Right[dt.date]
+
+    translator = TypeChatJsonTranslator(BookingModel(), TypeChatValidator(Pair), Pair)
+    schema = translator.schema_str
+    assert "    first: Left;" in schema
+    assert "    second: Right;" in schema
+    assert "interface Left {\n    right?: Right | null;\n}" in schema
+    assert "interface Right {\n    left?: Left | null;\n}" in schema
+
+
+U = TypeVar("U")
+
+
+@dataclass
+class Swapped(Generic[T, U]):
+    value: T
+    computed: U = field(init=False)
+    child: "Swapped[U, T] | None" = None
+
+
+def test_recursive_parameter_used_by_a_child_input_still_requires_a_schema() -> None:
+    @dataclass
+    class Request:
+        root: Swapped[int, dt.date]
+
+    result = python_type_to_typescript_schema(Request)
+    assert result.errors == ["date was not a TypedDict, dataclass, or type alias, and cannot be translated."]
+    assert "interface Swapped<T, U> {" in result.typescript_schema_str
+    assert "    child?: Swapped<U, T> | null;" in result.typescript_schema_str
 
 
 def test_mixed_parameters_keep_input_specializations_in_bases_and_nested_fields() -> None:
