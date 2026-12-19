@@ -534,19 +534,80 @@ function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): 
         if (/^\d+$/.test(retryAfter)) {
             return Math.min(parseInt(retryAfter, 10) * 1000, maxMs);
         }
-        // Only accept the HTTP-date formats, so values such as a negative
-        // number are not misread as a date in the distant past.
-        if (/^(?:[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/.test(retryAfter)) {
-            // The asctime format carries no timezone but HTTP-dates are
-            // always GMT, so say so explicitly instead of letting
-            // Date.parse read it in the local timezone.
-            const retryAt = Date.parse(retryAfter.endsWith("GMT") ? retryAfter : retryAfter + " GMT");
-            if (Number.isFinite(retryAt)) {
-                return Math.min(Math.max(retryAt - Date.now(), 0), maxMs);
-            }
+        const now = Date.now();
+        const retryAt = parseHttpDate(retryAfter, now);
+        if (retryAt !== undefined) {
+            return Math.min(Math.max(retryAt - now, 0), maxMs);
         }
     }
     return defaultMs;
+}
+
+/**
+ * Parses an HTTP-date (IMF-fixdate, the obsolete RFC 850 format, or
+ * asctime) to epoch milliseconds, or returns undefined when the value is
+ * not a valid HTTP-date. Date.parse cannot be used here: it accepts
+ * unknown weekday names, normalizes impossible dates such as 30 Feb into
+ * March, reads the timezone-free asctime form in local time instead of
+ * GMT, and resolves RFC 850 two-digit years against a fixed window
+ * instead of HTTP's rolling 50-year rule.
+ */
+function parseHttpDate(value: string, now: number): number | undefined {
+    const weekdays = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const fullWeekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let weekday: number;
+    let day: number;
+    let month: number;
+    let year: number;
+    let time: string;
+    let match = /^([A-Z][a-z]{2}), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(value);
+    if (match) {
+        weekday = weekdays.indexOf(match[1]);
+        day = parseInt(match[2], 10);
+        month = months.indexOf(match[3]);
+        year = parseInt(match[4], 10);
+        time = match[5];
+    } else if ((match = /^([A-Za-z]+), (\d{2})-([A-Z][a-z]{2})-(\d{2}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(value))) {
+        weekday = fullWeekdays.indexOf(match[1]);
+        day = parseInt(match[2], 10);
+        month = months.indexOf(match[3]);
+        // A two-digit year more than 50 years in the future means the most
+        // recent past year with the same final two digits, so in 2026 the
+        // year 50 is 2050 while 77 is 1977.
+        const currentYear = new Date(now).getUTCFullYear();
+        year = Math.floor(currentYear / 100) * 100 + parseInt(match[4], 10);
+        if (year > currentYear + 50) {
+            year -= 100;
+        } else if (year <= currentYear - 50) {
+            year += 100;
+        }
+        time = match[5];
+    } else if ((match = /^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(value))) {
+        weekday = weekdays.indexOf(match[1]);
+        month = months.indexOf(match[2]);
+        day = parseInt(match[3], 10);
+        time = match[4];
+        year = parseInt(match[5], 10);
+    } else {
+        return undefined;
+    }
+    const [hour, minute, second] = time.split(":").map((part) => parseInt(part, 10));
+    if (weekday < 0 || month < 0 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+        return undefined;
+    }
+    // Build the date in a leap year first so 29 Feb survives, then move it
+    // to the real year. An impossible date such as 30 Feb rolls into the
+    // next month and no longer matches the fields it came from. The
+    // second is capped at 59 while checking, since 60 is a leap second
+    // that belongs to the minute named in the header.
+    const date = new Date(Date.UTC(2000, month, day, hour, minute, Math.min(second, 59)));
+    date.setUTCFullYear(year);
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month || date.getUTCDate() !== day ||
+        date.getUTCHours() !== hour || date.getUTCMinutes() !== minute || date.getUTCDay() !== weekday) {
+        return undefined;
+    }
+    return date.getTime() + (second === 60 ? 1000 : 0);
 }
 
 /**
