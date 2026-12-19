@@ -289,8 +289,12 @@ Use `isinstance` with `Success` or `Failure` to distinguish outcomes, not the pr
 
 On final failure, automatic repair retains the latest rejected candidate and available response text,
 not a full attempt history. If a repair response cannot be parsed, `value` can come from an earlier
-attempt than `response_text`. An initial network failure has no candidate value. Successful results,
-error messages, and repair limits are unchanged, including Python's existing repair of malformed JSON.
+attempt than `response_text`. An initial network failure has no candidate value.
+
+The translator treats JSON numbers that overflow to infinity (for example, `1e400` in a nested
+array) as parse failures before validation. They share the usual single repair attempt with
+malformed JSON and validation errors. This does not change finite rounding, Python integers,
+or strings such as `"1e400"`.
 
 Rejected values and response text may contain sensitive output. Do not log or serialize them blindly.
 
