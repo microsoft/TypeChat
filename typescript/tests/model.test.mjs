@@ -214,7 +214,7 @@ describe("token-provider authentication", () => {
 
         for (const token of [
             "", " ", undefined, null, 42, {}, "token value", " token",
-            "token\r\nother", "token\u0100", "token\n", "token\r", "token\u0000", "token\u007f"
+            "token\r\nother", "token\u0100", "token\n", "token\r", "token^@", "token\u007f"
         ]) {
             test(`${name}: rejects invalid token ${JSON.stringify(token)} before fetch`, async () => {
                 setupFetch([]);
@@ -637,6 +637,181 @@ describe("createOpenAILanguageModel (Chat Completions API)", () => {
         assert.equal(result.success, true);
         assert.equal(result.data, "OK after 503 retry");
         assert.equal(capturedRequests.length, 2, "Expected 2 requests: initial + 1 retry");
+    });
+
+    test("respects an HTTP-date retry-after header on 429", async () => {
+        // Freeze the clock on a whole second so toUTCString losing the
+        // milliseconds cannot make the expected delay timing-dependent.
+        const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+        const retryAt = new Date(now + 2000).toUTCString();
+        setupFetch([
+            makeErrorResponse(429, "Too Many Requests", retryAt),
+            makeChatCompletionsResponse("OK after retry"),
+        ]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4");
+        model.retryMaxAttempts = 3;
+        model.retryPauseMs = 1000;
+        const scheduledDelays = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        const originalNow = Date.now;
+        Date.now = () => now;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            scheduledDelays.push(delay);
+            queueMicrotask(() => callback(...args));
+        };
+        try {
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.equal(result.data, "OK after retry");
+            assert.deepEqual(scheduledDelays, [2000]);
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+            Date.now = originalNow;
+        }
+    });
+
+    test("reads a timezone-free asctime retry-after date as GMT", async () => {
+        const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+        setupFetch([
+            makeErrorResponse(429, "Too Many Requests", "Thu Jan  1 00:00:02 2026"),
+            makeChatCompletionsResponse("OK after retry"),
+        ]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4");
+        model.retryMaxAttempts = 3;
+        model.retryPauseMs = 1000;
+        const scheduledDelays = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        const originalNow = Date.now;
+        const originalTz = process.env.TZ;
+        // A non-UTC local timezone would shift the delay by hours if the
+        // date were read as local time instead of GMT.
+        process.env.TZ = "Asia/Tokyo";
+        Date.now = () => now;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            scheduledDelays.push(delay);
+            queueMicrotask(() => callback(...args));
+        };
+        try {
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.deepEqual(scheduledDelays, [2000]);
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+            Date.now = originalNow;
+            if (originalTz === undefined) {
+                delete process.env.TZ;
+            } else {
+                process.env.TZ = originalTz;
+            }
+        }
+    });
+
+    test("uses the configured pause for a malformed HTTP-date retry-after", async () => {
+        const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+        const malformed = [
+            "Foo, 01 Jan 2026 00:00:02 GMT",
+            // 1 Jan 2026 is a Thursday, not a Monday.
+            "Mon, 01 Jan 2026 00:00:02 GMT",
+            "Mon, 30 Feb 2026 00:00:00 GMT",
+            "Funday, 01-Jan-26 00:00:02 GMT",
+            "Thu Foo  1 00:00:02 2026",
+            "Thu, 01 Jan 2026 24:00:02 GMT",
+        ];
+        const originalSetTimeout = globalThis.setTimeout;
+        const originalNow = Date.now;
+        Date.now = () => now;
+        try {
+            for (const retryAfter of malformed) {
+                setupFetch([
+                    makeErrorResponse(429, "Too Many Requests", retryAfter),
+                    makeChatCompletionsResponse("OK after retry"),
+                ]);
+                const model = createOpenAILanguageModel("sk-test", "gpt-4");
+                model.retryMaxAttempts = 3;
+                model.retryPauseMs = 1000;
+                const scheduledDelays = [];
+                globalThis.setTimeout = (callback, delay, ...args) => {
+                    scheduledDelays.push(delay);
+                    queueMicrotask(() => callback(...args));
+                };
+                const result = await model.complete("test");
+                assert.equal(result.success, true, retryAfter);
+                assert.deepEqual(scheduledDelays, [1000], retryAfter);
+            }
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+            Date.now = originalNow;
+        }
+    });
+
+    test("resolves RFC 850 two-digit years with the rolling 50-year rule", async () => {
+        const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+        const cases = [
+            // A date two seconds ahead in the current year.
+            ["Thursday, 01-Jan-26 00:00:02 GMT", 2000],
+            // In 2026 the year 50 is 2050, far enough ahead that the delay
+            // is capped, not 1950 in the past.
+            ["Saturday, 01-Jan-50 00:00:02 GMT", 3000],
+            // The year 77 would be more than 50 years ahead as 2077, so it
+            // means 1977 and the retry is due immediately.
+            ["Saturday, 01-Jan-77 00:00:02 GMT", 0],
+            // Exactly 50 years ahead is not more than 50 years ahead, so
+            // this stays 2076 and the delay is capped.
+            ["Wednesday, 01-Jan-76 00:00:00 GMT", 3000],
+            // One day past that boundary the same two digits mean 1976,
+            // whose 2 Jan was a Friday, so the retry is due immediately.
+            // Reading it as 2076 would fail the weekday check instead.
+            ["Friday, 02-Jan-76 00:00:02 GMT", 0],
+        ];
+        const originalSetTimeout = globalThis.setTimeout;
+        const originalNow = Date.now;
+        Date.now = () => now;
+        try {
+            for (const [retryAfter, expectedDelay] of cases) {
+                setupFetch([
+                    makeErrorResponse(429, "Too Many Requests", retryAfter),
+                    makeChatCompletionsResponse("OK after retry"),
+                ]);
+                const model = createOpenAILanguageModel("sk-test", "gpt-4");
+                model.retryMaxAttempts = 3;
+                model.retryPauseMs = 1000;
+                const scheduledDelays = [];
+                globalThis.setTimeout = (callback, delay, ...args) => {
+                    scheduledDelays.push(delay);
+                    queueMicrotask(() => callback(...args));
+                };
+                const result = await model.complete("test");
+                assert.equal(result.success, true, retryAfter);
+                assert.deepEqual(scheduledDelays, [expectedDelay], retryAfter);
+            }
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+            Date.now = originalNow;
+        }
+    });
+
+    test("retries without waiting when the HTTP-date retry-after has passed", async () => {
+        const retryAt = new Date(Date.now() - 60000).toUTCString();
+        setupFetch([
+            makeErrorResponse(503, "Service Unavailable", retryAt),
+            makeChatCompletionsResponse("OK after retry"),
+        ]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4");
+        model.retryMaxAttempts = 3;
+        model.retryPauseMs = 1000;
+        const scheduledDelays = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            scheduledDelays.push(delay);
+            queueMicrotask(() => callback(...args));
+        };
+        try {
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.deepEqual(scheduledDelays, [0]);
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+        }
     });
 
     test("uses the configured pause for a negative retry-after header", async () => {
