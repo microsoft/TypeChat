@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import { z } from "zod";
 import {
     createJsonTranslator, error, getData, success,
@@ -87,14 +88,17 @@ describe("direct validator failure payloads", () => {
             "export interface Reading { values: (number | null)[][]; label: string; }", "Reading"
         );
         t.after(() => validator.close());
-        for (const value of [Infinity, -Infinity, NaN]) {
+        const otherRealm: unknown = runInNewContext("new Number(Infinity)");
+        for (const value of [
+            Infinity, -Infinity, NaN, new Number(Infinity), new Number(-Infinity), new Number(NaN), otherRealm
+        ]) {
             const input = { values: [[1, value]], label: "ok" };
             const result = validator.validate(input);
             assert.ok(!result.success);
             assert.match(result.message, /finite/);
             assert.equal(result.data, input);
         }
-        const input = { values: [[Number.MAX_VALUE, null]], label: "1e400" };
+        const input = { values: [[Number.MAX_VALUE, null, new Number(7)]], label: "1e400" };
         assert.deepEqual(validator.validate(input), success(input));
     });
 

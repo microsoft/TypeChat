@@ -388,6 +388,12 @@ export function createTypeScriptJsonValidatorWithCompiler<T extends object = obj
         let json: string | undefined;
         try {
             json = JSON.stringify(jsonObject, (key, value: unknown) => {
+                // JSON.stringify unboxes numbers *after* the replacer. Also recognize wrappers
+                // from other realms without treating an object's custom toStringTag as a number.
+                if (value instanceof Number || (typeof value === "object" && value !== null &&
+                    !(Symbol.toStringTag in value) && Object.prototype.toString.call(value) === "[object Number]")) {
+                    value = Number(value);
+                }
                 if (typeof value === "number" && !Number.isFinite(value)) {
                     throw new TypeError(`JSON number at property ${JSON.stringify(key)} must be finite.`);
                 }
