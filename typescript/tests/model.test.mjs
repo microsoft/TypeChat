@@ -640,7 +640,10 @@ describe("createOpenAILanguageModel (Chat Completions API)", () => {
     });
 
     test("respects an HTTP-date retry-after header on 429", async () => {
-        const retryAt = new Date(Date.now() + 2000).toUTCString();
+        // Freeze the clock on a whole second so toUTCString losing the
+        // milliseconds cannot make the expected delay timing-dependent.
+        const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+        const retryAt = new Date(now + 2000).toUTCString();
         setupFetch([
             makeErrorResponse(429, "Too Many Requests", retryAt),
             makeChatCompletionsResponse("OK after retry"),
@@ -650,6 +653,8 @@ describe("createOpenAILanguageModel (Chat Completions API)", () => {
         model.retryPauseMs = 1000;
         const scheduledDelays = [];
         const originalSetTimeout = globalThis.setTimeout;
+        const originalNow = Date.now;
+        Date.now = () => now;
         globalThis.setTimeout = (callback, delay, ...args) => {
             scheduledDelays.push(delay);
             queueMicrotask(() => callback(...args));
@@ -658,13 +663,46 @@ describe("createOpenAILanguageModel (Chat Completions API)", () => {
             const result = await model.complete("test");
             assert.equal(result.success, true);
             assert.equal(result.data, "OK after retry");
-            assert.equal(scheduledDelays.length, 1);
-            // The date is about two seconds out, so the delay should be
-            // clearly longer than the configured one second pause.
-            assert.ok(scheduledDelays[0] > 1000 && scheduledDelays[0] <= 2000,
-                `Expected a delay from the HTTP-date, got ${scheduledDelays[0]}`);
+            assert.deepEqual(scheduledDelays, [2000]);
         } finally {
             globalThis.setTimeout = originalSetTimeout;
+            Date.now = originalNow;
+        }
+    });
+
+    test("reads a timezone-free asctime retry-after date as GMT", async () => {
+        const now = Date.UTC(2026, 0, 1, 0, 0, 0);
+        setupFetch([
+            makeErrorResponse(429, "Too Many Requests", "Thu Jan  1 00:00:02 2026"),
+            makeChatCompletionsResponse("OK after retry"),
+        ]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4");
+        model.retryMaxAttempts = 3;
+        model.retryPauseMs = 1000;
+        const scheduledDelays = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        const originalNow = Date.now;
+        const originalTz = process.env.TZ;
+        // A non-UTC local timezone would shift the delay by hours if the
+        // date were read as local time instead of GMT.
+        process.env.TZ = "Asia/Tokyo";
+        Date.now = () => now;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            scheduledDelays.push(delay);
+            queueMicrotask(() => callback(...args));
+        };
+        try {
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.deepEqual(scheduledDelays, [2000]);
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+            Date.now = originalNow;
+            if (originalTz === undefined) {
+                delete process.env.TZ;
+            } else {
+                process.env.TZ = originalTz;
+            }
         }
     });
 

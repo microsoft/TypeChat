@@ -537,7 +537,10 @@ function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): 
         // Only accept the HTTP-date formats, so values such as a negative
         // number are not misread as a date in the distant past.
         if (/^(?:[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/.test(retryAfter)) {
-            const retryAt = Date.parse(retryAfter);
+            // The asctime format carries no timezone but HTTP-dates are
+            // always GMT, so say so explicitly instead of letting
+            // Date.parse read it in the local timezone.
+            const retryAt = Date.parse(retryAfter.endsWith("GMT") ? retryAfter : retryAfter + " GMT");
             if (Number.isFinite(retryAt)) {
                 return Math.min(Math.max(retryAt - Date.now(), 0), maxMs);
             }
