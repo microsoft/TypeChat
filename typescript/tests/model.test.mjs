@@ -214,7 +214,7 @@ describe("token-provider authentication", () => {
 
         for (const token of [
             "", " ", undefined, null, 42, {}, "token value", " token",
-            "token\r\nother", "token\u0100", "token\n", "token\r", "token^@", "token\u007f"
+            "token\r\nother", "token\u0100", "token\n", "token\r", "token\u0000", "token\u007f"
         ]) {
             test(`${name}: rejects invalid token ${JSON.stringify(token)} before fetch`, async () => {
                 setupFetch([]);
