@@ -639,6 +639,59 @@ describe("createOpenAILanguageModel (Chat Completions API)", () => {
         assert.equal(capturedRequests.length, 2, "Expected 2 requests: initial + 1 retry");
     });
 
+    test("respects an HTTP-date retry-after header on 429", async () => {
+        const retryAt = new Date(Date.now() + 2000).toUTCString();
+        setupFetch([
+            makeErrorResponse(429, "Too Many Requests", retryAt),
+            makeChatCompletionsResponse("OK after retry"),
+        ]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4");
+        model.retryMaxAttempts = 3;
+        model.retryPauseMs = 1000;
+        const scheduledDelays = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            scheduledDelays.push(delay);
+            queueMicrotask(() => callback(...args));
+        };
+        try {
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.equal(result.data, "OK after retry");
+            assert.equal(scheduledDelays.length, 1);
+            // The date is about two seconds out, so the delay should be
+            // clearly longer than the configured one second pause.
+            assert.ok(scheduledDelays[0] > 1000 && scheduledDelays[0] <= 2000,
+                `Expected a delay from the HTTP-date, got ${scheduledDelays[0]}`);
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+        }
+    });
+
+    test("retries without waiting when the HTTP-date retry-after has passed", async () => {
+        const retryAt = new Date(Date.now() - 60000).toUTCString();
+        setupFetch([
+            makeErrorResponse(503, "Service Unavailable", retryAt),
+            makeChatCompletionsResponse("OK after retry"),
+        ]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4");
+        model.retryMaxAttempts = 3;
+        model.retryPauseMs = 1000;
+        const scheduledDelays = [];
+        const originalSetTimeout = globalThis.setTimeout;
+        globalThis.setTimeout = (callback, delay, ...args) => {
+            scheduledDelays.push(delay);
+            queueMicrotask(() => callback(...args));
+        };
+        try {
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.deepEqual(scheduledDelays, [0]);
+        } finally {
+            globalThis.setTimeout = originalSetTimeout;
+        }
+    });
+
     test("uses the configured pause for a negative retry-after header", async () => {
         setupFetch([
             makeErrorResponse(429, "Too Many Requests", -1000),

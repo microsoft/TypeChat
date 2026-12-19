@@ -523,16 +523,24 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 /**
  * Returns the number of milliseconds to wait before the next retry attempt.
  * When the response carries a `Retry-After` header (sent by servers on 429 Too Many Requests
- * and 503 Service Unavailable), its value (in seconds) is used as the delay, capped at
+ * and 503 Service Unavailable), its value is used as the delay, capped at
  * `maxMs` to avoid waiting longer than the configured total retry budget.
+ * The header may be a delay in seconds or an HTTP-date naming when to retry.
  * For all other transient errors the default pause is returned.
  */
 function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): number {
-    const retryAfter = response.headers.get("retry-after");
+    const retryAfter = response.headers.get("retry-after")?.trim();
     if (retryAfter) {
-        const seconds = parseInt(retryAfter, 10);
-        if (Number.isFinite(seconds) && seconds >= 0) {
-            return Math.min(seconds * 1000, maxMs);
+        if (/^\d+$/.test(retryAfter)) {
+            return Math.min(parseInt(retryAfter, 10) * 1000, maxMs);
+        }
+        // Only accept the HTTP-date formats, so values such as a negative
+        // number are not misread as a date in the distant past.
+        if (/^(?:[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT|[A-Za-z]+, \d{2}-[A-Z][a-z]{2}-\d{2} \d{2}:\d{2}:\d{2} GMT|[A-Z][a-z]{2} [A-Z][a-z]{2} [ \d]\d \d{2}:\d{2}:\d{2} \d{4})$/.test(retryAfter)) {
+            const retryAt = Date.parse(retryAfter);
+            if (Number.isFinite(retryAt)) {
+                return Math.min(Math.max(retryAt - Date.now(), 0), maxMs);
+            }
         }
     }
     return defaultMs;
