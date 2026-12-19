@@ -214,7 +214,7 @@ describe("token-provider authentication", () => {
 
         for (const token of [
             "", " ", undefined, null, 42, {}, "token value", " token",
-            "token\r\nother", "token\u0100", "token\n", "token\r", "token\u0000", "token\u007f"
+            "token\r\nother", "token\u0100", "token\n", "token\r", "token^@", "token\u007f"
         ]) {
             test(`${name}: rejects invalid token ${JSON.stringify(token)} before fetch`, async () => {
                 setupFetch([]);
@@ -755,6 +755,13 @@ describe("createOpenAILanguageModel (Chat Completions API)", () => {
             // The year 77 would be more than 50 years ahead as 2077, so it
             // means 1977 and the retry is due immediately.
             ["Saturday, 01-Jan-77 00:00:02 GMT", 0],
+            // Exactly 50 years ahead is not more than 50 years ahead, so
+            // this stays 2076 and the delay is capped.
+            ["Wednesday, 01-Jan-76 00:00:00 GMT", 3000],
+            // One day past that boundary the same two digits mean 1976,
+            // whose 2 Jan was a Friday, so the retry is due immediately.
+            // Reading it as 2076 would fail the weekday check instead.
+            ["Friday, 02-Jan-76 00:00:02 GMT", 0],
         ];
         const originalSetTimeout = globalThis.setTimeout;
         const originalNow = Date.now;

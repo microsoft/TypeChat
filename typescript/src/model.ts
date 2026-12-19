@@ -561,6 +561,7 @@ function parseHttpDate(value: string, now: number): number | undefined {
     let month: number;
     let year: number;
     let time: string;
+    let rfc850 = false;
     let match = /^([A-Z][a-z]{2}), (\d{2}) ([A-Z][a-z]{2}) (\d{4}) (\d{2}:\d{2}:\d{2}) GMT$/.exec(value);
     if (match) {
         weekday = weekdays.indexOf(match[1]);
@@ -572,17 +573,9 @@ function parseHttpDate(value: string, now: number): number | undefined {
         weekday = fullWeekdays.indexOf(match[1]);
         day = parseInt(match[2], 10);
         month = months.indexOf(match[3]);
-        // A two-digit year more than 50 years in the future means the most
-        // recent past year with the same final two digits, so in 2026 the
-        // year 50 is 2050 while 77 is 1977.
-        const currentYear = new Date(now).getUTCFullYear();
-        year = Math.floor(currentYear / 100) * 100 + parseInt(match[4], 10);
-        if (year > currentYear + 50) {
-            year -= 100;
-        } else if (year <= currentYear - 50) {
-            year += 100;
-        }
+        year = parseInt(match[4], 10);
         time = match[5];
+        rfc850 = true;
     } else if ((match = /^([A-Z][a-z]{2}) ([A-Z][a-z]{2}) ([ \d]\d) (\d{2}:\d{2}:\d{2}) (\d{4})$/.exec(value))) {
         weekday = weekdays.indexOf(match[1]);
         month = months.indexOf(match[2]);
@@ -595,6 +588,38 @@ function parseHttpDate(value: string, now: number): number | undefined {
     const [hour, minute, second] = time.split(":").map((part) => parseInt(part, 10));
     if (weekday < 0 || month < 0 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) {
         return undefined;
+    }
+    if (rfc850) {
+        // A timestamp more than 50 years in the future means the most
+        // recent past year with the same final two digits, so in 2026 the
+        // year 50 is 2050 while 77 is 1977. The rule applies to the whole
+        // timestamp, not just the year: at the start of 2026, 1 Jan 76
+        // 00:00:00 is exactly 50 years ahead and stays 2076, while
+        // 2 Jan 76 is more than 50 years ahead and means 1976. This has
+        // to be settled before the weekday is checked below, since the
+        // two centuries do not share weekdays.
+        const nowDate = new Date(now);
+        const currentYear = nowDate.getUTCFullYear();
+        year += Math.floor(currentYear / 100) * 100;
+        const fields = [month, day, hour, minute, second];
+        const nowFields = [nowDate.getUTCMonth(), nowDate.getUTCDate(), nowDate.getUTCHours(),
+            nowDate.getUTCMinutes(), nowDate.getUTCSeconds()];
+        const compareToCutoff = (cutoffYear: number) => {
+            if (year !== cutoffYear) {
+                return year - cutoffYear;
+            }
+            for (let i = 0; i < fields.length; i++) {
+                if (fields[i] !== nowFields[i]) {
+                    return fields[i] - nowFields[i];
+                }
+            }
+            return 0;
+        };
+        if (compareToCutoff(currentYear + 50) > 0) {
+            year -= 100;
+        } else if (compareToCutoff(currentYear - 50) <= 0) {
+            year += 100;
+        }
     }
     // Build the date in a leap year first so 29 Feb survives, then move it
     // to the real year. An impossible date such as 30 Feb rolls into the
