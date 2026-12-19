@@ -10,7 +10,7 @@ To run the Coffee Shop example, follow the instructions in the [examples README]
 
 # Usage
 
-Example prompts can be found in [`src/input.txt`](./input.txt) and [`src/input2.txt`](./input2.txt).
+Example prompts can be found in [`input.txt`](./input.txt) and [`input2.txt`](./input2.txt).
 
 For example, we could use natural language to describe our coffee shop order:
 
