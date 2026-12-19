@@ -221,7 +221,12 @@ export function createJsonTranslator<T extends object>(
             }
             else {
                 try {
-                    jsonObject = JSON.parse(jsonText) as object;
+                    jsonObject = JSON.parse(jsonText, (key, value: unknown) => {
+                        if (typeof value === "number" && !Number.isFinite(value)) {
+                            throw new SyntaxError(`JSON number at property ${JSON.stringify(key)} must be finite.`);
+                        }
+                        return value;
+                    }) as object;
                     parsed = true;
                 }
                 catch (e) {
