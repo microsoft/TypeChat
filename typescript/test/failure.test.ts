@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import { z } from "zod";
 import {
     createJsonTranslator, error, getData, success,
@@ -82,6 +83,72 @@ describe("failure result contract", () => {
 });
 
 describe("direct validator failure payloads", () => {
+    it("rejects non-finite values rather than validating them as null", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Reading { values: (number | null)[][]; label: string; }", "Reading"
+        );
+        t.after(() => validator.close());
+        const otherRealm: unknown = runInNewContext("new Number(Infinity)");
+        const tagged: unknown = runInNewContext('Object.assign(new Number(Infinity), { [Symbol.toStringTag]: "Reading" })');
+        for (const value of [
+            Infinity, -Infinity, NaN, new Number(Infinity), new Number(-Infinity), new Number(NaN), otherRealm, tagged,
+            Object.assign(new Number(1), { [Symbol.toPrimitive]: () => Infinity })
+        ]) {
+            const input = { values: [[1, value]], label: "ok" };
+            const result = validator.validate(input);
+            assert.ok(!result.success);
+            assert.match(result.message, /finite/);
+            assert.equal(result.data, input);
+        }
+        const input = { values: [[Number.MAX_VALUE, null, new Number(7)]], label: "1e400" };
+        assert.deepEqual(validator.validate(input), success(input));
+    });
+
+    it("does not coerce ordinary objects with a Number prototype or tag", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Reading { value: { count: number }; }", "Reading"
+        );
+        t.after(() => validator.close());
+        for (const value of [
+            Object.setPrototypeOf({ count: 1 }, Number.prototype),
+            { count: 2, [Symbol.toStringTag]: "Number" }
+        ]) {
+            const input = { value };
+            assert.deepEqual(validator.validate(input), success(input));
+        }
+    });
+
+    it("returns serialization failures with the original input for BigInt and cycles", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Example { value: number; }", "Example"
+        );
+        t.after(() => validator.close());
+        const cycle: { value?: object } = {};
+        cycle.value = cycle;
+        for (const input of [cycle, { value: 4n }]) {
+            const result = validator.validate(input);
+            assert.ok(!result.success);
+            assert.match(result.message, /circular|cyclic|bigint/i);
+            assert.equal(result.data, input);
+        }
+    });
+
+    it("rejects inputs with no JSON representation without catching unrelated exceptions", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Example { value: number; }", "Example"
+        );
+        t.after(() => validator.close());
+        const input = { toJSON() { return undefined; } };
+        const result = validator.validate(input);
+        assert.ok(!result.success);
+        assert.match(result.message, /serialize/);
+        assert.equal(result.data, input);
+        const failure = new Error("application error");
+        assert.throws(() => validator.validate({ toJSON() { throw failure; } }), failure);
+        validator.createModuleTextFromJson = () => { throw new TypeError("custom generator"); };
+        assert.throws(() => validator.validate({ value: 4n }), /custom generator/);
+    });
+
     it("retains the TypeScript validator's rejected object", () => {
         const validator = createTypeScriptJsonValidator<Example>(
             "export interface Example { value: number; }", "Example"
@@ -265,6 +332,53 @@ describe("translation failure context", () => {
         };
         const { translator } = translatorFor([success('{"value":1}')], validator);
         await assert.rejects(translator.translate("request"), /validator bug/);
+    });
+});
+
+describe("stripNulls array normalization", () => {
+    for (const { groups, expected } of [
+        { groups: [null, [null, 1]], expected: [[1]] },
+        { groups: [[null, 1], null, [null, null]], expected: [[1], []] }
+    ]) {
+        it(`strips nulls from nested arrays ${JSON.stringify(groups)}`, async () => {
+            const validator = createTypeScriptJsonValidator<{ groups: number[][] }>(
+                "export interface Groups { groups: number[][]; }", "Groups"
+            );
+            try {
+                const model: TypeChatLanguageModel = {
+                    complete: async () => success(JSON.stringify({ groups }))
+                };
+                const translator = createJsonTranslator(model, validator);
+                translator.stripNulls = true;
+                translator.attemptRepair = false;
+                const result = await translator.translate("request");
+                assert.ok(result.success);
+                assert.deepEqual(result.data, { groups: expected });
+            }
+            finally {
+                validator.close();
+            }
+        });
+    }
+
+    it("strips nulls from flat arrays", async () => {
+        const validator = createTypeScriptJsonValidator<{ items: number[] }>(
+            "export interface Items { items: number[]; }", "Items"
+        );
+        try {
+            const model: TypeChatLanguageModel = {
+                complete: async () => success('{"items":[null,1,null,2]}')
+            };
+            const translator = createJsonTranslator(model, validator);
+            translator.stripNulls = true;
+            translator.attemptRepair = false;
+            const result = await translator.translate("request");
+            assert.ok(result.success);
+            assert.deepEqual(result.data, { items: [1, 2] });
+        }
+        finally {
+            validator.close();
+        }
     });
 });
 

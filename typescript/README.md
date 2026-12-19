@@ -79,6 +79,38 @@ To customize both kinds, implement `getLegacyPromptParts()` instead of replacing
 `createRequestPrompt`. Validation, repair, and model retry settings
 are independent of layout. See the [TypeScript usage and migration examples](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/).
 
+### Numeric model output
+
+The translator rejects JSON numbers that overflow JavaScript's finite number range,
+such as `1e400`, including inside nested objects and arrays. JavaScript parses these
+as `Infinity` or `-Infinity`, which would otherwise serialize as `null` during
+TypeScript validation. They follow the JSON parse-failure path: one repair attempt
+by default, or an immediate failure when `translator.attemptRepair` is `false`.
+This does not add arbitrary-precision arithmetic or change JavaScript's normal
+rounding of finite numbers.
+
+After installing development dependencies, run the focused offline regressions
+from `typescript/`:
+
+```sh
+npm run build
+node --test tests/numeric-output.test.mjs
+```
+
+These tests exercise the real TypeScript validator through both CommonJS and ESM
+entry points, including repair exhaustion after a schema error and rejection
+before null stripping or application instance validation. Responses are mocked;
+this is a parser/repair regression suite, not a model-quality or token-cost benchmark.
+
+### Direct TypeScript validation
+
+When you call `validator.validate(value)` directly, the default TypeScript module
+generator rejects non-finite numbers (including nested `NaN` and infinities)
+instead of checking them as `null`. Serialization errors such as circular references
+and `bigint` values also produce a failed result with a diagnostic in `message` and
+the original input in `data`. That input may itself be impossible to serialize.
+Direct validation does not call a model or attempt repair.
+
 ### Model temperature
 
 The HTTP factories and configured-client adapter accept `temperature` in their
@@ -96,6 +128,14 @@ Support depends on the model and reasoning mode, not simply on which API is used
 TypeChat does not infer capabilities, disable reasoning, or retry a rejected
 temperature with a different value. See the
 [temperature guide](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#configuring-temperature).
+
+### Zod input properties
+
+The generated TypeScript schema describes the JSON input, before Zod applies
+defaults and transforms. For example, `count: z.number().default(1)` becomes
+`count?: number`. An optional input remains omittable through `.readonly()` and
+`.transform()`, while a required input stays required. Generating the schema
+does not run default factories or transforms; validation still uses Zod's output.
 
 ### Running the tests
 

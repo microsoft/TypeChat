@@ -221,7 +221,12 @@ export function createJsonTranslator<T extends object>(
             }
             else {
                 try {
-                    jsonObject = JSON.parse(jsonText) as object;
+                    jsonObject = JSON.parse(jsonText, (key, value: unknown) => {
+                        if (typeof value === "number" && !Number.isFinite(value)) {
+                            throw new SyntaxError(`JSON number at property ${JSON.stringify(key)} must be finite.`);
+                        }
+                        return value;
+                    }) as object;
                     parsed = true;
                 }
                 catch (e) {
@@ -270,14 +275,14 @@ export function createJsonTranslator<T extends object>(
 function stripNulls(obj: any) {
     let keysToDelete: string[] | undefined;
     for (const k in obj) {
-        const value = obj[k];
+        let value = obj[k];
         if (value === null) {
             (keysToDelete ??= []).push(k);
         }
         else {
             if (Array.isArray(value)) {
                 if (value.some(x => x === null)) {
-                    obj[k] = value.filter(x => x !== null);
+                    value = obj[k] = value.filter(x => x !== null);
                 }
             }
             if (typeof value === "object") {

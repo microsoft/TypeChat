@@ -1,6 +1,6 @@
 import shutil
 import subprocess
-from dataclasses import InitVar, dataclass
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
@@ -177,6 +177,25 @@ class UndecoratedInitVariableDiamond(UndecoratedUnchangedInitVariable, Undecorat
     pass
 
 
+class UndecoratedField(UnionFieldBase):
+    value: str  # type: ignore
+
+
+@dataclass
+class UndecoratedUnchangedField(UndecoratedField):
+    pass
+
+
+@dataclass
+class ComputedOnly:
+    value: "MissingType" = field(init=False)  # type: ignore
+
+
+@dataclass
+class InputOverComputedDiamond(UnchangedField, ComputedOnly):
+    pass
+
+
 @dataclass
 class GenericInitVariableBase(Generic[T]):
     value: InitVar[T]
@@ -324,12 +343,44 @@ def test_agreeing_bases_allow_a_type_parameter_named_omit() -> None:
     assert not python_type_to_typescript_schema(GenericNumberFields).errors
 
 
-def test_undecorated_subclass_does_not_own_the_inherited_field() -> None:
-    # The class reannotates the name but creates no field, so the constructor
-    # still takes the type of the field its base declares.
-    assert "    value: number;\n" in interface_body(UndecoratedInitVariable)
-    assert accepts(UndecoratedInitVariable, 1)
-    assert not accepts(UndecoratedInitVariable, "text")
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [(UndecoratedInitVariable, "string"), (UndecoratedField, "string")],
+)
+def test_undecorated_subclass_keeps_its_own_input_annotation(target: type[Any], expected: str) -> None:
+    assert f"    value: {expected};\n" in interface_body(target)
+
+
+@pytest.mark.parametrize(
+    ("target", "header", "expected"),
+    [
+        (
+            UndecoratedUnchangedInitVariable,
+            'interface UndecoratedUnchangedInitVariable extends Omit<UndecoratedInitVariable, "value"> {\n',
+            "number",
+        ),
+        (
+            UndecoratedUnchangedField,
+            'interface UndecoratedUnchangedField extends Omit<UndecoratedField, "value"> {\n',
+            "number | string",
+        ),
+    ],
+)
+def test_decorated_subclass_of_an_undecorated_class_uses_the_inherited_field(
+    target: type[Any], header: str, expected: str
+) -> None:
+    # The undecorated class annotates the name again but creates no field, so the
+    # constructor still takes the type of the field its own base declares.
+    body = interface_body(target)
+    assert body.startswith(header)
+    assert f"    value: {expected};\n" in body
+    assert accepts(target, 1)
+
+
+def test_diamond_does_not_resolve_the_computed_annotation_of_the_losing_field() -> None:
+    body = interface_body(InputOverComputedDiamond)
+    assert body.startswith("interface InputOverComputedDiamond extends UnchangedField, ComputedOnly {\n")
+    assert "    value: number;\n" in body
 
 
 _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
@@ -347,7 +398,12 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         NumberFields,
         ReorderedUnionFields,
         AgreeingGenericFields,
+        UndecoratedInitVariable,
+        UndecoratedUnchangedInitVariable,
         UndecoratedInitVariableDiamond,
+        UndecoratedField,
+        UndecoratedUnchangedField,
+        InputOverComputedDiamond,
         GenericInitVariableDiamond,
         QuotedInitVariableDiamond,
     ],

@@ -48,7 +48,7 @@ python -m venv ../.venv
 # Unix/POSIX
 source ../.venv/bin/activate
 
-pip install .[examples]
+pip install ".[examples]"
 
 python examples/sentiment/demo.py
 ```
@@ -135,9 +135,9 @@ client, without requiring an SDK dependency. See the
 for supported text/output contracts, authentication, limits, and deferred fallback.
 The existing examples retain their Chat Completions defaults.
 
-To run an example interactively, type `python examples/<example_name>/demo.py` from the example's directory and enter requests when prompted. Type `quit` or `exit` to end the session. You can also open in VS Code the selected example's directory and press <kbd>F5</kbd> to launch it in debug mode.
+To run an example interactively, type `python demo.py` from the example's directory and enter requests when prompted. Type `quit` or `exit` to end the session. With the [Python extension](https://marketplace.visualstudio.com/items?itemName=ms-python.python) installed and your virtual environment selected as the interpreter, you can also debug an example in VS Code: open the example's directory, open `demo.py`, select the down arrow next to the run button, and choose **Python Debugger: Debug Python File**.
 
-Note that there are various sample "prose" files (e.g. `input.txt`) provided in each `src` directory that can give a sense of what you can run.
+Note that there are various sample "prose" files (e.g. `input.txt`) provided in the example directories that can give a sense of what you can run.
 
 To run an example with one of these input files, run `python demo.py <input-file-path>`.
 For example, in the `coffeeShop` directory, you can run:
