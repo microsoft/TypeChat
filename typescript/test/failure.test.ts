@@ -82,6 +82,53 @@ describe("failure result contract", () => {
 });
 
 describe("direct validator failure payloads", () => {
+    it("rejects non-finite values rather than validating them as null", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Reading { values: (number | null)[][]; label: string; }", "Reading"
+        );
+        t.after(() => validator.close());
+        for (const value of [Infinity, -Infinity, NaN]) {
+            const input = { values: [[1, value]], label: "ok" };
+            const result = validator.validate(input);
+            assert.ok(!result.success);
+            assert.match(result.message, /finite/);
+            assert.equal(result.data, input);
+        }
+        const input = { values: [[Number.MAX_VALUE, null]], label: "1e400" };
+        assert.deepEqual(validator.validate(input), success(input));
+    });
+
+    it("returns serialization failures with the original input for BigInt and cycles", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Example { value: number; }", "Example"
+        );
+        t.after(() => validator.close());
+        const cycle: { value?: object } = {};
+        cycle.value = cycle;
+        for (const input of [cycle, { value: 4n }]) {
+            const result = validator.validate(input);
+            assert.ok(!result.success);
+            assert.match(result.message, /circular|cyclic|bigint/i);
+            assert.equal(result.data, input);
+        }
+    });
+
+    it("rejects inputs with no JSON representation without catching unrelated exceptions", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Example { value: number; }", "Example"
+        );
+        t.after(() => validator.close());
+        const input = { toJSON() { return undefined; } };
+        const result = validator.validate(input);
+        assert.ok(!result.success);
+        assert.match(result.message, /serialize/);
+        assert.equal(result.data, input);
+        const failure = new Error("application error");
+        assert.throws(() => validator.validate({ toJSON() { throw failure; } }), failure);
+        validator.createModuleTextFromJson = () => { throw new TypeError("custom generator"); };
+        assert.throws(() => validator.validate({ value: 4n }), /custom generator/);
+    });
+
     it("retains the TypeScript validator's rejected object", () => {
         const validator = createTypeScriptJsonValidator<Example>(
             "export interface Example { value: number; }", "Example"

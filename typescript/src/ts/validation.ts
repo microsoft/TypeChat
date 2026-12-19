@@ -385,12 +385,30 @@ export function createTypeScriptJsonValidatorWithCompiler<T extends object = obj
     }
 
     function createModuleTextFromJson(jsonObject: object) {
+        let json: string | undefined;
+        try {
+            json = JSON.stringify(jsonObject, (key, value: unknown) => {
+                if (typeof value === "number" && !Number.isFinite(value)) {
+                    throw new TypeError(`JSON number at property ${JSON.stringify(key)} must be finite.`);
+                }
+                return value;
+            }, 2);
+        }
+        catch (cause) {
+            if (cause instanceof TypeError) {
+                return error(`Cannot serialize input as JSON: ${cause.message}`);
+            }
+            throw cause;
+        }
+        if (json === undefined) {
+            return error("Input did not serialize to a JSON value.");
+        }
         // String enums do not accept their serialized values in a normal enum-typed assignment.
         // The JsonWire helper maps each enum value back to its string literal while recursively
         // preserving object, array, tuple, optional-property, and union shapes. Numeric enums and
         // enum-free schemas continue to validate against the original type.
         const typeDefinition = jsonWireTypeDefinition ? `${jsonWireTypeDefinition}\n` : "";
         const jsonType = jsonWireTypeDefinition ? `${jsonWireTypeName}<${typeName}>` : typeName;
-        return success(`import { ${typeName} } from './schema';\n${typeDefinition}const json: ${jsonType} = ${JSON.stringify(jsonObject, undefined, 2)};\n`);
+        return success(`import { ${typeName} } from './schema';\n${typeDefinition}const json: ${jsonType} = ${json};\n`);
     }
 }
