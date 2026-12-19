@@ -313,6 +313,51 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.doesNotMatch(out, /b: string \| undefined/);
         });
 
+        it("preserves omittable inputs through readonly, default and transform wrappers", () => {
+            let calls = 0;
+            const Label = z.object({ text: z.string() });
+            const Output = z.object({
+                id: z.string().readonly(),
+                label: Label.optional().readonly(),
+                count: z.number().default(() => { calls++; return 1; }).describe("Items to send"),
+                note: z.string().optional().transform(value => { calls++; return value ?? "missing"; }),
+                size: z.string().transform(value => value.length),
+            });
+            const out = getZodSchemaAsTypeScript({ Label, Output });
+            assert.equal(calls, 0, "schema emission must not evaluate defaults or transforms");
+            assert.match(out, /label\?: Readonly<Label/);
+            assert.match(out, /\/\/ Items to send\s+count\?: number;/);
+            const input = { id: "example", size: "abc" };
+            assert.deepEqual(Output.parse(input), { ...input, size: 3, count: 1, note: "missing" });
+            assert.ok(!Output.safeParse({ ...input, count: true }).success);
+            assert.ok(!Output.safeParse({ id: "example" }).success);
+            generatedSchemas.push(`${out}
+                const minimal: Output = { id: "example", size: "abc" };
+                const full: Output = { ...minimal, label: { text: "yes" }, count: 2, note: "ok" };
+                // @ts-expect-error defaulted inputs still have a type
+                const invalid: Output = { ...minimal, count: true };
+                // @ts-expect-error a required transform input cannot be omitted
+                const missing: Output = { id: "example" };
+                // @ts-expect-error readonly does not imply optional
+                const missingId: Output = { size: "abc" };
+            `);
+        });
+
+        it("keeps named references and defaulted input precedence without evaluating the output side", () => {
+            const Choice = z.union([z.string(), z.number()]).default("fallback");
+            const Fields = z.object({
+                choice: Choice.readonly().transform(String),
+                other: z.string().transform(value => value || undefined).pipe(z.string().default("fallback")),
+                values: z.array(z.literal(["a", "b"]).default("a")),
+            });
+            const out = schemasOf({ Choice, Fields });
+            assert.match(out, /choice\?: Readonly<Choice>;/);
+            assert.match(out, /other: string;/);
+            assert.match(out, /values: \("a" \| "b"\)\[\];/);
+            assert.ok(Fields.safeParse({ other: "required", values: [] }).success);
+            assert.ok(!Fields.safeParse({ values: [] }).success);
+        });
+
         it("adds inline comment from .describe() on a field", () => {
             const out = schemaOf("T", z.object({
                 x: z.number().describe("x coordinate"),

@@ -75,12 +75,27 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
             return TypePrecedence.Union;
         case "pipe":
             return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+        case "default":
+            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
     }
     return TypePrecedence.Object;
 }
 
 function isValidPropertyName(name: string): boolean {
     return /^[a-zA-Z_$][0-9a-zA-Z_$]*$/.test(name);
+}
+
+// Inspect the input side only. Calling isOptional() can run default factories and transforms.
+function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
+    switch (getTypeKind(type)) {
+        case "optional":
+        case "default":
+            return type;
+        case "readonly":
+            return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
+        case "pipe":
+            return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+    }
 }
 
 /**
@@ -207,6 +222,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendReadonlyType(type);
             case "pipe":
                 return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+            case "default":
+                return appendType((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
         }
         append("any");
     }
@@ -237,9 +254,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         indent++;
         for (let [name, type] of Object.entries((objectType._zod.def as z.core.$ZodObjectDef).shape) as [string, z.ZodType][]) {
             const propertyName = isValidPropertyName(name) ? name : JSON.stringify(name);
+            const optionalInput = getOptionalInput(type);
             let inlineComment: string | undefined;
-            if (getTypeKind(type) === "optional") {
-                const wrapperDescription = type.description;
+            if (optionalInput) {
+                const wrapperDescription = type.description ?? optionalInput.description;
                 if (wrapperDescription) {
                     for (const line of wrapperDescription.split("\n")) {
                         append(`// ${line}`);
@@ -248,7 +266,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 }
                 append(propertyName);
                 append("?");
-                type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
+                if (getTypeKind(type) === "optional") {
+                    type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
+                }
             } else {
                 inlineComment = type.description;
                 append(propertyName);

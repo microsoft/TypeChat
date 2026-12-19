@@ -120,6 +120,14 @@ TypeChat does not infer capabilities, disable reasoning, or retry a rejected
 temperature with a different value. See the
 [temperature guide](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#configuring-temperature).
 
+### Zod input properties
+
+The generated TypeScript schema describes the JSON input, before Zod applies
+defaults and transforms. For example, `count: z.number().default(1)` becomes
+`count?: number`. An optional input remains omittable through `.readonly()` and
+`.transform()`, while a required input stays required. Generating the schema
+does not run default factories or transforms; validation still uses Zod's output.
+
 ### Running the tests
 
 Run the test suite with `npm test`. Package tests verify named and default imports,
