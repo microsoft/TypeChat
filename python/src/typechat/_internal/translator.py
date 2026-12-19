@@ -1,6 +1,8 @@
 from copy import copy
+import math
 from typing_extensions import Generic, TypeVar
 
+from pydantic import JsonValue
 import pydantic_core
 
 from typechat._internal.model import PromptContent, PromptSection, TypeChatLanguageModel
@@ -9,6 +11,20 @@ from typechat._internal.ts_conversion import python_type_to_typescript_schema
 from typechat._internal.validator import TypeChatValidator
 
 T = TypeVar("T", covariant=True)
+
+
+def _check_finite_numbers(value: JsonValue) -> None:
+    # allow_inf_nan=False rejects literal Infinity and NaN, but an exponent can still overflow a float.
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, float) and not math.isfinite(item):
+            raise ValueError("JSON numbers must be finite.")
+        if isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
 
 class TypeChatJsonTranslator(Generic[T]):
     """
@@ -120,6 +136,7 @@ class TypeChatJsonTranslator(Generic[T]):
                 trimmed_response = text_response[first_curly:last_curly]
                 try:
                     parsed_response = pydantic_core.from_json(trimmed_response, allow_inf_nan=False, cache_strings=False)
+                    _check_finite_numbers(parsed_response)
                 except ValueError as e:
                     failure = Failure(
                         f"Error: {e}\n\nAttempted to parse:\n\n{trimmed_response}",
