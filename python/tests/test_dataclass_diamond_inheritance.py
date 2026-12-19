@@ -2,7 +2,7 @@ import shutil
 import subprocess
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
-from typing import Any, Generic, TypeVar
+from typing import Any, Generic, Literal, TypeVar
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -125,6 +125,16 @@ class ReorderedUnionRight:
 @dataclass
 class ReorderedUnionFields(UnionFieldBase, ReorderedUnionRight):
     pass
+
+
+@dataclass
+class NestedLiteralLeft:
+    value: Literal["a", "z"] | Literal["b", "c"]
+
+
+@dataclass
+class FlatLiteralRight:
+    value: Literal["a", "b", "c", "z"]
 
 
 @dataclass
@@ -323,6 +333,7 @@ def test_diamond_projects_the_losing_field_away_only_where_it_differs(target: ty
         (AgreeingLeft, AgreeingRight),
         (AgreeingLeft, FloatRight),
         (UnionFieldBase, ReorderedUnionRight),
+        (NestedLiteralLeft, FlatLiteralRight),
     ],
 )
 def test_agreeing_bases_do_not_need_the_omit_utility(left: type[Any], right: type[Any]) -> None:
@@ -381,6 +392,29 @@ def test_diamond_does_not_resolve_the_computed_annotation_of_the_losing_field() 
     body = interface_body(InputOverComputedDiamond)
     assert body.startswith("interface InputOverComputedDiamond extends UnchangedField, ComputedOnly {\n")
     assert "    value: number;\n" in body
+
+
+def test_comparing_bases_keeps_the_error_of_an_unresolved_init_variable() -> None:
+    @dataclass
+    class Wrapped(Generic[T]):
+        seed: InitVar["MissingType"]  # type: ignore
+        computed: T = field(init=False)
+
+    @dataclass
+    class WrappedLeft:
+        value: Wrapped[int]
+
+    @dataclass
+    class WrappedRight:
+        value: Wrapped[str]
+
+    @dataclass
+    class WrappedFields(WrappedLeft, WrappedRight):  # type: ignore
+        pass
+
+    assert python_type_to_typescript_schema(WrappedFields).errors == [
+        "Cannot resolve 'MissingType' in the InitVar annotation of 'Wrapped.seed'."
+    ]
 
 
 _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"

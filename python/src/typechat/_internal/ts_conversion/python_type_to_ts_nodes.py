@@ -395,10 +395,16 @@ def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
     )["value"]
 
 
-def _order_independent_type_text(type_node: TypeNode) -> str:
-    """Render `type_node` with sorted union members, so `A | B` and `B | A` render alike."""
+def _flattened_union_members(type_node: TypeNode) -> list[TypeNode]:
     if isinstance(type_node, UnionTypeNode):
-        return " | ".join(sorted({_order_independent_type_text(member) for member in type_node.types}))
+        return [nested for member in type_node.types for nested in _flattened_union_members(member)]
+    return [type_node]
+
+
+def _order_independent_type_text(type_node: TypeNode) -> str:
+    """Render `type_node` with flat, sorted unions, so `A | B` and `B | A` render alike."""
+    if isinstance(type_node, UnionTypeNode):
+        return " | ".join(sorted({_order_independent_type_text(member) for member in _flattened_union_members(type_node)}))
     if isinstance(type_node, ArrayTypeNode):
         return f"Array<{_order_independent_type_text(type_node.element_type)}>"
     if isinstance(type_node, TupleTypeNode):
@@ -416,6 +422,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     undeclared_types: OrderedDict[object, object] = OrderedDict({root_py_type: root_py_type}) # just a set, really
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
+    cached_errors: set[str] = set()
     omit_context: str | None = None
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
@@ -438,7 +445,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             owner = field_owners(py_type).get(attr_name, (py_type, True))[0]
             return _resolve_init_var_type(owner, winning_hints(py_type)[attr_name].type)
         except NameError as exc:
-            errors.append(f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'.")
+            error = f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
+            errors.append(error)
+            cached_errors.add(error)
             return Any
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
@@ -689,11 +698,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     def emitted_type_text(py_type: object) -> str:
         """
         The TypeScript type of a property declared with `py_type`, with union members
-        in a fixed order, and without reporting its errors twice.
+        in a fixed order, and without reporting its errors twice. An error behind a
+        cached result is kept, since declaring the property will not report it again.
         """
         error_count = len(errors)
         text = _order_independent_type_text(convert_to_type_node(py_type))
-        del errors[error_count:]
+        errors[error_count:] = [error for error in errors[error_count:] if error in cached_errors]
         return text
 
     def declare_property(name: str, py_annotation: type | TypeAliasType, is_typeddict_attribute: bool, optionality_default: bool, fallback_comment: str = ""):
