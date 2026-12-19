@@ -190,6 +190,61 @@ def test_translator_preserves_successful_repair():
     assert "failed for value" in repair_prompt[-1]["content"]
 
 
+@dataclass
+class NumericOutput:
+    value: float | None
+    nested: list[list[float | None]]
+
+
+@pytest.mark.parametrize("first", ['{"value":1e400,"nested":[]}', '{"value":null,"nested":[[0,-1e400]]}'])
+def test_translator_repairs_overflowing_numbers(first: str):
+    model = FixedResultModel([Success(first), Success('{"value":42,"nested":[[null]]}')])
+    translator = TypeChatJsonTranslator(model, TypeChatValidator(NumericOutput), NumericOutput)
+    assert asyncio.run(translator.translate("request")) == Success(NumericOutput(42, [[None]]))
+    initial, repair = model.prompts
+    assert isinstance(repair, list)
+    assert repair[:-2] == initial
+    assert repair[-2] == {"role": "assistant", "content": first}
+    assert repair[-1]["role"] == "user"
+    assert "finite" in repair[-1]["content"]
+
+
+def test_overflow_fails_before_validation_without_repair():
+    text = 'before {"value":1.7976931348623159e308} after'
+    translator, model = translator_for([Success(text)], RejectingValidator(Failure("validated")), repair=False)
+    result = asyncio.run(translator.translate("request"))
+    assert isinstance(result, Failure)
+    assert "finite" in result.message
+    assert result.response_text == text
+    assert not result.has_value
+    assert len(model.prompts) == 1
+
+
+def test_overflow_repair_preserves_the_previous_rejected_candidate():
+    second = '{"value":-1e400}'
+    translator, model = translator_for([Success('{"value":"bad"}'), Success(second)])
+    result = asyncio.run(translator.translate("request"))
+    assert isinstance(result, Failure)
+    assert result.value == {"value": "bad"}
+    assert result.response_text == second
+    assert "finite" in result.message
+    assert len(model.prompts) == 2
+
+
+def test_numeric_overflow_check_leaves_valid_json_unchanged():
+    @dataclass
+    class Output:
+        number: float
+        integer: int
+        label: str
+
+    text = '{"number":1.7976931348623158e308,"integer":%d,"label":"1e400"}' % (10**350)
+    model = FixedResultModel([Success(text)])
+    translator = TypeChatJsonTranslator(model, TypeChatValidator(Output), Output)
+    assert asyncio.run(translator.translate("request")) == Success(Output(1.7976931348623157e308, 10**350, "1e400"))
+    assert len(model.prompts) == 1
+
+
 def test_translator_returns_latest_rejected_candidate_after_one_repair():
     response_text = '{"value":"second"}'
     translator, model = translator_for([Success('{"value":"first"}'), Success(response_text)])
