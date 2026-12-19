@@ -89,8 +89,10 @@ describe("direct validator failure payloads", () => {
         );
         t.after(() => validator.close());
         const otherRealm: unknown = runInNewContext("new Number(Infinity)");
+        const tagged: unknown = runInNewContext('Object.assign(new Number(Infinity), { [Symbol.toStringTag]: "Reading" })');
         for (const value of [
-            Infinity, -Infinity, NaN, new Number(Infinity), new Number(-Infinity), new Number(NaN), otherRealm
+            Infinity, -Infinity, NaN, new Number(Infinity), new Number(-Infinity), new Number(NaN), otherRealm, tagged,
+            Object.assign(new Number(1), { [Symbol.toPrimitive]: () => Infinity })
         ]) {
             const input = { values: [[1, value]], label: "ok" };
             const result = validator.validate(input);
@@ -100,6 +102,20 @@ describe("direct validator failure payloads", () => {
         }
         const input = { values: [[Number.MAX_VALUE, null, new Number(7)]], label: "1e400" };
         assert.deepEqual(validator.validate(input), success(input));
+    });
+
+    it("does not coerce ordinary objects with a Number prototype or tag", t => {
+        const validator = createTypeScriptJsonValidator(
+            "export interface Reading { value: { count: number }; }", "Reading"
+        );
+        t.after(() => validator.close());
+        for (const value of [
+            Object.setPrototypeOf({ count: 1 }, Number.prototype),
+            { count: 2, [Symbol.toStringTag]: "Number" }
+        ]) {
+            const input = { value };
+            assert.deepEqual(validator.validate(input), success(input));
+        }
     });
 
     it("returns serialization failures with the original input for BigInt and cycles", t => {

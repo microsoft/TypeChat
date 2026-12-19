@@ -118,6 +118,24 @@ export interface TypeScriptJsonValidatorWithSchemaValidation<T extends object> e
     [typeChatSchemaValidation](): Result<void>;
 }
 
+function unboxNumber(value: object): number | object {
+    // Skip the throwing brand check for ordinary objects. A custom tag can hide or
+    // impersonate a Number, so use the intrinsic for all remaining candidates.
+    if (!(Symbol.toStringTag in value) && Object.prototype.toString.call(value) !== "[object Number]") {
+        return value;
+    }
+    let number: number;
+    try {
+        number = Number.prototype.valueOf.call(value);
+    }
+    catch (cause) {
+        if (cause instanceof TypeError) return value;
+        throw cause;
+    }
+    // Match JSON.stringify's ToNumber conversion exactly once, including custom coercion.
+    return Number.isFinite(number) ? +value : number;
+}
+
 export function createTypeScriptJsonValidatorWithCompiler<T extends object = object>(
     schema: string,
     typeName: string,
@@ -388,11 +406,8 @@ export function createTypeScriptJsonValidatorWithCompiler<T extends object = obj
         let json: string | undefined;
         try {
             json = JSON.stringify(jsonObject, (key, value: unknown) => {
-                // JSON.stringify unboxes numbers *after* the replacer. Also recognize wrappers
-                // from other realms without treating an object's custom toStringTag as a number.
-                if (value instanceof Number || (typeof value === "object" && value !== null &&
-                    !(Symbol.toStringTag in value) && Object.prototype.toString.call(value) === "[object Number]")) {
-                    value = Number(value);
+                if (typeof value === "object" && value !== null) {
+                    value = unboxNumber(value);
                 }
                 if (typeof value === "number" && !Number.isFinite(value)) {
                     throw new TypeError(`JSON number at property ${JSON.stringify(key)} must be finite.`);
