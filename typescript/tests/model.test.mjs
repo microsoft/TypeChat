@@ -710,6 +710,31 @@ describe("createOpenAILanguageModel (Responses API path)", () => {
         assert.equal(result.data, "The answer is 42.");
     });
 
+    test("joins text split over several output_text parts and messages", async () => {
+        setupFetch([makeJsonResponse({
+            output: [
+                { type: "reasoning", content: [] },
+                {
+                    type: "message",
+                    role: "assistant",
+                    content: [
+                        { type: "output_text", text: "Hello " },
+                        { type: "output_text", text: "world" },
+                    ],
+                },
+                {
+                    type: "message",
+                    role: "assistant",
+                    content: [{ type: "output_text", text: "!" }],
+                },
+            ],
+        })]);
+        const model = createOpenAILanguageModel("sk-test", "gpt-4", "https://api.openai.com/v1/responses");
+        const result = await model.complete("test");
+        assert.equal(result.success, true);
+        assert.equal(result.data, "Hello world!");
+    });
+
     test("returns error on unexpected response format", async () => {
         setupFetch([{
             ok: true,
