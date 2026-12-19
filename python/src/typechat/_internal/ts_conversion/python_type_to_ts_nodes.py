@@ -42,6 +42,7 @@ from typing_extensions import (
     is_typeddict,
 )
 
+from typechat._internal.ts_conversion.ts_node_to_string import ts_type_to_str
 from typechat._internal.ts_conversion.ts_type_nodes import (
     AnyTypeReferenceNode,
     ArrayTypeNode,
@@ -278,15 +279,42 @@ def _declared_names(py_type: type) -> collections.abc.KeysView[str]:
     return inspect.get_annotations(py_type, **_ANNOTATION_NAME_OPTIONS).keys()
 
 
-def _declaring_class(py_type: type, attr_name: str) -> type:
+def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
+    """
+    Map each dataclass field of `py_type` to the class that declares it, and whether
+    that class is also the first one in the MRO to annotate the name.
+
+    With multiple inheritance the two can differ: `@dataclass` takes every field of
+    the first base, including the ones that base only inherits, while the merged
+    annotations follow the MRO. A base's fields are inherited as the same objects,
+    so the class that declares the winning field is the one that annotates the name
+    and holds that object in its own field table. A subclass that is not decorated
+    reaches the table of its base through attribute lookup, but creates no field.
+
+    The names `py_type` annotates itself always belong to it, decorated or not: they
+    are the input types the author wrote for that class.
+    """
+    declared: list[tuple[type, collections.abc.KeysView[str]]] = []
     for base in py_type.__mro__:
         try:
-            own_annotations = _declared_names(base)
+            declared.append((base, _declared_names(base)))
         except Exception:
             continue
-        if attr_name in own_annotations:
-            return base
-    return py_type
+    result: dict[str, tuple[type, bool]] = {}
+    for attr_name, field in _dataclass_fields(py_type).items():
+        first: type | None = None
+        owner: type | None = None
+        for base, annotations in declared:
+            if attr_name not in annotations:
+                continue
+            if first is None:
+                first = base
+            if base is py_type or vars(base).get("__dataclass_fields__", {}).get(attr_name) is field:
+                owner = base
+                break
+        owner = owner or first or py_type
+        result[attr_name] = (owner, owner is (first or py_type))
+    return result
 
 
 def _is_computed(field: Field[Any]) -> bool:
@@ -350,10 +378,8 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
     return result
 
 
-def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object) -> Any:
+def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
     """Resolve quoted types inside `InitVar[...]`, which `get_type_hints` does not look into."""
-    owner = _declaring_class(py_type, attr_name)
-
     def holder() -> None: ...
 
     holder.__annotations__ = {"value": init_var_type}
@@ -369,6 +395,26 @@ def _resolve_init_var_type(py_type: type, attr_name: str, init_var_type: object)
     )["value"]
 
 
+def _flattened_union_members(type_node: TypeNode) -> list[TypeNode]:
+    if isinstance(type_node, UnionTypeNode):
+        return [nested for member in type_node.types for nested in _flattened_union_members(member)]
+    return [type_node]
+
+
+def _order_independent_type_text(type_node: TypeNode) -> str:
+    """Render `type_node` with flat, sorted unions, so `A | B` and `B | A` render alike."""
+    if isinstance(type_node, UnionTypeNode):
+        return " | ".join(sorted({_order_independent_type_text(member) for member in _flattened_union_members(type_node)}))
+    if isinstance(type_node, ArrayTypeNode):
+        return f"Array<{_order_independent_type_text(type_node.element_type)}>"
+    if isinstance(type_node, TupleTypeNode):
+        return f"[{', '.join(_order_independent_type_text(element) for element in type_node.element_types)}]"
+    if isinstance(type_node, TypeReferenceNode) and type_node.type_arguments:
+        type_arguments = ", ".join(_order_independent_type_text(argument) for argument in type_node.type_arguments)
+        return f"{ts_type_to_str(TypeReferenceNode(type_node.name))}<{type_arguments}>"
+    return ts_type_to_str(type_node)
+
+
 def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTranslationResult:
     # TODO: handle conflicting names
 
@@ -376,15 +422,32 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     undeclared_types: OrderedDict[object, object] = OrderedDict({root_py_type: root_py_type}) # just a set, really
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
+    cached_errors: set[str] = set()
     omit_context: str | None = None
     unspecialized_hints = cache(_input_type_hints)
+    field_owners = cache(_field_owners)
+
+    @cache
+    def winning_hints(py_type: type) -> dict[str, Any]:
+        """
+        The type hints of `py_type`, with each dataclass input typed by the class that
+        declares the winning field. Other classes are only resolved when they are needed.
+        """
+        hints = dict(unspecialized_hints(py_type))
+        for attr_name, (owner, is_first) in field_owners(py_type).items():
+            if not is_first and not _is_computed(_dataclass_fields(py_type)[attr_name]):
+                hints[attr_name] = unspecialized_hints(owner)[attr_name]
+        return hints
 
     @cache
     def init_var_type(py_type: type, attr_name: str) -> Any:
         try:
-            return _resolve_init_var_type(py_type, attr_name, unspecialized_hints(py_type)[attr_name].type)
+            owner = field_owners(py_type).get(attr_name, (py_type, True))[0]
+            return _resolve_init_var_type(owner, winning_hints(py_type)[attr_name].type)
         except NameError as exc:
-            errors.append(f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'.")
+            error = f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
+            errors.append(error)
+            cached_errors.add(error)
             return Any
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
@@ -632,6 +695,17 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         errors.append(f"'{py_type}' cannot be used as a type annotation.")
         return AnyTypeReferenceNode
 
+    def emitted_type_text(py_type: object) -> str:
+        """
+        The TypeScript type of a property declared with `py_type`, with union members
+        in a fixed order, and without reporting its errors twice. An error behind a
+        cached result is kept, since declaring the property will not report it again.
+        """
+        error_count = len(errors)
+        text = _order_independent_type_text(convert_to_type_node(py_type))
+        errors[error_count:] = [error for error in errors[error_count:] if error in cached_errors]
+        return text
+
     def declare_property(name: str, py_annotation: type | TypeAliasType, is_typeddict_attribute: bool, optionality_default: bool, fallback_comment: str = ""):
         """
         Declare a property for a given type.
@@ -732,7 +806,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     def member_hints(base: type) -> dict[str, Any]:
         cls = get_origin(base) or base
         if not is_typeddict(cls):
-            return unspecialized_hints(cls)
+            return winning_hints(cls)
         items = typed_dict_items(cls)
         type_arguments = _bind_type_arguments(cls, get_args(base))
         if not type_arguments:
@@ -745,6 +819,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             comment = py_type.__doc__ or ""
 
             type_params = [TypeParameterDeclarationNode(param.__name__) for param in input_parameters(py_type)] or None
+            # The merged annotations follow the MRO, but with multiple inheritance the
+            # winning dataclass field can come from a class later in it.
             annotated_members = member_hints(py_type)
             raw_but_filtered_bases = _interface_bases(py_type)
             base_attributes: dict[str, list[tuple[type, object]]] = {}
@@ -761,6 +837,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
             properties: list[PropertyDeclarationNode | IndexSignatureDeclarationNode] = []
             projected_fields: dict[str, None] = {}
+            projected_fields_by_base: list[dict[str, None]] = [{} for _ in raw_but_filtered_bases]
             if is_typeddict(py_type):
                 required_keys = cast(TypeOfTypedDict, py_type).__required_keys__
                 for attr_name, type_hint in annotated_members.items():
@@ -798,7 +875,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 except Exception:
                     own_annotations = annotated_members
 
+                owners = field_owners(py_type)
                 for attr_name, field in _dataclass_fields(py_type).items():
+                    owner = owners[attr_name][0]
                     base_properties = _base_interface_properties(base_type_hints, attr_name)
                     if _is_computed(field):
                         if base_properties:
@@ -827,10 +906,38 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             inheritance_error = f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented."
                         if inheritance_error is not None:
                             errors.append(inheritance_error)
-                        elif redeclared or len(base_properties) > 1:
+                        elif redeclared or len(base_properties) > 1 or any(
+                            # An undecorated base annotates the name again, but creates no field.
+                            field_owners(base).get(attr_name, (owner, True))[0] is not owner
+                            for base, _ in base_type_hints
+                        ):
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
                             projected_fields[attr_name] = None
+                    if not is_init_var and owner is not py_type:
+                        # A field this class only inherits keeps the type of the winning field.
+                        # With multiple inheritance, another base can declare the name with a
+                        # field of its own, whose type the winning one need not satisfy, so
+                        # that base's declaration is projected away unless the two agree.
+                        declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
+                        for index, (base, base_hints) in enumerate(base_type_hints):
+                            base_field = _dataclass_fields(base).get(attr_name)
+                            base_owner = field_owners(base).get(attr_name, (base, True))[0]
+                            base_hint = base_hints.get(attr_name)
+                            if (
+                                base_field is None
+                                or _is_computed(base_field)
+                                or (base_field is field and base_owner is owner)
+                                or base_hint is ClassVar
+                                or get_origin(base_hint) is ClassVar
+                            ):
+                                continue
+                            base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
+                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
+                            # Different annotations can emit the same property, such as `int` and `float`.
+                            if base_optional == optional and emitted_type_text(base_type) == emitted_type_text(declared_type):
+                                continue
+                            projected_fields_by_base[index][attr_name] = None
                     if is_init_var:
                         # An InitVar this class does not redeclare is left to the base interface,
                         # which already has it with the base's type arguments applied. When the
@@ -851,21 +958,26 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     # parameter, which is not a type parameter of the class being declared.
                     type_hint = _substitute_type_arguments(
                         type_hint,
-                        inherited_type_arguments.get(_declaring_class(py_type, attr_name), {}),
+                        inherited_type_arguments.get(owner, {}),
                     )
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
 
-            if projected_fields:
-                omit_context = "TypedDict" if is_typeddict(py_type) else "InitVar"
+            projected_by_base = [{**projected_fields, **projected} for projected in projected_fields_by_base]
+            if any(projected_by_base):
+                omit_context = "TypedDict" if is_typeddict(py_type) else "dataclass"
                 if any(parameter.name == "Omit" for parameter in type_params or []):
                     errors.append(
                         f"Cannot use the type parameter name 'Omit' in '{py_type.__name__}' when {omit_context} inheritance requires TypeScript's built-in Omit utility."
                     )
-                projected_keys = UnionTypeNode([LiteralTypeNode(name) for name in projected_fields])
                 bases = [
-                    TypeReferenceNode(IdentifierNode("Omit"), [base, projected_keys])
-                    for base in bases
+                    TypeReferenceNode(
+                        IdentifierNode("Omit"),
+                        [base, UnionTypeNode([LiteralTypeNode(name) for name in projected])],
+                    )
+                    if projected
+                    else base
+                    for base, projected in zip(bases, projected_by_base)
                 ]
 
             reserve_name(py_type)
