@@ -102,6 +102,15 @@ entry points, including repair exhaustion after a schema error and rejection
 before null stripping or application instance validation. Responses are mocked;
 this is a parser/repair regression suite, not a model-quality or token-cost benchmark.
 
+### Direct TypeScript validation
+
+When you call `validator.validate(value)` directly, the default TypeScript module
+generator rejects non-finite numbers (including nested `NaN` and infinities)
+instead of checking them as `null`. Serialization errors such as circular references
+and `bigint` values also produce a failed result with a diagnostic in `message` and
+the original input in `data`. That input may itself be impossible to serialize.
+Direct validation does not call a model or attempt repair.
+
 ### Model temperature
 
 The HTTP factories and configured-client adapter accept `temperature` in their
