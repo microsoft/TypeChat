@@ -5,75 +5,98 @@ name: TypeChat one-time review notification test
 
 on:
   push:
-    branches: [factory/notification-test]
+    branches: [factory/notification-app-test]
 
-permissions:
-  contents: read
-  pull-requests: write
+permissions: {}
 
 concurrency: factory-notification-test
 
 jobs:
   reviewer-notification:
-    if: github.repository == 'microsoft/TypeChat' && github.actor == 'robgruen' && github.event.created && github.run_attempt == '1'
+    if: >-
+      github.repository == 'microsoft/TypeChat' && github.repository_id == '655948482' &&
+      github.actor == 'robgruen' && github.actor_id == '25374553' &&
+      github.event.created && github.run_attempt == '1'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Open one test PR and request its owner's review
-        shell: bash
+      - name: Get a TypeChat-only App token for ref checks and PRs
+        id: app
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          app-id: ${{ vars.DEPENDABOT_APP_ID }}
+          private-key: ${{ secrets.DEPENDABOT_APP_PRIVATE_KEY }}
+          owner: microsoft
+          repositories: TypeChat
+          permission-contents: read
+          permission-pull-requests: write
+      - name: Open one test PR and verify one owner review request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          repo=microsoft/TypeChat
-          head=factory/notification-test
-          base=factory/pilot
-          base_sha=aabd7089d717234b34810400398e6c678cd4d5a5
-          path="repos/$repo"
+          APP_ID: ${{ vars.DEPENDABOT_APP_ID }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          retries: 0
+          script: |
+            const repo = { owner: "microsoft", repo: "TypeChat" };
+            const head = "factory/notification-app-test";
+            const base = "factory/pilot";
+            const baseSha = "aabd7089d717234b34810400398e6c678cd4d5a5";
+            const owner = { id: 25374553, login: "robgruen" };
+            const { apps, git, pulls, issues } = github.rest;
+            if (process.env.APP_ID !== "3299775" || process.env.APP_SLUG !== "typeagent-bot" ||
+                context.ref !== `refs/heads/${head}` || !/^[a-f0-9]{40}$/.test(context.sha)) {
+              throw new Error("Unexpected App or test push.");
+            }
+            const { data: scope } = await apps.listReposAccessibleToInstallation({ per_page: 2 });
+            if (scope.total_count !== 1 || scope.repositories.length !== 1 || scope.repositories[0].id !== 655948482) {
+              throw new Error("The App grant must be restricted to TypeChat.");
+            }
+            for (const branch of [head, "factory/notification-test"]) {
+              const { data } = await pulls.list({ ...repo, state: "all", head: `microsoft:${branch}`, per_page: 1 });
+              if (!Array.isArray(data) || data.length) throw new Error("Reconcile the previous test PR before proceeding.");
+            }
+            for (const [branch, sha] of [[head, context.sha], [base, baseSha]]) {
+              const { data } = await git.getRef({ ...repo, ref: `heads/${branch}` });
+              if (data.object.sha !== sha) throw new Error(`The ${branch} branch moved.`);
+            }
 
-          [[ "$GITHUB_REPOSITORY" == "$repo" && "$GITHUB_REF" == "refs/heads/$head" ]]
-          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
-          [[ "$(gh api "$path/git/ref/heads/$head" --jq .object.sha)" == "$GITHUB_SHA" ]]
-          [[ "$(gh api "$path/git/ref/heads/$base" --jq .object.sha)" == "$base_sha" ]]
-          existing="$(gh api --method GET "$path/pulls" -f state=all -f "head=microsoft:$head" --jq '.[].number')"
-          if [[ -n "$existing" ]]; then
-            echo "::error::This test branch already has a PR. No new PR or review request was sent."
-            exit 1
-          fi
+            const { data: { number } } = await pulls.create({
+              ...repo, head, base, draft: false, maintainer_can_modify: false,
+              title: "Test one GitHub review notification (do not merge)",
+              body: "One-time TypeChat factory pilot. Please check for a single GitHub review notification. " +
+                "No approval or merge is needed. This targets only `factory/pilot` and enables no schedule.",
+            });
+            if (!Number.isSafeInteger(number) || number < 1) throw new Error("PR creation is unconfirmed. Do not retry.");
+            const pull = { ...repo, pull_number: number };
+            const url = `https://github.com/microsoft/TypeChat/pull/${number}`;
+            core.notice(`Created test PR: ${url}`);
 
-          number="$(gh api --method POST "$path/pulls" -f "head=$head" -f "base=$base" -F draft=false \
-            -f 'title=Test the GitHub review notification (do not merge)' \
-            -f 'body=One-time notification test for the TypeChat factory pilot. Please verify you received a GitHub review request, then approve this PR to confirm the reviewer path. This targets only factory/pilot. Do not merge; no schedule or production notification is enabled.' \
-            --jq .number)"
-          [[ "$number" =~ ^[1-9][0-9]*$ ]]
-          echo "Created test PR: https://github.com/$repo/pull/$number"
+            async function ownerRequested() {
+              const { data: pr } = await pulls.get(pull);
+              if (pr.number !== number || pr.state !== "open" || pr.draft !== false || pr.user.id !== 274150370 ||
+                  pr.user.login !== "typeagent-bot[bot]" || pr.head.repo.id !== 655948482 || pr.base.repo.id !== 655948482 ||
+                  pr.head.ref !== head || pr.head.sha !== context.sha || pr.base.ref !== base || pr.base.sha !== baseSha ||
+                  !Array.isArray(pr.requested_reviewers) || pr.requested_reviewers.some(user =>
+                    !Number.isSafeInteger(user?.id) || !user.login || (user.id === owner.id) !== (user.login === owner.login))) {
+                throw new Error("Cannot verify the App PR, its commits, or its reviewers. Do not retry.");
+              }
+              return pr.requested_reviewers.some(user => user.id === owner.id);
+            }
 
-          pr_path="$path/pulls/$number"
-          verify_pr() {
-            local actual expected
-            actual="$(gh api "$pr_path" --jq '[.state, .draft, .user.login, .head.ref, .head.sha, .base.ref, .base.sha] | @tsv')"
-            printf -v expected 'open\tfalse\tgithub-actions[bot]\t%s\t%s\t%s\t%s' "$head" "$GITHUB_SHA" "$base" "$base_sha"
-            if [[ "$actual" != "$expected" ]]; then
-              echo "::error::The test PR no longer has the expected author, branches, and commits."
-              return 1
-            fi
-          }
-          owner_requested() {
-            gh api "$pr_path/requested_reviewers" \
-              --jq '.users | if type == "array" then any(.[]; .login == "robgruen") else error("Missing requested reviewers") end'
-          }
-
-          verify_pr
-          requested="$(owner_requested)"
-          case "$requested" in
-            true) echo "The owner already has an open review request; no additional request was sent." ;;
-            false) gh api --method POST "$pr_path/requested_reviewers" -f 'reviewers[]=robgruen' --silent ;;
-            *) echo "::error::Open review requests could not be verified."; exit 1 ;;
-          esac
-
-          verify_pr
-          if [[ "$(owner_requested)" != "true" ]]; then
-            echo "::error::The owner's review request could not be confirmed. Do not rerun without reconciliation."
-            exit 1
-          fi
-          echo "Confirmed: robgruen is requested for review on https://github.com/$repo/pull/$number"
+            // Allow GitHub to route CODEOWNERS first. Never replace a removed or completed request.
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            const { data: events } = await issues.listEventsForTimeline({ ...repo, issue_number: number, per_page: 100 });
+            if (await ownerRequested()) {
+              core.info("GitHub already requested the owner. No additional request sent.");
+            } else {
+              if (!Array.isArray(events) || events.length >= 100 ||
+                  events.some(event => event.requested_reviewer?.id === owner.id ||
+                    (event.event === "reviewed" && event.user?.id === owner.id))) {
+                throw new Error("Review history is incomplete or the owner already participated. Do not retry.");
+              }
+              await pulls.requestReviewers({ ...pull, reviewers: [owner.login] });
+            }
+            if (!await ownerRequested()) throw new Error("Review request unconfirmed. Reconcile before any further attempt.");
+            core.notice(`Confirmed owner review request: ${url}`);

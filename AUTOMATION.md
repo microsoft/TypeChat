@@ -127,6 +127,15 @@ reconciled before another attempt. The dry run uses simulated receipts only:
 durable receipt storage, real notification delivery, and recurring schedules
 have not been enabled or qualified.
 
+The separate [one-time notification test](./.github/workflows/factory-notification-test.yml)
+can open one non-draft PR against the pinned `factory/pilot` commit when the
+owner creates `factory/notification-app-test`. It uses the existing
+`typeagent-bot` App with TypeChat-only read access to refs and write access to
+PRs. It checks for an automatic code-owner request before requesting review.
+Reruns and later pushes cannot send another request. If delivery is uncertain,
+check the PR timeline and the owner's GitHub inbox; do not retry or merge the
+test PR. This does not enable scheduled notifications.
+
 ## Human-guided first
 
 The agent-assisted workflow requires human authorization for public responses.
