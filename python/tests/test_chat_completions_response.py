@@ -54,7 +54,11 @@ def _completion(content: object) -> object:
     return {"choices": [{"message": {"role": "assistant", "content": content}}]}
 
 
-@pytest.mark.parametrize("raw", [b"not JSON: private-marker", b"\xff", b'{"choices":'])
+@pytest.mark.parametrize(
+    "raw",
+    [b"not JSON: private-marker", b"\xff", b'{"choices":', b'{"choices":' + b"[" * 32768],
+    ids=["text", "invalid-utf8", "truncated", "deeply-nested"],
+)
 def test_invalid_json_is_a_failure_without_a_retry(raw: bytes, mock_client: MockClient):
     requests = _serve(mock_client, httpx.Response(200, content=raw))
     result = asyncio.run(_model().complete("hi"))

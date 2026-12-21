@@ -331,7 +331,8 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
     # A malformed success response is not transient, so it is reported instead of retried.
     try:
         response_body: object = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
+        # Deeply nested input can exhaust the decoder's recursion limit instead of raising ValueError.
         return Failure("REST API returned malformed JSON.")
     choices = _response_field(response_body, "choices")
     if not isinstance(choices, list) or not choices:
