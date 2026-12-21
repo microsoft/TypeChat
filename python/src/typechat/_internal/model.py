@@ -327,8 +327,24 @@ class _ResponseTooLargeError(Exception):
     def __init__(self, max_bytes: int):
         super().__init__(f"REST API response exceeded the maximum allowed size of {max_bytes} bytes")
 
-class _HttpResponseMessage(TypedDict):
-    content: object
+def _chat_completion_result(raw: bytes) -> Result[str]:
+    # A malformed success response is not transient, so it is reported instead of retried.
+    try:
+        response_body: object = json.loads(raw)
+    except ValueError:
+        return Failure("REST API returned malformed JSON.")
+    choices = _response_field(response_body, "choices")
+    if not isinstance(choices, list) or not choices:
+        return Failure("REST API completion returned no choices.")
+    message = _response_field(cast(list[object], choices)[0], "message")
+    if not isinstance(message, dict) or "content" not in message:
+        return Failure("REST API completion returned a missing or malformed message.")
+    content = cast(dict[str, object], message)["content"]
+    if content is None:
+        return Success("")
+    if not isinstance(content, str):
+        return Failure("REST API completion returned non-text content.")
+    return Success(content)
 
 class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
     url: str
@@ -428,16 +444,7 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                             except ValueError:
                                 return Failure("Responses API returned malformed JSON.")
                             return _responses_completion_result(response_body)
-                        json_result = cast(
-                            dict[Literal["choices"], list[dict[Literal["message"], _HttpResponseMessage]]],
-                            json.loads(raw)
-                        )
-                        content = json_result["choices"][0]["message"]["content"]
-                        if content is None:
-                            return Success("")
-                        if not isinstance(content, str):
-                            return Failure("REST API completion returned non-text content.")
-                        return Success(content)
+                        return _chat_completion_result(raw)
 
                     if response.status_code not in _TRANSIENT_ERROR_CODES or retry_count >= self.max_retry_attempts:
                         if self._use_responses_api:
