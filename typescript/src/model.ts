@@ -442,14 +442,31 @@ function completionResult(json: unknown, responsesApi: boolean, metadata: TypeCh
         // Partial output (for example, cut off by max_output_tokens) is not a completed response,
         // so it is reported instead of being parsed and sent for repair.
         const status = record(json)?.status;
-        const details = record(record(json)?.incomplete_details);
-        if ((status != null && status !== "completed") || details) {
-            const reason = typeof details?.reason === "string" ? details.reason : typeof status === "string" ? status : "unknown";
+        // Any non-null incomplete_details marks the reply as incomplete, even when it is malformed.
+        const details = record(json)?.incomplete_details;
+        if ((status != null && status !== "completed") || details != null) {
+            const detailsReason = record(details)?.reason;
+            const reason = typeof detailsReason === "string" ? detailsReason : typeof status === "string" ? status : "unknown";
+            const partialText = responsesOutputText(record(json)?.output);
             return error(`REST API response was not completed: ${reason}`,
-                typeof content === "string" ? { responseText: content } : undefined);
+                partialText !== undefined ? { responseText: partialText } : undefined);
         }
     }
     return typeof content === "string" ? success(content) : error(`REST API unexpected response format: ${JSON.stringify(json)}`);
+}
+
+/** Joins every output_text fragment of every output message, in order, or returns undefined if there is none. */
+function responsesOutputText(output: unknown): string | undefined {
+    const fragments: string[] = [];
+    for (const item of Array.isArray(output) ? output : []) {
+        const message = record(item);
+        if (message?.type !== "message" || !Array.isArray(message.content)) continue;
+        for (const part of message.content) {
+            const value = record(part);
+            if (value?.type === "output_text" && typeof value.text === "string") fragments.push(value.text);
+        }
+    }
+    return fragments.length ? fragments.join("") : undefined;
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {

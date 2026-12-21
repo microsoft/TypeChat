@@ -127,3 +127,66 @@ test("Chat Completions: a status field does not change the result", async t => {
     assert.ok(result.success);
     assert.equal(result.data, complete);
 });
+
+// A malformed incomplete_details value still marks the reply as incomplete.
+for (const details of ["max_output_tokens", ["max_output_tokens"], 0, false] as const) {
+    const label = JSON.stringify(details);
+
+    test(`HTTP Responses: incomplete_details ${label} without a status sends no repair request`, async t => {
+        const { model, fetch } = httpModel(t, [responseBody(partial, { incomplete_details: details }), responseBody(complete)]);
+        const result = await createJsonTranslator(model, validator).translate("request");
+        assert.ok(!result.success);
+        assert.equal(result.message, "REST API response was not completed: unknown");
+        assert.equal(result.responseText, partial);
+        assert.equal(fetch.mock.callCount(), 1);
+    });
+
+    test(`client Responses: incomplete_details ${label} without a status sends no repair request`, async () => {
+        const { model, requests } = clientModel([responseBody(partial, { incomplete_details: details }), responseBody(complete)]);
+        const result = await createJsonTranslator(model as TypeChatLanguageModel, validator).translate("request");
+        assert.ok(!result.success);
+        assert.equal(result.message, "REST API response was not completed: unknown");
+        assert.equal(requests.length, 1);
+    });
+}
+
+// The partial text of an incomplete reply keeps every output_text fragment, in order.
+const splitAcrossParts = {
+    ...truncated,
+    output: [{ type: "message", role: "assistant", content: [
+        { type: "output_text", text: '{"name":' },
+        { type: "output_text", text: '"Al' }
+    ] }]
+};
+const splitAcrossMessages = {
+    ...truncated,
+    output: [
+        { type: "reasoning", summary: [] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: '{"name":' }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: '"Al' }] }
+    ]
+};
+
+for (const [name, body] of [["parts", splitAcrossParts], ["messages", splitAcrossMessages]] as const) {
+    test(`HTTP Responses: incomplete output keeps text split across ${name}`, async t => {
+        const { model } = httpModel(t, [body]);
+        const result = await model.complete("request");
+        assert.ok(!result.success);
+        assert.equal(result.message, "REST API response was not completed: max_output_tokens");
+        assert.equal(result.responseText, '{"name":"Al');
+    });
+
+    test(`client Responses: incomplete output keeps text split across ${name}`, async () => {
+        const { model } = clientModel([body]);
+        const result = await model.complete("request");
+        assert.ok(!result.success);
+        assert.equal(result.responseText, '{"name":"Al');
+    });
+}
+
+test("HTTP Responses: completed replies with null incomplete_details are unchanged", async t => {
+    const { model } = httpModel(t, [responseBody(complete, { incomplete_details: null })]);
+    const result = await model.complete("request");
+    assert.ok(result.success);
+    assert.equal(result.data, complete);
+});
