@@ -190,8 +190,8 @@ The adapter exposes only `complete`, retaining the supplied client's endpoint, A
 authentication, retry/timeout settings, and ownership. It does not configure or close the
 client or add another network-control layer. Configure proxies, timeouts, retries, and
 response-size safeguards on that client, not on the adapter. Client exceptions and
-cancellation propagate unchanged; missing/malformed output and filtered/refused content
-return TypeChat errors.
+cancellation propagate unchanged; missing/malformed output, filtered/refused content, and
+Responses output that is not completed return TypeChat errors.
 
 String prompts and text/image user messages are supported. Bare strings in content arrays
 become text parts; images retain URLs/data URLs and detail levels. In Responses mode, tagged
