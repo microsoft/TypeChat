@@ -277,7 +277,8 @@ HTTP models retain three retries, a one-second retry pause, a ten-second timeout
 and a 100 MiB response limit by default, including incremental response-size
 checks. These controls remain configurable. Token providers run afresh on each
 attempt; cancellation propagates. HTTP failures do not expose raw provider
-payloads, and malformed Responses output does not cause a retry.
+payloads, and malformed Responses or Chat Completions output does not cause a
+retry.
 
 Automatic Responses-to-Chat fallback is deferred: there is no switch, URL
 inference, capability cache, or extra fallback request. Keep using default Chat
