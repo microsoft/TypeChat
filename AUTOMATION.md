@@ -80,6 +80,7 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | 2026-11-02 | Acceptance and build acknowledgments | Merged through [#510](https://github.com/microsoft/TypeChat/pull/510). A thumbs-up on the [#75 acceptance command](https://github.com/microsoft/TypeChat/issues/75#issuecomment-6592727753) confirmed recorded acceptance; a rocket on the [build command](https://github.com/microsoft/TypeChat/issues/75#issuecomment-6592903964) acknowledged startup, not success. Discussion acknowledgment remains unverified live. |
 | 2026-11-03 | [Successful App publication and human review](#successful-app-publication-and-human-review) | [Run 41559378978](https://github.com/microsoft/TypeChat/actions/runs/41559378978) created [#513](https://github.com/microsoft/TypeChat/pull/513). Normal CI and Copilot reviews ran, human follow-up fixes were verified, and the owner approved and merged the PR. Original automated evidence remains bound to its original commit; activation is again unset. |
 | Prepared, not live-verified | [Public proposal rounds](#public-proposal-rounds-prepared) | Owner-triggered Issue proposals, visible-version acceptance/build commands, and preserved legacy review mode. Requires review, merge, and controlled owner-commanded live verification. |
+| Prepared, default-off | [Event-driven issue triage](#event-driven-issue-triage) | One advisory Actions summary per changed issue. Requires default-branch installation and separate activation. Not live-verified. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -473,14 +474,15 @@ its model setting does not configure GitHub Copilot PR reviews.
 
 Changes to the workflow are checked by compiling its Markdown source with
 gh-aw **v0.93.5**. Maintainers should regenerate and commit the
-[compiled assessment](./.github/workflows/backlog-assessment.lock.yml) and
-[compiled discussion drafter](./.github/workflows/discussion-draft.lock.yml), plus
+[compiled assessment](./.github/workflows/backlog-assessment.lock.yml),
+[compiled discussion drafter](./.github/workflows/discussion-draft.lock.yml),
+[compiled issue triage](./.github/workflows/issue-triage.lock.yml), and
 the [compiled implementation pilot](./.github/workflows/issue-implementation.lock.yml), with
 [compiler action pins](./.github/aw/actions-lock.json) together, rather than
 edit the generated workflow directly:
 
 ```shell
-gh aw compile backlog-assessment discussion-draft issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
+gh aw compile backlog-assessment discussion-draft issue-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
 ```
 
 The action reference above pins the v0.93.5 runtime. Keep the compiler pin file
@@ -500,6 +502,43 @@ The assessment itself remains report-only and does not change existing
 maintenance and deployment workflows. The separate
 [Copilot review rule](#github-copilot-pr-reviews) is enabled. Changes to stricter
 human-review enforcement remain a separate owner decision.
+
+## Event-driven issue triage
+
+**Prepared for owner review, off by default, not live-verified.** The
+[triage workflow](./.github/workflows/issue-triage.md) assesses one issue, not
+the backlog. Once the compiled workflow is on the default branch and the owner
+authorizes spending, set the repository Actions variable
+`TYPECHAT_ISSUE_TRIAGE_ENABLED=true`. Remove it or set it to `false` to stop
+new assessments. Enabling it does not replay old events.
+
+- Opening, editing or reopening an issue, or creating, editing or deleting an
+  issue comment, triggers a fresh assessment. No label or slash command is
+  required. There is no daily poll. The manual backlog assessment remains
+  available for an initial inventory or missed activity.
+- Only human activity on open, unlocked issues is eligible. PR comments, bot
+  events and owner comments starting with `/typechat ` do not start triage.
+  A newer eligible event supersedes work on the same issue, not other issues
+  or the separate command workflows.
+- The agent uses the [shared read-only controls](./.github/workflows/shared/read-only-analysis.md)
+  to interpret the conversation, pinned project goals, possible duplicates,
+  related contributions and blockers. The **TypeChat issue triage** run summary
+  suggests who acts next and why. Inspect the links and limitations before
+  acting. A report is not a reply, label, assignment, acceptance or build.
+- Trusted code checks the issue and policy before inference and again before
+  rendering. It withholds a stale report, incomplete agent result, invalid
+  reference or report that did not pass detection for this exact run attempt.
+  Candidate and scan artifacts are intermediate data, not verified advice.
+  They request one-day retention. Summaries, logs and artifacts follow the
+  repository's visibility; use [private reporting](./SECURITY.md) for sensitive
+  issues.
+
+Community activity can consume organization-billed inference once enabled.
+The main agent has 15 minutes, 60 turns and 50 AI credits per run; detection
+has a separate 25-credit budget. The 250-credit daily workflow guardrail is
+checked at activation, not a guaranteed billing ceiling. No repository write
+permission or App credentials are needed. Verify the first approved event and
+record the run here before claiming live operation.
 
 ## Second pilot: owner-approved discussion drafts
 
@@ -658,8 +697,9 @@ The default development flow is on the Issue's public comment thread:
 ```
 
 Only a new command from the configured human owner triggers a round. Anyone may
-discuss; comments, votes, or apparent consensus do not trigger inference, accept
-work, authorize coding, or change project direction. Ordinary Issue/Discussion
+discuss; comments, votes, or apparent consensus do not trigger proposal inference,
+accept work, authorize coding, or change project direction. The separate
+[issue triage](#event-driven-issue-triage) report cannot start a round. Ordinary Issue/Discussion
 conversation uses `/typechat reply`. Development proposals and builds are
 Issue-only; a GitHub Discussion does not silently become a build target.
 

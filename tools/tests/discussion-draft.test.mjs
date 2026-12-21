@@ -2379,6 +2379,74 @@ for (const [kind, mode] of [
     });
 }
 
+test("issue triage summarizes only the current, scanned report without posting to the issue", async t => {
+    const { state, github, event } = setup();
+    const { context, env } = event("triage", "There is an existing implementation to review.");
+    context.ref = env.GITHUB_REF;
+    state.revisions.set("main", state.revisions.get(SHA));
+    github.rest.issues.get = async ({ issue_number }) => ({
+        data: { number: issue_number, html_url: `${REPO_URL}/pull/${issue_number}`, pull_request: {} },
+    });
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-triage-"));
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+    const detection = path.join(temp, "detection");
+    Object.assign(env, {
+        RUNNER_TEMP: temp, GITHUB_WORKSPACE: fileURLToPath(new URL("../../", import.meta.url)),
+        TYPECHAT_DETECTION_DIRECTORY: detection, TYPECHAT_OUTPUT_TYPES: "noop",
+    });
+    const workflow = parse(fs.readFileSync(new URL("../../.github/workflows/issue-triage.lock.yml", import.meta.url), "utf8"));
+    const { prepare, detection: scanner, report } = workflow.jobs;
+    const outputs = {};
+    const summaries = [];
+    const core = {
+        setOutput(key, value) { outputs[key] = value; },
+        summary: { addRaw(text) { return { async write() { summaries.push(text); } }; } },
+    };
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const execute = step => new AsyncFunction("require", "github", "context", "core", "process", step.with.script)(
+        createRequire(import.meta.url), github, context, core, { env });
+    await execute(prepare.steps.find(step => step.id === "capture"));
+    env.TYPECHAT_SNAPSHOT = outputs.snapshot;
+    const candidate = {
+        issue: 75, summary: "Usage data for @someone.", scope: "in_scope", scopeReason: "G3: composable metadata.",
+        nextActor: "maintainer", reason: "An existing PR needs review.", nextStep: "Check the contribution.",
+        possibleDuplicates: [], pullRequests: [513], limitations: ["Tests not checked."],
+    };
+    const directory = path.join(temp, "typechat-issue-triage");
+    const stage = () => execute(scanner.steps.find(step => step.id === "stage"));
+    const file = path.join(directory, "issue-triage.json");
+    writeJson(directory, "issue-triage.json", { ...candidate, issue: 1 });
+    await assert.rejects(stage, /Invalid issue/);
+    fs.writeFileSync(file, JSON.stringify({ ...candidate, scope: "needs_owner_decision" }));
+    await assert.rejects(stage, /Scope decisions belong to the owner/);
+    fs.writeFileSync(file, JSON.stringify(candidate));
+    await stage();
+    const input = readJson(detection, "agent_output.json", 32768);
+    assert.deepEqual(JSON.parse(input.items[0].content), candidate);
+    env.TYPECHAT_REPORT_HASH = outputs.hash;
+    env.TYPECHAT_SCAN_OUTCOME = "success";
+    await execute(scanner.steps.find(step => step.env?.TYPECHAT_REPORT_HASH));
+    const show = () => execute(report.steps.find(step => step.env?.TYPECHAT_SNAPSHOT));
+    await show();
+    assert.equal(summaries.length, 1);
+    assert.ok(summaries[0].includes(`[#75](${state.target.url})`));
+    assert.ok(summaries[0].includes(`/${SHA}/GOALS.md`));
+    assert.ok(summaries[0].includes("Next: Maintainer") && summaries[0].includes("Partial assessment"));
+    assert.ok(summaries[0].includes(`${REPO_URL}/pull/513`) && summaries[0].includes("\\@someone"));
+    env.TYPECHAT_OUTPUT_TYPES = "report_incomplete";
+    await assert.rejects(show, /Incomplete/);
+    env.TYPECHAT_OUTPUT_TYPES = "noop";
+    state.thread.comments.push(state.comment("new", "More context", "contributor"));
+    await assert.rejects(show, /stale/);
+    state.thread.comments.pop();
+    state.revisions.set("main", { policy, fingerprints: { ...state.fingerprints, "GOALS.md": OTHER_SHA } });
+    await assert.rejects(show, /stale/);
+    fs.appendFileSync(file, " ");
+    await assert.rejects(show, /differs from the threat-scanned artifact/);
+    assert.equal(summaries.length, 1);
+    assert.deepEqual(state.posts, []);
+});
+
 test("a file-only candidate and its acceptance proposal are included in detection and bound to the exact scanned bytes", t => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-file-only-scan-"));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));

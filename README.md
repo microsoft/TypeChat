@@ -72,6 +72,11 @@ proposals progress from discussion to accepted, reviewed changes with less
 manual coordination. Read about the [automation experiment](./AUTOMATION.md)
 and how to participate.
 
+The optional [issue triage pilot](./AUTOMATION.md#event-driven-issue-triage)
+is prepared but off by default. When enabled, issue and comment changes can
+produce a read-only AI assessment in GitHub Actions. It does not post a reply,
+label or close the issue, or authorize work.
+
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)
 completed successfully after the control hardening merged through

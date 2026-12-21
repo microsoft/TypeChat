@@ -50,7 +50,7 @@ such as **P2** are visible in the Issue; you do not look up artifact IDs or hash
 3. **Discuss and iterate publicly.** Anyone can comment. After feedback, post
    `/typechat propose` again for a new numbered proposal explaining what changed.
    Earlier versions stay in the thread. Community comments do not automatically
-   trigger model runs or establish agreement. Policy conflicts or incomplete
+   start proposals or establish agreement. Policy conflicts or incomplete
    evidence are reported, not silently treated as resolved.
 4. **Accept a specific ready version.** Review its exact public terms and post,
    for example, `/typechat accept P2`. Use the version actually shown on your
@@ -88,6 +88,7 @@ preview; prefer a fresh public proposal for development.
 
 | I want to... | My next action | What I get |
 | --- | --- | --- |
+| See who needs to act on a changed issue | After [separate activation](./AUTOMATION.md#event-driven-issue-triage), open **Actions > TypeChat issue triage** and select the latest run for the issue. | A checked advisory summary, not a public reply. Off by default; no backfill. |
 | Decide what to tackle | [Run a backlog assessment](#refresh-the-backlog-live). | An advisory report, not acceptance. Artifacts follow public repository visibility. |
 | Have the agent answer an issue or Discussion | [Request one direct reply](#reply-directly); the Issue path is live-verified. | One checked conversational response, without accepting work. |
 | Have the agent recommend an implementation | Post `/typechat propose` on the Issue, then discuss its public version and repeat as needed. | A concrete recommendation, not agreed or accepted work. |
