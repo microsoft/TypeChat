@@ -438,6 +438,17 @@ function completionResult(json: unknown, responsesApi: boolean, metadata: TypeCh
         return error("REST API response was filtered or refused.",
             typeof content === "string" ? { responseText: content } : undefined);
     }
+    if (responsesApi) {
+        // Partial output (for example, cut off by max_output_tokens) is not a completed response,
+        // so it is reported instead of being parsed and sent for repair.
+        const status = record(json)?.status;
+        const details = record(record(json)?.incomplete_details);
+        if ((status != null && status !== "completed") || details) {
+            const reason = typeof details?.reason === "string" ? details.reason : typeof status === "string" ? status : "unknown";
+            return error(`REST API response was not completed: ${reason}`,
+                typeof content === "string" ? { responseText: content } : undefined);
+        }
+    }
     return typeof content === "string" ? success(content) : error(`REST API unexpected response format: ${JSON.stringify(json)}`);
 }
 

@@ -27,6 +27,9 @@ output remains failure, even if it contains valid-looking JSON. An otherwise suc
 response that is filtered or refused returns a concise error rather than putting the complete
 provider body or refusal text in the error message. Filtering details remain in metadata, and
 available text remains in `responseText`.
+A Responses API response whose `status` is present and not `completed`, or that has
+`incomplete_details` (for example, output cut off by `max_output_tokens`), is also a failure and is
+not sent for repair. Its reported usage remains in metadata and any partial text in `responseText`.
 
 Models adapted by `createOpenAILanguageModelFromClient` use the same reported-usage and
 filtering parser for Chat Completions and Responses output. Their records cover resolved
