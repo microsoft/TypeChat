@@ -35,8 +35,12 @@ export function createZodJsonValidator<T extends Record<string, z.ZodType>, K ex
 // every case label in switch statements is a legitimate Zod type kind.
 type ZodTypeKind = z.core.$ZodTypeDef["type"];
 
+function getTypeDef(type: z.core.$ZodType) {
+    return (type as z.core.$ZodTypes)._zod.def;
+}
+
 function getTypeKind(type: z.ZodType): ZodTypeKind {
-    return (type._zod.def as z.core.$ZodTypeDef).type;
+    return getTypeDef(type).type;
 }
 
 function getTypeIdentity(type: z.ZodType): object {
@@ -51,22 +55,48 @@ function getTypeIdentity(type: z.ZodType): object {
     return type;
 }
 
-// Whether the emitted type includes null or undefined.
-function acceptsNullish(type: z.ZodType): boolean {
-    switch (getTypeKind(type)) {
+function isKeyLiteral(value: z.core.util.Literal): boolean {
+    return typeof value === "string" || typeof value === "number";
+}
+
+// Inspect the input of a pipe without running its transform. Only a "mixed"
+// input needs narrowing; an "empty" input can't supply any JSON property names.
+function getRecordKeyKind(type: z.core.$ZodType): "key" | "empty" | "mixed" {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "string":
+        case "number":
+        case "enum":
+            return "key";
         case "null":
         case "undefined":
+        case "never":
+        case "void":
+            return "empty";
         case "nullable":
         case "optional":
-            return true;
+            return getRecordKeyKind(def.innerType) === "empty" ? "empty" : "mixed";
         case "literal":
-            return (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values.includes(null);
-        case "union":
-            return ((type._zod.def as z.core.$ZodUnionDef).options as readonly z.ZodType[]).some(acceptsNullish);
+            if (!def.values.some(isKeyLiteral)) return "empty";
+            return def.values.every(isKeyLiteral) ? "key" : "mixed";
+        case "union": {
+            const kinds = def.options.map(getRecordKeyKind);
+            if (kinds.every(kind => kind === "empty")) return "empty";
+            return kinds.every(kind => kind === "key") ? "key" : "mixed";
+        }
+        case "intersection": {
+            const left = getRecordKeyKind(def.left);
+            const right = getRecordKeyKind(def.right);
+            if (left === "empty" || right === "empty") return "empty";
+            return left === "key" || right === "key" ? "key" : "mixed";
+        }
         case "pipe":
-            return acceptsNullish((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+            return getRecordKeyKind(def.in);
+        case "readonly":
+        case "default":
+            return getRecordKeyKind(def.innerType);
     }
-    return false;
+    return "mixed";
 }
 
 const enum TypePrecedence {
@@ -118,8 +148,6 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
-    // Record keys must be property keys, so a nullable or optional key is emitted without its null or undefined.
-    let inRecordKey = false;
     for (const [name, type] of entries) {
         if (result) {
             appendNewLine();
@@ -161,8 +189,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
-            // `& {}` drops null and undefined like NonNullable, which a schema entry could shadow.
-            append(inRecordKey && acceptsNullish(type) ? `${name} & {}` : name);
+            append(name);
             return;
         }
         if (expandingTypes.has(identity)) {
@@ -207,10 +234,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendObjectType(type);
             case "union": { // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3); both have an `options` array
                 const unionDef = type._zod.def as z.core.$ZodDiscriminatedUnionDef | z.core.$ZodUnionDef;
-                let options = unionDef.options as readonly z.ZodType[];
-                if (inRecordKey) options = options.filter(option => !["null", "undefined"].includes(getTypeKind(option)));
-                if (!options.length) return append("never");
-                return appendUnionOrIntersectionTypes(options, TypePrecedence.Union);
+                return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union);
             }
             case "intersection": {
                 const intersectionDef = type._zod.def as z.core.$ZodIntersectionDef;
@@ -227,10 +251,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "enum":
                 return append(Object.values((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | "));
             case "optional":
-                if (inRecordKey) return appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType);
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
             case "nullable":
-                if (inRecordKey) return appendType((type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType);
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
             case "readonly":
                 return appendReadonlyType(type);
@@ -326,17 +348,47 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("]");
     }
 
+    function appendRecordKey(type: z.ZodType, kind = getRecordKeyKind(type)): void {
+        if (kind === "key") return appendType(type);
+        if (!namedTypes.has(getTypeIdentity(type))) {
+            const def = getTypeDef(type);
+            switch (def.type) {
+                case "pipe":
+                    return appendRecordKey(def.in as z.ZodType);
+                case "optional":
+                case "nullable":
+                case "readonly":
+                case "default":
+                    return appendRecordKey(def.innerType as z.ZodType);
+                case "literal":
+                    return append(def.values.filter(isKeyLiteral).map(v => JSON.stringify(v)).join(" | "));
+                case "union": {
+                    let first = true;
+                    for (const option of def.options) {
+                        const optionKind = getRecordKeyKind(option);
+                        if (optionKind === "empty") continue;
+                        if (!first) append(" | ");
+                        appendRecordKey(option as z.ZodType, optionKind);
+                        first = false;
+                    }
+                    return;
+                }
+            }
+        }
+        // Narrow the whole key expression. A schema declaration can shadow PropertyKey.
+        appendType(type, TypePrecedence.Intersection);
+        append(" & (string | number | symbol)");
+    }
+
     function appendRecordType(recordType: z.ZodType) {
+        const { keyType, valueType } = recordType._zod.def as z.core.$ZodRecordDef;
+        const kind = getRecordKeyKind(keyType);
+        // Record<never, V> would also allow objects with arbitrary properties.
+        if (kind === "empty") return append("Record<string, never>");
         append("Record<");
-        inRecordKey = true;
-        try {
-            appendType((recordType._zod.def as z.core.$ZodRecordDef).keyType as z.ZodType);
-        }
-        finally {
-            inRecordKey = false;
-        }
+        appendRecordKey(keyType as z.ZodType, kind);
         append(", ");
-        appendType((recordType._zod.def as z.core.$ZodRecordDef).valueType as z.ZodType);
+        appendType(valueType as z.ZodType);
         append(">");
     }
 

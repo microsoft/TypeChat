@@ -538,7 +538,7 @@ describe("getZodSchemaAsTypeScript", () => {
             const Key = z.string().nullable().transform(key => key ?? "unknown");
             const output = schemasOf({ Key, T: z.record(Key, z.number()) });
             assert.match(output, /type Key = string \| null;/);
-            assert.match(output, /type T = Record<Key & \{\}, number>;/);
+            assert.match(output, /type T = Record<Key & \(string \| number \| symbol\), number>;/);
         });
 
         it("keeps a named record key that can't be null as it is", () => {
@@ -551,9 +551,53 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<string, number>;/);
         });
 
-        it("emits never for a record key that is only null", () => {
+        it("removes null from literal keys but not from the same literal in value position", () => {
+            const literal = z.literal(["a", null]);
+            const key = literal.nullable().transform(k => k ?? "a");
+            const T = z.record(key, literal);
+            assert.ok(T.safeParse({ a: null }).success);
+            assert.match(schemaOf("T", T), /type T = Record<"a", "a" \| null>;/);
+        });
+
+        it("drops null-only literal and piped inputs from union keys", () => {
+            const key = z.union([z.string(), z.literal(null), z.null().transform(() => "a")])
+                .nullable().transform(k => k ?? "a");
+            assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<string, number>;/);
+        });
+
+        it("narrows a named nullable intersection only where it is used as a key", () => {
+            const Key = z.intersection(z.string().nullable(), z.string().nullable()).transform(k => k ?? "a");
+            const out = schemasOf({ Key, T: z.record(Key, z.number()) });
+            assert.match(out, /type Key = \(string \| null\) & \(string \| null\);/);
+            assert.match(out, /type T = Record<Key & \(string \| number \| symbol\), number>;/);
+        });
+
+        it("restricts transformed inputs to property keys without widening literal keys", () => {
+            const Key = z.literal(["a", true, null]).nullable().transform(k => String(k));
+            const T = z.record(Key, z.number());
+            const U = z.record(z.unknown().nullable().transform(k => String(k)), z.number());
+            assert.match(schemaOf("T", T), /type T = Record<"a", number>;/);
+            const out = schemasOf({ Key, T, U });
+            generatedSchemas.push(`${out}
+                const valid: T = { a: 1 };
+                const other: U = { b: 2 };
+                // @ts-expect-error Only "a" is a valid literal key.
+                const invalid: T = { b: 2 };
+            `);
+        });
+
+        it("allows only an empty object when the key input is entirely nullish", () => {
             const key = z.union([z.null(), z.undefined()]).transform(() => "unknown");
-            assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<never, number>;/);
+            const T = z.record(key, z.number());
+            assert.ok(T.safeParse({}).success);
+            assert.ok(!T.safeParse({ a: 1 }).success);
+            const out = schemaOf("T", T);
+            assert.match(out, /type T = Record<string, never>;/);
+            generatedSchemas.push(`${out}
+                const empty: T = {};
+                // @ts-expect-error No property name satisfies the key schema.
+                const invalid: T = { a: 1 };
+            `);
         });
 
     });
