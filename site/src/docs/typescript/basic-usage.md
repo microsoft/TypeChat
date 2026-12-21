@@ -430,7 +430,9 @@ const validator = createZodJsonValidator(SentimentSchema, "SentimentResponse");
 The generated TypeScript schema keeps `null` in nullable values. For example,
 `z.record(z.string(), z.number().nullable())` becomes `Record<string, number | null>`.
 Record keys exclude `null` and `undefined` because JSON property names are strings.
-If no keys remain, `Record<string, never>` describes an empty object.
+For a finite set of keys, `z.partialRecord` allows keys to be omitted, while
+`z.record` requires every enumerated key when the value is required. If no keys
+remain, `Record<string, never>` describes an empty object.
 
 ## Creating a JSON Translator
 

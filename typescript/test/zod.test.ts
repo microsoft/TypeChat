@@ -450,6 +450,55 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("T", z.record(z.string(), z.number())), /type T = Record<string, number>;/);
         });
 
+        it("does not revisit every path through a shared named key schema", () => {
+            let reads = 0;
+            let key: z.ZodType<string> = new Proxy(z.string(), {
+                get(target, property, receiver) {
+                    if (property === "_zod") reads++;
+                    return Reflect.get(target, property, receiver);
+                }
+            });
+            const schemas: Record<string, z.ZodType> = { Key0: key };
+            for (let i = 1; i <= 12; i++) {
+                key = z.union([key, key]);
+                schemas[`Key${i}`] = key;
+            }
+            schemas.T = z.record(key, z.number());
+            reads = 0;
+            assert.match(schemasOf(schemas), /type T = Record<Key12, number>;/);
+            assert.ok(reads < 100, `Visited the shared leaf ${reads} times for 12 unions`);
+        });
+
+        it("keeps finite partial keys optional but enforces exhaustive records", () => {
+            const key = z.literal(["a", "b"]).nullable().transform(k => k ?? "a");
+            const T = z.partialRecord(key, z.number());
+            const Full = z.record(key, z.number());
+            assert.ok(T.safeParse({ a: 1 }).success);
+            assert.ok(!Full.safeParse({ a: 1 }).success);
+            const out = getZodSchemaAsTypeScript({ T, Full, Partial: z.string() });
+            generatedSchemas.push(`${out}
+                const partial: T = { a: 1 };
+                const full: Full = { a: 1, b: 2 };
+                // @ts-expect-error A partial record still restricts key names.
+                const extra: T = { c: 1 };
+                // @ts-expect-error A regular record requires both keys.
+                const missing: Full = { a: 1 };
+            `);
+        });
+
+        it("keeps value checks when a non-key type accepts strings by coercion", () => {
+            const Key = z.coerce.boolean().transform(String);
+            const T = z.record(Key, z.number());
+            assert.ok(T.safeParse({ a: 1 }).success);
+            assert.ok(!T.safeParse({ a: "bad" }).success);
+            const out = getZodSchemaAsTypeScript({ Key, T });
+            generatedSchemas.push(`${out}
+                const valid: T = { a: 1 };
+                // @ts-expect-error Coercing a key does not change the value type.
+                const invalid: T = { a: "bad" };
+            `);
+        });
+
     });
 
     // -----------------------------------------------------------------------
@@ -586,18 +635,38 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
-        it("allows only an empty object when the key input is entirely nullish", () => {
-            const key = z.union([z.null(), z.undefined()]).transform(() => "unknown");
-            const T = z.record(key, z.number());
-            assert.ok(T.safeParse({}).success);
-            assert.ok(!T.safeParse({ a: 1 }).success);
-            const out = schemaOf("T", T);
-            assert.match(out, /type T = Record<string, never>;/);
+        it("preserves undefined in a named key instead of widening the record to any", () => {
+            const Key = z.literal(["a", undefined]).nullable().transform(k => k ?? "a");
+            const T = z.record(Key, z.number());
+            assert.ok(T.safeParse({ a: 1 }).success);
+            assert.ok(!T.safeParse({ b: 2 }).success);
+            const out = getZodSchemaAsTypeScript({ Key, T });
+            assert.match(out, /type Key = "a" \| undefined \| null;/);
             generatedSchemas.push(`${out}
-                const empty: T = {};
-                // @ts-expect-error No property name satisfies the key schema.
-                const invalid: T = { a: 1 };
+                const valid: T = { a: 1 };
+                // @ts-expect-error The named key admits only "a".
+                const invalid: T = { b: 2 };
             `);
+        });
+
+        it("allows only an empty object when the key input cannot match a property", () => {
+            for (const key of [
+                z.union([z.null(), z.undefined()]).transform(() => "unknown"),
+                z.boolean().transform(String),
+                z.intersection(z.string().nullable(), z.number().nullable()).transform(String),
+                z.intersection(z.literal("a").nullable(), z.literal("b").nullable()).transform(String),
+            ]) {
+                const T = z.record(key, z.number());
+                assert.ok(T.safeParse({}).success);
+                assert.ok(!T.safeParse({ a: 1 }).success);
+                const out = getZodSchemaAsTypeScript({ T });
+                assert.match(out, /type T = Record<string, never>;/);
+                generatedSchemas.push(`${out}
+                    const empty: T = {};
+                    // @ts-expect-error No property name satisfies the key schema.
+                    const invalid: T = { a: 1 };
+                `);
+            }
         });
 
     });

@@ -55,48 +55,60 @@ function getTypeIdentity(type: z.ZodType): object {
     return type;
 }
 
-function isKeyLiteral(value: z.core.util.Literal): boolean {
+function isKeyLiteral(value: z.core.util.Literal): value is string | number {
     return typeof value === "string" || typeof value === "number";
 }
 
-// Inspect the input of a pipe without running its transform. Only a "mixed"
-// input needs narrowing; an "empty" input can't supply any JSON property names.
-function getRecordKeyKind(type: z.core.$ZodType): "key" | "empty" | "mixed" {
+// Keep literals distinct from broad key types so intersections can rule out
+// disjoint inputs. null marks a non-key member that needs to be filtered out.
+const stringKeys = Symbol("string keys");
+const numberKeys = Symbol("number keys");
+const coercedKeys = Symbol("string keys accepted through coercion");
+type KeyInput = string | number | typeof stringKeys | typeof numberKeys | typeof coercedKeys | null;
+type KeyInputs = ReadonlySet<KeyInput>;
+
+function includesKey(inputs: KeyInputs, key: KeyInput): boolean {
+    return inputs.has(key) || (typeof key === "string" && inputs.has(stringKeys)) ||
+        (typeof key === "number" && inputs.has(numberKeys));
+}
+
+function collectKeyInputs(type: z.core.$ZodType, inputsOf: (type: z.core.$ZodType) => KeyInputs): KeyInputs {
     const def = getTypeDef(type);
     switch (def.type) {
         case "string":
+            return new Set([stringKeys]);
         case "number":
+            return new Set([numberKeys]);
         case "enum":
-            return "key";
+            return new Set(z.core.util.getEnumValues(def.entries));
+        case "boolean":
+        case "bigint":
+        case "date":
+            return def.coerce ? new Set([stringKeys, coercedKeys]) : new Set([null]);
         case "null":
         case "undefined":
         case "never":
         case "void":
-            return "empty";
+            return new Set([null]);
         case "nullable":
         case "optional":
-            return getRecordKeyKind(def.innerType) === "empty" ? "empty" : "mixed";
+            return new Set([...inputsOf(def.innerType), null]);
         case "literal":
-            if (!def.values.some(isKeyLiteral)) return "empty";
-            return def.values.every(isKeyLiteral) ? "key" : "mixed";
-        case "union": {
-            const kinds = def.options.map(getRecordKeyKind);
-            if (kinds.every(kind => kind === "empty")) return "empty";
-            return kinds.every(kind => kind === "key") ? "key" : "mixed";
-        }
+            return new Set(def.values.map(v => isKeyLiteral(v) ? v : null));
+        case "union":
+            return new Set(def.options.flatMap(option => [...inputsOf(option)]));
         case "intersection": {
-            const left = getRecordKeyKind(def.left);
-            const right = getRecordKeyKind(def.right);
-            if (left === "empty" || right === "empty") return "empty";
-            return left === "key" || right === "key" ? "key" : "mixed";
+            const left = inputsOf(def.left);
+            const right = inputsOf(def.right);
+            return new Set([...left, ...right].filter(key => includesKey(left, key) && includesKey(right, key)));
         }
         case "pipe":
-            return getRecordKeyKind(def.in);
+            return inputsOf(def.in);
         case "readonly":
         case "default":
-            return getRecordKeyKind(def.innerType);
+            return inputsOf(def.innerType);
     }
-    return "mixed";
+    return new Set([stringKeys, numberKeys, null]);
 }
 
 const enum TypePrecedence {
@@ -148,6 +160,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    const recordKeyInputs = new Map<z.core.$ZodType, KeyInputs>();
     for (const [name, type] of entries) {
         if (result) {
             appendNewLine();
@@ -246,7 +259,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendRecordType(type);
             case "literal": {
                 const litValues = (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values;
-                return append(litValues.map(v => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? JSON.stringify(v) : "any").join(" | "));
+                return append(litValues.map(v => v === undefined ? "undefined" : typeof v === "bigint" ? `${v}n` : JSON.stringify(v)).join(" | "));
             }
             case "enum":
                 return append(Object.values((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | "));
@@ -348,8 +361,25 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("]");
     }
 
+    function getKeyInputs(type: z.core.$ZodType): KeyInputs {
+        let inputs = recordKeyInputs.get(type);
+        if (!inputs) {
+            inputs = collectKeyInputs(type, getKeyInputs);
+            recordKeyInputs.set(type, inputs);
+        }
+        return inputs;
+    }
+
+    function getRecordKeyKind(type: z.core.$ZodType): "key" | "empty" | "mixed" | "coerced" {
+        const inputs = getKeyInputs(type);
+        if (!inputs.size || (inputs.size === 1 && inputs.has(null))) return "empty";
+        if (inputs.has(coercedKeys)) return "coerced";
+        return inputs.has(null) ? "mixed" : "key";
+    }
+
     function appendRecordKey(type: z.ZodType, kind = getRecordKeyKind(type)): void {
         if (kind === "key") return appendType(type);
+        if (kind === "coerced") return append("string");
         if (!namedTypes.has(getTypeIdentity(type))) {
             const def = getTypeDef(type);
             switch (def.type) {
@@ -381,15 +411,24 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendRecordType(recordType: z.ZodType) {
-        const { keyType, valueType } = recordType._zod.def as z.core.$ZodRecordDef;
+        const def = recordType._zod.def as z.core.$ZodRecordDef;
+        const { keyType, valueType } = def;
         const kind = getRecordKeyKind(keyType);
         // Record<never, V> would also allow objects with arbitrary properties.
         if (kind === "empty") return append("Record<string, never>");
+        const inputs = getKeyInputs(keyType);
+        const hasLiteralKeys = [...inputs].some(key =>
+            (typeof key === "string" && !inputs.has(stringKeys)) || (typeof key === "number" && !inputs.has(numberKeys)));
+        // Earlier Zod 4 versions clear the key's values for partialRecord instead of setting def.partial.
+        const partial = hasLiteralKeys && (("partial" in def && def.partial === true) ||
+            !keyType._zod.values || valueType._zod.optin !== undefined);
+        if (partial) append("globalThis.Partial<");
         append("Record<");
         appendRecordKey(keyType as z.ZodType, kind);
         append(", ");
         appendType(valueType as z.ZodType);
         append(">");
+        if (partial) append(">");
     }
 
     function appendReadonlyType(readonlyType: z.ZodType) {
