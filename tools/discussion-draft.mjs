@@ -72,7 +72,7 @@ function timestamp(value, message) {
     return value;
 }
 
-function exactKeys(value, keys, message) {
+export function exactKeys(value, keys, message) {
     object(value, message);
     requireValue(JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort()), message);
 }
@@ -622,7 +622,7 @@ export async function prepareDraft(github, context, env, clock = () => new Date(
     return prepared;
 }
 
-function plain(value, field, max = 1000) {
+export function plain(value, field, max = 1000) {
     string(value, `Invalid draft field: ${field}.`, max);
     requireValue(value.trim() === value && value.length > 0 && !/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/.test(value),
         `${field} must be nonempty, single-line plain text.`);
@@ -631,7 +631,7 @@ function plain(value, field, max = 1000) {
     return value;
 }
 
-function textList(value, field, max = 10) {
+export function textList(value, field, max = 10) {
     requireValue(Array.isArray(value) && value.length <= max, `Invalid draft list: ${field}.`);
     return value.map(item => plain(item, field, 800));
 }
@@ -700,7 +700,7 @@ export function validateDraft(value, mode = "draft") {
     return result;
 }
 
-function markdown(text) {
+export function markdown(text) {
     return text.replace(/&/g, "&amp;")
         .replace(/[<>]/g, character => character === "<" ? "&lt;" : "&gt;")
         .replace(/[\\`*_{}\[\]()#+\-.!|~@]/g, "\\$&");
@@ -939,9 +939,14 @@ export function readJson(directory, filename, maximum) {
 }
 
 export function stageCandidateForDetection(directory, detectionDirectory, mode = "draft") {
-    const text = readArtifact(directory, "discussion-draft.json", MAX_DRAFT_BYTES);
-    validateDraft(parseJson(text), mode);
-    stageDetectionContent(detectionDirectory, "discussion-draft", text);
+    return stageJsonForDetection(directory, "discussion-draft.json", MAX_DRAFT_BYTES, detectionDirectory,
+        "discussion-draft", value => validateDraft(value, mode));
+}
+
+export function stageJsonForDetection(directory, filename, maximum, detectionDirectory, type, validate) {
+    const text = readArtifact(directory, filename, maximum);
+    validate(parseJson(text));
+    stageDetectionContent(detectionDirectory, type, text);
     return digest(text);
 }
 
@@ -967,10 +972,14 @@ export function createCandidateScan(hash, outcome, runId, attempt) {
 }
 
 export function readDetectedDraft(directory, scan, runId, attempt) {
+    return readDetectedJson(directory, "discussion-draft.json", MAX_DRAFT_BYTES, scan, runId, attempt);
+}
+
+export function readDetectedJson(directory, filename, maximum, scan, runId, attempt) {
     exactKeys(scan, ["version", "sha256", "outcome", "runId", "attempt"], "Missing or malformed candidate threat-scan binding.");
     requireValue(equal(scan, createCandidateScan(scan.sha256, scan.outcome, runId, attempt)),
         "The candidate threat-scan binding belongs to a different run or attempt.");
-    const text = readArtifact(directory, "discussion-draft.json", MAX_DRAFT_BYTES);
+    const text = readArtifact(directory, filename, maximum);
     requireValue(digest(text) === scan.sha256, "The candidate differs from the threat-scanned artifact. Request a new draft.");
     return parseJson(text);
 }
