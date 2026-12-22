@@ -62,7 +62,12 @@ function isKeyLiteral(value: z.core.util.Literal): value is string | number {
 
 // Keep child expressions by reference. Expanding every prefix of a named union
 // would take quadratic space even though the emitted declarations are linear.
-type KeyExpression = string | { operator: " | " | " & "; terms: KeyExpression[] };
+type KeyExpression = string | {
+    operator: " | " | " & ";
+    terms: KeyExpression[];
+    references: number;
+    alias?: string;
+};
 interface RecordKey {
     expression: KeyExpression;
     reference?: "narrow" | "inline";
@@ -73,6 +78,12 @@ interface RecordKey {
 }
 
 type MissingValue = "rejected" | "undefined" | "defaulted" | "handled";
+
+function isUnconstrainedPrimitive(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    return (def.type === "string" || def.type === "number" || def.type === "boolean") &&
+        !def.checks?.length && !("check" in def) && !("format" in def);
+}
 
 function memoizeByType<T>(compute: (type: z.core.$ZodType) => T) {
     const cache = new Map<z.core.$ZodType, T>();
@@ -143,6 +154,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
+    let nextAlias = 2;
     const recordKey = memoizeByType(projectRecordKey);
     const missingValue = memoizeByType(recordValueOnMissingInput);
     for (const [name, type] of entries) {
@@ -170,7 +182,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     for (const [name, expression] of keyAliases) {
         appendNewLine();
         append(`type ${name} = `);
-        appendKey(expression);
+        appendKey(expression, true);
         append(";");
         appendNewLine();
     }
@@ -362,7 +374,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return inner === "defaulted" || type._zod.traits.has("$ZodExactOptional") ? inner : "undefined";
             }
             case "undefined": case "void": case "unknown": case "any": return "undefined";
-            case "default": case "prefault": return "defaulted";
+            case "default": return "defaulted";
+            case "prefault":
+                // Unlike a default, a prefault must still pass the inner checks.
+                return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "rejected";
             case "catch": case "transform": return "handled";
             case "string": case "boolean": return def.coerce ? "handled" : "rejected";
             case "nullable": case "readonly": return missingValue(def.innerType);
@@ -370,7 +385,14 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "pipe": {
                 // Follow undefined into the next stage, but never evaluate a factory or transform.
                 const input = missingValue(def.in);
-                return input === "undefined" ? missingValue(def.out) : input;
+                if (input === "rejected") return input;
+                if (input === "undefined") return missingValue(def.out);
+                const target = getTypeDef(def.out);
+                if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
+                // A replacement is not proof that a downstream literal or refinement will accept it.
+                const source = getTypeDef(def.in);
+                const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;
+                return supplied.type === target.type && isUnconstrainedPrimitive(def.out) ? input : "rejected";
             }
             case "union": {
                 const matches = def.options.map(missingValue).filter(result => result !== "rejected");
@@ -396,12 +418,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (typeof key.expression === "string") return key;
         // The original name describes a different type. Give a compound projection
         // its own name so alternating unions and intersections can't duplicate it.
-        let alias = `${name}InputKey`;
-        for (let n = 2; Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias); n++) {
-            alias = `${name}InputKey${n}`;
+        return { ...key, expression: addKeyAlias(`${name}InputKey`, key.expression) };
+    }
+
+    function addKeyAlias(base: string, expression: KeyExpression): string {
+        let alias = base;
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
+            alias = `${base}${nextAlias++}`;
         }
-        keyAliases.set(alias, key.expression);
-        return { ...key, expression: alias };
+        keyAliases.set(alias, expression);
+        return alias;
     }
 
     function keyInput(type: z.core.$ZodType): RecordKey {
@@ -462,9 +488,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     }
                 }
                 if (terms.length < 2) return { ...common, expression: terms[0] ?? "never" };
+                // Count graph edges, not paths. On the second use both parents
+                // will print a reference, even when they use different operators.
+                for (const term of terms) {
+                    if (typeof term !== "string" && ++term.references === 2) {
+                        term.alias = addKeyAlias("RecordInputKey", term);
+                    }
+                }
                 return {
                     ...common,
-                    expression: { operator: union ? " | " : " & ", terms },
+                    expression: { operator: union ? " | " : " & ", terms, references: 0 },
                     mayBeEmpty: !union || !!common.mayBeEmpty,
                 };
             }
@@ -478,26 +511,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
     }
 
-    function appendKey(expression: KeyExpression): void {
+    function appendKey(expression: KeyExpression, declaring = false): void {
         if (typeof expression === "string") return append(expression);
-        // Only flatten when printing. Shared projections may occur in multiple branches.
-        const { operator } = expression;
-        const seen = new Set<KeyExpression>();
-        let first = true;
-        function emit(term: KeyExpression) {
-            if (seen.has(term)) return;
-            seen.add(term);
-            if (typeof term !== "string" && term.operator === operator) {
-                term.terms.forEach(emit);
-                return;
-            }
-            if (!first) append(operator);
-            first = false;
+        if (!declaring && expression.alias) return append(expression.alias);
+        const { operator, terms } = expression;
+        terms.forEach((term, i) => {
+            if (i) append(operator);
             if (operator === " & ") append("(");
             appendKey(term);
             if (operator === " & ") append(")");
-        }
-        emit(expression);
+        });
     }
 
     function appendRecordType(recordType: z.ZodType) {

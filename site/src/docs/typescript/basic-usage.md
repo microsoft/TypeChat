@@ -437,9 +437,11 @@ allows either key to be omitted. With `z.record`, a missing key passes `undefine
 to the value schema, so a required number must be supplied for both keys.
 
 The prompt describes the input before transforms. TypeChat can give a projected
-key type its own name when it differs from the original declaration. It does not
-run transforms or default factories to infer keys, or try to reproduce arbitrary
-refinements. Zod still validates the actual input.
+key type its own name when it differs from the original declaration or is shared
+across expressions. It does not run transforms or default factories to infer
+keys. A prefault or a value passed through another validation stage may still
+fail a check, so TypeChat keeps the key required when it cannot establish that
+the replacement is accepted. Zod still validates the actual input.
 
 ## Creating a JSON Translator
 

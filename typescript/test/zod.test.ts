@@ -497,15 +497,17 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.ok(out.length < 2000, `Repeated key references expanded to ${out.length} characters`);
         });
 
-        it("shares projected keys across named unions and intersections", () => {
+        it("shares projected keys across named and anonymous unions and intersections", () => {
             let key: z.ZodType<number> = z.coerce.number();
             const schema: Record<string, z.ZodType> = { Key0: key, Key1InputKey: z.boolean() };
             for (let i = 1; i <= 10; i++) {
                 key = z.union([key.and(z.number()), key.and(z.literal(1))]);
                 schema[`Key${i}`] = key;
             }
-            const out = schemasOf({ ...schema, T: z.record(key, z.string()) });
-            assert.ok(out.length < 3000, `Mixed operators expanded to ${out.length} characters`);
+            const T = z.record(key, z.string());
+            for (const out of [schemasOf({ ...schema, T }), schemasOf({ T }), schemasOf({ RecordInputKey: z.string(), T })]) {
+                assert.ok(out.length < 3000, `Mixed operators expanded to ${out.length} characters`);
+            }
         });
 
         it("keeps finite partial keys optional but enforces exhaustive records", () => {
@@ -621,6 +623,26 @@ describe("getZodSchemaAsTypeScript", () => {
             const Defaulted = z.record(key, z.string().default(() => { calls++; return "a"; }));
             schemasOf({ Lazy, Defaulted });
             assert.equal(calls, 0);
+        });
+
+        it("does not assume a prefault or the output of a pipe passes later checks", () => {
+            const key = z.enum(["a"]);
+            const Prefault = z.record(key, z.string().min(2).prefault("x"));
+            const Coerced = z.record(key, z.coerce.string().pipe(z.literal("present")));
+            const Defaulted = z.record(key, z.string().default("absent").pipe(z.literal("present")));
+            const Plain = z.record(key, z.string().prefault("x"));
+            for (const type of [Prefault, Coerced, Defaulted]) assert.ok(!type.safeParse({}).success);
+            assert.ok(Plain.safeParse({}).success);
+            const out = getZodSchemaAsTypeScript({ Prefault, Coerced, Defaulted, Plain });
+            generatedSchemas.push(`${out}
+                // @ts-expect-error The inner check rejects the prefault.
+                const a: Prefault = {};
+                // @ts-expect-error The coerced string fails the literal check.
+                const b: Coerced = {};
+                // @ts-expect-error The default fails the literal check.
+                const c: Defaulted = {};
+                const d: Plain = {};
+            `);
         });
 
     });
