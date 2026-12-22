@@ -1,6 +1,6 @@
 import shutil
 import subprocess
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, make_dataclass
 from pathlib import Path
 from typing import Any, Generic, Literal, TypedDict, TypeVar
 
@@ -319,6 +319,46 @@ class NestedWideWins(NestedWide, NestedNarrow):  # type: ignore
     pass
 
 
+@dataclass
+class CyclicNarrow:
+    # The inner class is compared first, while the outer one is still assumed to agree.
+    inner: "CyclicNarrowInner"
+    value: int
+
+
+@dataclass
+class CyclicNarrowInner:
+    outer: CyclicNarrow
+
+
+@dataclass
+class CyclicWide:
+    inner: "CyclicWideInner"
+    value: str
+
+
+@dataclass
+class CyclicWideInner:
+    outer: CyclicWide
+
+
+@dataclass
+class CyclicLeft:
+    first: CyclicNarrow
+    second: CyclicNarrowInner
+
+
+@dataclass
+class CyclicRight:
+    first: CyclicWide
+    second: CyclicWideInner
+
+
+@dataclass
+class CyclicFields(CyclicLeft, CyclicRight):  # type: ignore
+    pass
+
+
 def interface_body(target: type[Any]) -> str:
     result = python_type_to_typescript_schema(target)
     assert not result.errors
@@ -428,6 +468,26 @@ def test_compatible_narrowing_keeps_direct_inheritance(target: type[Any], header
     assert interface_body(target).startswith(header)
 
 
+@pytest.mark.parametrize(("narrow_leaf", "projected"), [(str, False), (bytes, True)])
+def test_comparing_bases_looks_at_each_pair_of_nested_classes_once(narrow_leaf: type[Any], projected: bool) -> None:
+    # Each class has the one before it in two fields, so following every path would take 2 ** 40 comparisons.
+    narrow, wide = make_dataclass("Narrow0", [("value", narrow_leaf)]), make_dataclass("Wide0", [("value", str | int)])
+    for level in range(1, 41):
+        narrow = make_dataclass(f"Narrow{level}", [("left", narrow), ("right", narrow)])
+        wide = make_dataclass(f"Wide{level}", [("left", wide), ("right", wide)])
+    left, right = make_dataclass("Left", [("value", narrow)]), make_dataclass("Right", [("value", wide)])
+    target = make_dataclass("Nested", [], bases=(left, right))
+
+    schema = python_type_to_typescript_schema(target).typescript_schema_str
+    assert ('extends Left, Omit<Right, "value"> {' in schema) is projected
+
+
+def test_a_failed_comparison_drops_what_rested_on_it() -> None:
+    assert interface_body(CyclicFields).startswith(
+        'interface CyclicFields extends CyclicLeft, Omit<CyclicRight, "first" | "second"> {\n'
+    )
+
+
 def test_agreeing_bases_allow_a_type_parameter_named_omit() -> None:
     @dataclass
     class GenericNumberFields(AgreeingLeft, FloatRight, Generic[Omit]):  # type: ignore
@@ -518,6 +578,7 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         RequiredWinsOverDefault,
         NestedNarrowWins,
         NestedWideWins,
+        CyclicFields,
         UndecoratedInitVariable,
         UndecoratedUnchangedInitVariable,
         UndecoratedInitVariableDiamond,

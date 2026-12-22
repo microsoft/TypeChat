@@ -710,6 +710,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         errors.append(f"'{py_type}' cannot be used as a type annotation.")
         return AnyTypeReferenceNode
 
+    @cache
     def interface_properties(cls: type) -> dict[str, tuple[TypeNode, bool]] | None:
         """The type of each property of the interface for `cls`, and whether it is optional."""
         result: dict[str, tuple[TypeNode, bool]] = {}
@@ -736,44 +737,61 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
-    def is_assignable(source: TypeNode, target: TypeNode, assumed: frozenset[tuple[str, str]]) -> bool:
+    # The pairs of types that `is_assignable` has compared, and the ones it took to be true, in order.
+    compared: dict[tuple[str, str], bool] = {}
+    trail: list[tuple[str, str]] = []
+
+    def is_assignable(source: TypeNode, target: TypeNode) -> bool:
         """
         Whether TypeScript certainly accepts a `source` where it expects a `target`.
         References with different type arguments are not looked into.
 
-        `assumed` has the pairs that are being compared, which recursive types meet again.
+        A pair counts as true while it is being compared, since recursive types meet it again.
+        If it turns out false, what was found true meanwhile may rest on it, and is forgotten.
         """
-        pair = (_order_independent_type_text(source), _order_independent_type_text(target))
         sources, targets = _flattened_union_members(source), _flattened_union_members(target)
+        pair = (_order_independent_type_text(source), _order_independent_type_text(target))
         # A union with `any` in it is `any`.
-        if pair[0] == pair[1] or pair in assumed or pair[0] == "never" or AnyTypeReferenceNode in targets:
+        if pair[0] == pair[1] or pair[0] == "never" or AnyTypeReferenceNode in targets:
             return True
         if AnyTypeReferenceNode in sources:
             return pair[1] != "never"
-        assumed |= {pair}
+        if pair not in compared:
+            compared[pair] = True
+            start = len(trail)
+            trail.append(pair)
+            if not compare_types(source, target):
+                for assumed in trail[start:]:
+                    del compared[assumed]
+                del trail[start:]
+                compared[pair] = False
+        return compared[pair]
 
+    def compare_types(source: TypeNode, target: TypeNode) -> bool:
+        """The rules of `is_assignable`, for two types that are not trivially alike."""
+        sources, targets = _flattened_union_members(source), _flattened_union_members(target)
         if len(sources) > 1:
-            return all(is_assignable(member, target, assumed) for member in sources)
-        if len(targets) > 1 and any(is_assignable(source, member, assumed) for member in targets):
+            return all(is_assignable(member, target) for member in sources)
+        if len(targets) > 1 and any(is_assignable(source, member) for member in targets):
             return True
 
         match sources[0], targets[0]:
             case TypeReferenceNode(IdentifierNode(name), None), _ if is_type_alias_type(alias := referenced_types.get(name)):
-                return is_assignable(convert_to_type_node(alias.__value__), target, assumed)
+                return is_assignable(convert_to_type_node(alias.__value__), target)
             case _ if len(targets) > 1:
                 return False
             case _, TypeReferenceNode(IdentifierNode(name), None) if is_type_alias_type(alias := referenced_types.get(name)):
-                return is_assignable(source, convert_to_type_node(alias.__value__), assumed)
+                return is_assignable(source, convert_to_type_node(alias.__value__))
             case LiteralTypeNode(value), _:
                 kind = "string" if isinstance(value, str) else "boolean" if isinstance(value, bool) else "number"
-                return pair[1] == kind
+                return targets[0] == TypeReferenceNode(IdentifierNode(kind))
             case TupleTypeNode(ones), TupleTypeNode(others):
-                return len(ones) == len(others) and all(is_assignable(a, b, assumed) for a, b in zip(ones, others))
+                return len(ones) == len(others) and all(is_assignable(a, b) for a, b in zip(ones, others))
             case TypeReferenceNode(IdentifierNode("Record"), [key, value]), TypeReferenceNode(
                 IdentifierNode("Record"), [other_key, other_value]
             ):
                 # A string key can stand for a number, but not the other way around.
-                return (key == other_key or key == StringTypeReferenceNode) and is_assignable(value, other_value, assumed)
+                return (key == other_key or key == StringTypeReferenceNode) and is_assignable(value, other_value)
             case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
                 cls, other_cls = referenced_types.get(name), referenced_types.get(other_name)
                 if not isinstance(cls, type) or not isinstance(other_cls, type):
@@ -790,7 +808,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             return False
                         continue
                     type_node, optional = properties[name]
-                    if (optional and not other_optional) or not is_assignable(type_node, other_type, assumed):
+                    if (optional and not other_optional) or not is_assignable(type_node, other_type):
                         return False
                 return True
             case _:
@@ -798,9 +816,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 if other_element is None:
                     return False
                 if isinstance(sources[0], TupleTypeNode):
-                    return all(is_assignable(element, other_element, assumed) for element in sources[0].element_types)
+                    return all(is_assignable(element, other_element) for element in sources[0].element_types)
                 element = _array_element_type(sources[0])
-                return element is not None and is_assignable(element, other_element, assumed)
+                return element is not None and is_assignable(element, other_element)
 
     def satisfies(declared_type: object, base_type: object) -> bool:
         """
@@ -809,7 +827,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         is kept, since declaring the property will not report it again.
         """
         error_count = len(errors)
-        result = is_assignable(convert_to_type_node(declared_type), convert_to_type_node(base_type), frozenset())
+        result = is_assignable(convert_to_type_node(declared_type), convert_to_type_node(base_type))
         errors[error_count:] = [error for error in errors[error_count:] if error in cached_errors]
         return result
 
