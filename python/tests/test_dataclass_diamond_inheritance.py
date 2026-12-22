@@ -359,6 +359,16 @@ class CyclicFields(CyclicLeft, CyclicRight):  # type: ignore
     pass
 
 
+# A class with the name of the type parameter `T`.
+SameNameAsParameter = make_dataclass("T", [("note", str)])
+SameNameField = make_dataclass("SameNameField", [("value", SameNameAsParameter)])
+
+
+@dataclass
+class SameNameFields(GenericFieldBase[T], SameNameField, Generic[T]):  # type: ignore
+    pass
+
+
 def interface_body(target: type[Any]) -> str:
     result = python_type_to_typescript_schema(target)
     assert not result.errors
@@ -482,6 +492,12 @@ def test_comparing_bases_looks_at_each_pair_of_nested_classes_once(narrow_leaf: 
     assert ('extends Left, Omit<Right, "value"> {' in schema) is projected
 
 
+def test_a_type_parameter_differs_from_a_class_of_the_same_name() -> None:
+    assert interface_body(SameNameFields).startswith(
+        'interface SameNameFields<T> extends GenericFieldBase<T>, Omit<SameNameField, "value"> {\n'
+    )
+
+
 def test_a_failed_comparison_drops_what_rested_on_it() -> None:
     assert interface_body(CyclicFields).startswith(
         'interface CyclicFields extends CyclicLeft, Omit<CyclicRight, "first" | "second"> {\n'
@@ -579,6 +595,7 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         NestedNarrowWins,
         NestedWideWins,
         CyclicFields,
+        SameNameFields,
         UndecoratedInitVariable,
         UndecoratedUnchangedInitVariable,
         UndecoratedInitVariableDiamond,

@@ -820,14 +820,23 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 element = _array_element_type(sources[0])
                 return element is not None and is_assignable(element, other_element)
 
-    def satisfies(declared_type: object, base_type: object) -> bool:
+    @cache
+    def distinct_parameter(name: str) -> object:
+        # No class can have this name, and types are compared by their names.
+        return cast(Any, TypeVar)(f"type parameter {name}")
+
+    def satisfies(py_type: type, declared_type: object, base_type: object) -> bool:
         """
-        Whether a property declared with `declared_type` can override one declared with
-        `base_type`, without reporting their errors twice. An error behind a cached result
-        is kept, since declaring the property will not report it again.
+        Whether a property of `py_type` that is declared with `declared_type` can override one
+        declared with `base_type`, without reporting their errors twice. An error behind a cached
+        result is kept, since declaring the property will not report it again.
         """
+        parameters: dict[object, object] = {p: distinct_parameter(p.__name__) for p in _type_parameters(py_type)}
         error_count = len(errors)
-        result = is_assignable(convert_to_type_node(declared_type), convert_to_type_node(base_type))
+        result = is_assignable(
+            convert_to_type_node(_substitute_type_arguments(declared_type, parameters)),
+            convert_to_type_node(_substitute_type_arguments(base_type, parameters)),
+        )
         errors[error_count:] = [error for error in errors[error_count:] if error in cached_errors]
         return result
 
@@ -1059,7 +1068,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                                 continue
                             base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
                             base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
-                            if (base_optional or not optional) and satisfies(declared_type, base_type):
+                            if (base_optional or not optional) and satisfies(py_type, declared_type, base_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None
                     if is_init_var:
