@@ -80,7 +80,8 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | 2026-11-02 | Acceptance and build acknowledgments | Merged through [#510](https://github.com/microsoft/TypeChat/pull/510). A thumbs-up on the [#75 acceptance command](https://github.com/microsoft/TypeChat/issues/75#issuecomment-6592727753) confirmed recorded acceptance; a rocket on the [build command](https://github.com/microsoft/TypeChat/issues/75#issuecomment-6592903964) acknowledged startup, not success. Discussion acknowledgment remains unverified live. |
 | 2026-11-03 | [Successful App publication and human review](#successful-app-publication-and-human-review) | [Run 41559378978](https://github.com/microsoft/TypeChat/actions/runs/41559378978) created [#513](https://github.com/microsoft/TypeChat/pull/513). Normal CI and Copilot reviews ran, human follow-up fixes were verified, and the owner approved and merged the PR. Original automated evidence remains bound to its original commit; activation is again unset. |
 | Prepared, not live-verified | [Public proposal rounds](#public-proposal-rounds-prepared) | Owner-triggered Issue proposals, visible-version acceptance/build commands, and preserved legacy review mode. Requires review, merge, and controlled owner-commanded live verification. |
-| Prepared, default-off | [Event-driven issue triage](#event-driven-issue-triage) | One advisory Actions summary per changed issue. Requires default-branch installation and separate activation. Not live-verified. |
+| 2026-12-21 | [Event-driven issue triage](#event-driven-issue-triage) | Merged via [#583](https://github.com/microsoft/TypeChat/pull/583) and enabled with owner authorization. First assessment not yet verified. |
+| Prepared, default-off | [Discussion support](#event-driven-discussion-support) | A separate, read-only Q&A and General assessment with suggested replies for unmet needs. Not live-verified. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -476,13 +477,14 @@ Changes to the workflow are checked by compiling its Markdown source with
 gh-aw **v0.93.5**. Maintainers should regenerate and commit the
 [compiled assessment](./.github/workflows/backlog-assessment.lock.yml),
 [compiled discussion drafter](./.github/workflows/discussion-draft.lock.yml),
-[compiled issue triage](./.github/workflows/issue-triage.lock.yml), and
+[compiled issue triage](./.github/workflows/issue-triage.lock.yml),
+[compiled Discussion support](./.github/workflows/discussion-triage.lock.yml), and
 the [compiled implementation pilot](./.github/workflows/issue-implementation.lock.yml), with
 [compiler action pins](./.github/aw/actions-lock.json) together, rather than
 edit the generated workflow directly:
 
 ```shell
-gh aw compile backlog-assessment discussion-draft issue-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
+gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
 ```
 
 The action reference above pins the v0.93.5 runtime. Keep the compiler pin file
@@ -505,7 +507,7 @@ human-review enforcement remain a separate owner decision.
 
 ## Event-driven issue triage
 
-**Prepared for owner review, off by default, not live-verified.** The
+**Enabled on 2026-12-21 (UTC); first assessment not yet verified.** The
 [triage workflow](./.github/workflows/issue-triage.md) assesses one issue, not
 the backlog. Once the compiled workflow is on the default branch and the owner
 authorizes spending, set the repository Actions variable
@@ -539,6 +541,44 @@ has a separate 25-credit budget. The 250-credit daily workflow guardrail is
 checked at activation, not a guaranteed billing ceiling. No repository write
 permission or App credentials are needed. Verify the first approved event and
 record the run here before claiming live operation.
+
+## Event-driven Discussion support
+
+**Prepared for owner review, off by default, not live-verified.** The
+[support workflow](./.github/workflows/discussion-triage.md) asks whether the
+user has the information they need. It is independent of issue triage. Once
+merged, enable it only with separate owner authorization for spending by
+setting the repository Actions variable `TYPECHAT_DISCUSSION_TRIAGE_ENABLED=true`.
+Remove the variable or set it to `false` to pause new assessments.
+
+- Only open, unlocked **Q&A** and **General** threads qualify. Human creation,
+  edits, moves into these categories, marking or unmarking an answer, and
+  comment or nested reply creation, edits and deletions trigger assessment.
+  Bot activity and owner comments starting with `/typechat ` are excluded.
+  There is no schedule, backlog sweep or automatic reminder.
+- Check **Actions > TypeChat discussion support** for the latest run. The
+  assessment considers the whole conversation. A useful unmarked answer can
+  be sufficient; a later follow-up can need help even after an answer was
+  marked. The summary distinguishes information already provided, waiting for
+  the user, no support question, and situations needing maintainer judgment.
+- Only an unmet need gets a suggested reply. The reporter checks each cited
+  excerpt against a unique line in the approved revision's documentation,
+  examples or library code and builds the links itself. Review the advice:
+  verifying a source line does not prove the model interpreted it correctly.
+  A changed conversation, answer, category, policy or cited file invalidates
+  the suggestion. Missing or ambiguous evidence is not proof of resolution.
+- Nothing posts or marks an answer. A suggestion is **not** a sealed draft
+  for `/typechat publish`. Respond manually after review or use the separate
+  [owner commands](#owner-commands) for a new checked response.
+
+The workflow uses the same [read-only agent](./.github/workflows/shared/read-only-analysis.md)
+and [report scan](./.github/workflows/shared/triage-report.md) as issue triage,
+with its own 15-minute, 60-turn, 50-credit assessment, 25-credit scan and
+250-credit daily guardrail (not a billing ceiling). It does not upload the
+thread as an input artifact. Candidate and scan artifacts request one-day
+retention. Summaries, logs and artifacts follow repository visibility, not
+private support channels. Use [private reporting](./SECURITY.md) for sensitive
+issues.
 
 ## Second pilot: owner-approved discussion drafts
 
