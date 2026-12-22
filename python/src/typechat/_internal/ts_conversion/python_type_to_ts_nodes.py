@@ -415,6 +415,17 @@ def _order_independent_type_text(type_node: TypeNode) -> str:
     return ts_type_to_str(type_node)
 
 
+def _array_element_type(type_node: TypeNode) -> TypeNode | None:
+    """The element type of `T[]` or `Array<T>`."""
+    match type_node:
+        case ArrayTypeNode(element_type):
+            return element_type
+        case TypeReferenceNode(IdentifierNode("Array"), [element_type]):
+            return element_type
+        case _:
+            return None
+
+
 def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTranslationResult:
     # TODO: handle conflicting names
 
@@ -423,6 +434,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
     cached_errors: set[str] = set()
+    # What a reference with no type arguments stands for, by its name.
+    referenced_types: dict[str, type | TypeAliasType] = {}
     omit_context: str | None = None
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
@@ -579,6 +592,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         if is_generic(py_type):
             return generic_alias_to_type_reference(py_type)
 
+        if is_python_type_or_alias(py_type):
+            referenced_types[py_type.__name__] = py_type
         return TypeReferenceNode(IdentifierNode(py_type.__name__))
 
     def generic_alias_to_type_reference(py_type: GenericAliasish) -> TypeReferenceNode:
@@ -695,16 +710,108 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         errors.append(f"'{py_type}' cannot be used as a type annotation.")
         return AnyTypeReferenceNode
 
-    def emitted_type_text(py_type: object) -> str:
+    def interface_properties(cls: type) -> dict[str, tuple[TypeNode, bool]] | None:
+        """The type of each property of the interface for `cls`, and whether it is optional."""
+        result: dict[str, tuple[TypeNode, bool]] = {}
+        if is_typeddict(cls):
+            for name, hint in member_hints(cls).items():
+                required = name in cast(TypeOfTypedDict, cls).__required_keys__
+                prop = declare_property(name, hint, is_typeddict_attribute=True, optionality_default=not required)
+                result[name] = (prop.type, prop.is_optional)
+            return result
+        if not _dataclass_fields(cls):
+            return None
+        hints = winning_hints(cls)
+        type_arguments = _inherited_type_arguments(cls)
+        for name, field in _dataclass_fields(cls).items():
+            hint = None if _is_computed(field) else hints[name]
+            if hint is None or hint is ClassVar or get_origin(hint) is ClassVar:
+                continue
+            if hint is InitVar:
+                hint = Any
+            elif isinstance(hint, InitVar):
+                hint = init_var_type(cls, name)
+            hint = _substitute_type_arguments(hint, type_arguments.get(field_owners(cls)[name][0], {}))
+            optional = not(field.default is MISSING and field.default_factory is MISSING)
+            result[name] = (convert_to_type_node(hint), optional)
+        return result
+
+    def is_assignable(source: TypeNode, target: TypeNode, assumed: frozenset[tuple[str, str]]) -> bool:
         """
-        The TypeScript type of a property declared with `py_type`, with union members
-        in a fixed order, and without reporting its errors twice. An error behind a
-        cached result is kept, since declaring the property will not report it again.
+        Whether TypeScript certainly accepts a `source` where it expects a `target`.
+        References with different type arguments are not looked into.
+
+        `assumed` has the pairs that are being compared, which recursive types meet again.
+        """
+        pair = (_order_independent_type_text(source), _order_independent_type_text(target))
+        sources, targets = _flattened_union_members(source), _flattened_union_members(target)
+        # A union with `any` in it is `any`.
+        if pair[0] == pair[1] or pair in assumed or pair[0] == "never" or AnyTypeReferenceNode in targets:
+            return True
+        if AnyTypeReferenceNode in sources:
+            return pair[1] != "never"
+        assumed |= {pair}
+
+        if len(sources) > 1:
+            return all(is_assignable(member, target, assumed) for member in sources)
+        if len(targets) > 1 and any(is_assignable(source, member, assumed) for member in targets):
+            return True
+
+        match sources[0], targets[0]:
+            case TypeReferenceNode(IdentifierNode(name), None), _ if is_type_alias_type(alias := referenced_types.get(name)):
+                return is_assignable(convert_to_type_node(alias.__value__), target, assumed)
+            case _ if len(targets) > 1:
+                return False
+            case _, TypeReferenceNode(IdentifierNode(name), None) if is_type_alias_type(alias := referenced_types.get(name)):
+                return is_assignable(source, convert_to_type_node(alias.__value__), assumed)
+            case LiteralTypeNode(value), _:
+                kind = "string" if isinstance(value, str) else "boolean" if isinstance(value, bool) else "number"
+                return pair[1] == kind
+            case TupleTypeNode(ones), TupleTypeNode(others):
+                return len(ones) == len(others) and all(is_assignable(a, b, assumed) for a, b in zip(ones, others))
+            case TypeReferenceNode(IdentifierNode("Record"), [key, value]), TypeReferenceNode(
+                IdentifierNode("Record"), [other_key, other_value]
+            ):
+                # A string key can stand for a number, but not the other way around.
+                return (key == other_key or key == StringTypeReferenceNode) and is_assignable(value, other_value, assumed)
+            case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
+                cls, other_cls = referenced_types.get(name), referenced_types.get(other_name)
+                if not isinstance(cls, type) or not isinstance(other_cls, type):
+                    return False
+                properties, other_properties = interface_properties(cls), interface_properties(other_cls)
+                if properties is None or other_properties is None:
+                    return False
+                # TypeScript refuses a type that shares nothing with one whose properties are all optional.
+                if other_properties and not properties.keys() & other_properties.keys():
+                    return False
+                for name, (other_type, other_optional) in other_properties.items():
+                    if name not in properties:
+                        if not other_optional:
+                            return False
+                        continue
+                    type_node, optional = properties[name]
+                    if (optional and not other_optional) or not is_assignable(type_node, other_type, assumed):
+                        return False
+                return True
+            case _:
+                other_element = _array_element_type(targets[0])
+                if other_element is None:
+                    return False
+                if isinstance(sources[0], TupleTypeNode):
+                    return all(is_assignable(element, other_element, assumed) for element in sources[0].element_types)
+                element = _array_element_type(sources[0])
+                return element is not None and is_assignable(element, other_element, assumed)
+
+    def satisfies(declared_type: object, base_type: object) -> bool:
+        """
+        Whether a property declared with `declared_type` can override one declared with
+        `base_type`, without reporting their errors twice. An error behind a cached result
+        is kept, since declaring the property will not report it again.
         """
         error_count = len(errors)
-        text = _order_independent_type_text(convert_to_type_node(py_type))
+        result = is_assignable(convert_to_type_node(declared_type), convert_to_type_node(base_type), frozenset())
         errors[error_count:] = [error for error in errors[error_count:] if error in cached_errors]
-        return text
+        return result
 
     def declare_property(name: str, py_annotation: type | TypeAliasType, is_typeddict_attribute: bool, optionality_default: bool, fallback_comment: str = ""):
         """
@@ -918,7 +1025,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         # A field this class only inherits keeps the type of the winning field.
                         # With multiple inheritance, another base can declare the name with a
                         # field of its own, whose type the winning one need not satisfy, so
-                        # that base's declaration is projected away unless the two agree.
+                        # that base's declaration is projected away unless it does.
                         declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
                         for index, (base, base_hints) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)
@@ -934,8 +1041,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                                 continue
                             base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
                             base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
-                            # Different annotations can emit the same property, such as `int` and `float`.
-                            if base_optional == optional and emitted_type_text(base_type) == emitted_type_text(declared_type):
+                            if (base_optional or not optional) and satisfies(declared_type, base_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None
                     if is_init_var:

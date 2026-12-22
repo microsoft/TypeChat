@@ -2,7 +2,7 @@ import shutil
 import subprocess
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
-from typing import Any, Generic, Literal, TypeVar
+from typing import Any, Generic, Literal, TypedDict, TypeVar
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -10,6 +10,7 @@ from pydantic import TypeAdapter, ValidationError
 from typechat import python_type_to_typescript_schema
 
 T = TypeVar("T")
+Omit = TypeVar("Omit")
 
 
 @dataclass
@@ -251,6 +252,73 @@ class QuotedInitVariableDiamond(UnchangedQuotedInitVariable, ChangedQuotedInitVa
     pass
 
 
+@dataclass
+class StringField:
+    value: str
+
+
+@dataclass
+class NarrowWins(StringField, UnionFieldBase, Generic[Omit]):  # type: ignore
+    other: Omit
+
+
+@dataclass
+class OptionalField:
+    value: int | str = 0
+
+
+@dataclass
+class RequiredWinsOverDefault(StringField, OptionalField, Generic[Omit]):  # type: ignore
+    other: Omit
+
+
+@dataclass
+class Animal:
+    kind: str
+    parent: "Animal | None"
+
+
+@dataclass
+class Dog(Animal):
+    kind: Literal["dog"]  # type: ignore
+    parent: "Dog | None"  # type: ignore
+    age: int = 0
+
+
+class AnimalKind(TypedDict):
+    kind: str
+
+
+@dataclass
+class NestedNarrow:
+    values: list[Literal["a", 1]]
+    pair: tuple[int, str]
+    names: dict[str, None]
+    pet: Dog
+    label: Dog
+    anything: str
+
+
+@dataclass
+class NestedWide:
+    values: list[str | int]
+    pair: list[int | str]
+    names: dict[str, str | None]
+    pet: Animal
+    label: AnimalKind
+    anything: int | Any
+
+
+@dataclass
+class NestedNarrowWins(NestedNarrow, NestedWide, Generic[Omit]):  # type: ignore
+    other: Omit
+
+
+@dataclass
+class NestedWideWins(NestedWide, NestedNarrow):  # type: ignore
+    pass
+
+
 def interface_body(target: type[Any]) -> str:
     result = python_type_to_typescript_schema(target)
     assert not result.errors
@@ -344,9 +412,23 @@ def test_agreeing_bases_do_not_need_the_omit_utility(left: type[Any], right: typ
     assert not python_type_to_typescript_schema(Omit).errors
 
 
-def test_agreeing_bases_allow_a_type_parameter_named_omit() -> None:
-    Omit = TypeVar("Omit")
+@pytest.mark.parametrize(
+    ("target", "header"),
+    [
+        (NarrowWins, "interface NarrowWins<Omit> extends StringField, UnionFieldBase {\n"),
+        (RequiredWinsOverDefault, "interface RequiredWinsOverDefault<Omit> extends StringField, OptionalField {\n"),
+        (NestedNarrowWins, "interface NestedNarrowWins<Omit> extends NestedNarrow, NestedWide {\n"),
+        (
+            NestedWideWins,
+            'interface NestedWideWins extends NestedWide, Omit<NestedNarrow, "values" | "pair" | "names" | "pet" | "label"> {\n',
+        ),
+    ],
+)
+def test_compatible_narrowing_keeps_direct_inheritance(target: type[Any], header: str) -> None:
+    assert interface_body(target).startswith(header)
 
+
+def test_agreeing_bases_allow_a_type_parameter_named_omit() -> None:
     @dataclass
     class GenericNumberFields(AgreeingLeft, FloatRight, Generic[Omit]):  # type: ignore
         other: Omit
@@ -432,6 +514,10 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         NumberFields,
         ReorderedUnionFields,
         AgreeingGenericFields,
+        NarrowWins,
+        RequiredWinsOverDefault,
+        NestedNarrowWins,
+        NestedWideWins,
         UndecoratedInitVariable,
         UndecoratedUnchangedInitVariable,
         UndecoratedInitVariableDiamond,
