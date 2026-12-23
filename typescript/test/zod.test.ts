@@ -501,6 +501,7 @@ describe("getZodSchemaAsTypeScript", () => {
                 Empty: z.record(z.xor([z.string(), z.string()]), z.number()),
                 Except: z.record(z.xor([z.string(), z.literal("b")]), z.number()),
                 Methods: z.record(z.xor([z.string(), z.enum(["toString", "constructor", "b"])]), z.number()),
+                OptionalMethods: z.partialRecord(z.xor([z.literal("toString"), z.literal("a")]), z.number()),
                 Required: z.record(finite, z.number()),
                 PartialKeys: z.partialRecord(finite, z.number()),
                 Disjoint: z.record(z.xor([z.literal("a"), z.literal("c")]), z.number()),
@@ -508,7 +509,7 @@ describe("getZodSchemaAsTypeScript", () => {
             };
             const inputs: unknown[] = [
                 {}, { a: 1 }, { b: 1 }, { a: 1, c: 2 }, { a: 1, b: 2, c: 3 }, { d: 1 }, { a: "wrong" },
-                { toString: 1 }, { constructor: 1 },
+                { toString: 1 }, { constructor: 1 }, { toString: "wrong" },
             ];
             const assignments = Object.entries(cases).flatMap(([name, schema]) =>
                 inputs.map((value, i) => {
@@ -528,6 +529,18 @@ describe("getZodSchemaAsTypeScript", () => {
                 assert.doesNotMatch(text, /never/);
             }
             assert.equal(calls, 0);
+        });
+
+        it("keeps named value types in scope for optional method keys", () => {
+            const K = z.number();
+            const Counts = z.partialRecord(z.xor([z.literal("toString"), z.literal("a")]), K);
+            assertSchemasCompile([getZodSchemaAsTypeScript({ K, Counts }) + `
+                const empty: Counts = {};
+                const inherited: Counts = { a: 1 };
+                const own: Counts = { toString: 1 };
+                // @ts-expect-error explicit property values must still be numbers
+                const invalid: Counts = { toString: "toString" };
+            `]);
         });
 
     });

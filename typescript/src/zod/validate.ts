@@ -327,6 +327,19 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(">");
     }
 
+    // An omitted own key can still be an inherited method, both for a forbidden
+    // key and for an optional entry whose declared value is not a function.
+    function appendOptionalMethodKeys(names: string[], value?: z.ZodType) {
+        let param = "K";
+        while (Object.prototype.hasOwnProperty.call(schema, param)) param += "_";
+        append(`{ [${param} in ${names.map(name => JSON.stringify(name)).join(" | ")}]?: `);
+        if (value) {
+            appendType(value);
+            append(" | ");
+        }
+        append(`(${param} extends keyof globalThis.Object ? globalThis.Object[${param}] : never) }`);
+    }
+
     // Only infer overlap when every branch has a statically known set of string inputs.
     // Parsing candidate keys here could run user refinements or transforms.
     function appendExclusiveStringRecord(record: z.core.$ZodRecordDef): boolean {
@@ -355,18 +368,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             // Each listed key also matches the unrestricted string branch.
             append("(globalThis.Record<string, ");
             appendType(record.valueType as z.ZodType);
-            append("> & { ");
-            // An absent own key can still be an inherited Object method. Requiring
-            // e.g. toString?: never would incorrectly reject even an empty object.
+            append("> & ");
             const excluded = [...counts.keys()];
             if (excluded.some(name => name in Object.prototype)) {
-                append(`[K in ${excluded.map(name => JSON.stringify(name)).join(" | ")}]?: `);
-                append("K extends keyof globalThis.Object ? globalThis.Object[K] : never ");
+                appendOptionalMethodKeys(excluded);
             }
             else {
+                append("{ ");
                 for (const name of excluded) append(`${JSON.stringify(name)}?: never; `);
+                append("}");
             }
-            append("})");
+            append(")");
         }
         else if (strings > 1) {
             append("globalThis.Record<string, never>");
@@ -381,6 +393,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             }
             else if (!unique.length) {
                 append("globalThis.Record<string, never>");
+            }
+            else if (unique.some(name => name in Object.prototype)) {
+                appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
             }
             else {
                 append(`globalThis.Partial<globalThis.Record<${unique.map(key => JSON.stringify(key)).join(" | ")}, `);
