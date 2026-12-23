@@ -340,6 +340,19 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(`(${param} extends keyof globalThis.Object ? globalThis.Object[${param}] : never) }`);
     }
 
+    function appendExcludedKeys(names: string[]) {
+        if (!names.length) return;
+        append(" & ");
+        if (names.some(name => name in Object.prototype)) {
+            appendOptionalMethodKeys(names);
+        }
+        else {
+            append("{ ");
+            for (const name of names) append(`${JSON.stringify(name)}?: never; `);
+            append("}");
+        }
+    }
+
     // Only infer overlap when every branch has a statically known set of string inputs.
     // Parsing candidate keys here could run user refinements or transforms.
     function appendExclusiveStringRecord(record: z.core.$ZodRecordDef): boolean {
@@ -368,16 +381,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             // Each listed key also matches the unrestricted string branch.
             append("(globalThis.Record<string, ");
             appendType(record.valueType as z.ZodType);
-            append("> & ");
-            const excluded = [...counts.keys()];
-            if (excluded.some(name => name in Object.prototype)) {
-                appendOptionalMethodKeys(excluded);
-            }
-            else {
-                append("{ ");
-                for (const name of excluded) append(`${JSON.stringify(name)}?: never; `);
-                append("}");
-            }
+            append(">");
+            appendExcludedKeys([...counts.keys()]);
             append(")");
         }
         else if (strings > 1) {
@@ -394,16 +399,21 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             else if (!unique.length) {
                 append("globalThis.Record<string, never>");
             }
-            else if (unique.some(name => name in Object.prototype)) {
-                // Primitives also inherit methods such as toString, but are not records.
-                append("(object & ");
-                appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
-                append(")");
-            }
             else {
-                append(`globalThis.Partial<globalThis.Record<${unique.map(key => JSON.stringify(key)).join(" | ")}, `);
-                appendType(record.valueType as z.ZodType);
-                append(">>");
+                // Within JSON, primitives and arrays can also have properties such
+                // as length or toString. Neither is a record of named inputs.
+                append("(object & { [globalThis.Symbol.iterator]?: never } & ");
+                if (unique.some(name => name in Object.prototype)) {
+                    appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
+                }
+                else {
+                    append(`globalThis.Partial<globalThis.Record<${unique.map(key => JSON.stringify(key)).join(" | ")}, `);
+                    appendType(record.valueType as z.ZodType);
+                    append(">>");
+                }
+                // Excess property checks alone don't cover assignments through variables.
+                appendExcludedKeys([...counts.keys()].filter(name => counts.get(name) !== 1));
+                append(")");
             }
         }
         return true;
