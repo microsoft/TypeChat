@@ -426,9 +426,31 @@ function completionResult(json: unknown, responsesApi: boolean, metadata: TypeCh
     let content: unknown;
     if (responsesApi) {
         const output = record(json)?.output;
-        const message = Array.isArray(output) ? record(output.find(o => record(o)?.type === "message")) : undefined;
-        const parts = message?.content;
-        content = Array.isArray(parts) ? record(parts.find(c => record(c)?.type === "output_text"))?.text : undefined;
+        // A response can split its text over several output_text parts and
+        // several message items, so join them all in order rather than
+        // returning only the first part.
+        const textParts: string[] = [];
+        let malformed = false;
+        if (Array.isArray(output)) {
+            for (const item of output) {
+                const message = record(item);
+                if (message?.type !== "message" || !Array.isArray(message.content)) {
+                    continue;
+                }
+                for (const part of message.content) {
+                    const contentPart = record(part);
+                    if (contentPart?.type !== "output_text") {
+                        continue;
+                    }
+                    if (typeof contentPart.text === "string") {
+                        textParts.push(contentPart.text);
+                    } else {
+                        malformed = true;
+                    }
+                }
+            }
+        }
+        content = !malformed && textParts.length ? textParts.join("") : undefined;
     } else {
         const choices = record(json)?.choices;
         const choice = record(Array.isArray(choices) ? choices[0] : undefined);
