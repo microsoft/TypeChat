@@ -356,7 +356,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("(globalThis.Record<string, ");
             appendType(record.valueType as z.ZodType);
             append("> & { ");
-            for (const key of counts.keys()) append(`${JSON.stringify(key)}?: never; `);
+            // An absent own key can still be an inherited Object method. Requiring
+            // e.g. toString?: never would incorrectly reject even an empty object.
+            const excluded = [...counts.keys()];
+            if (excluded.some(name => name in Object.prototype)) {
+                append(`[K in ${excluded.map(name => JSON.stringify(name)).join(" | ")}]?: `);
+                append("K extends keyof globalThis.Object ? globalThis.Object[K] : never ");
+            }
+            else {
+                for (const name of excluded) append(`${JSON.stringify(name)}?: never; `);
+            }
             append("})");
         }
         else if (strings > 1) {

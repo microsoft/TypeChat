@@ -500,12 +500,16 @@ describe("getZodSchemaAsTypeScript", () => {
             const cases = {
                 Empty: z.record(z.xor([z.string(), z.string()]), z.number()),
                 Except: z.record(z.xor([z.string(), z.literal("b")]), z.number()),
+                Methods: z.record(z.xor([z.string(), z.enum(["toString", "constructor", "b"])]), z.number()),
                 Required: z.record(finite, z.number()),
                 PartialKeys: z.partialRecord(finite, z.number()),
                 Disjoint: z.record(z.xor([z.literal("a"), z.literal("c")]), z.number()),
                 Inclusive: z.record(z.union([z.string(), z.string()]), z.number()),
             };
-            const inputs = [{}, { a: 1 }, { b: 1 }, { a: 1, c: 2 }, { a: 1, b: 2, c: 3 }, { d: 1 }, { a: "wrong" }];
+            const inputs: unknown[] = [
+                {}, { a: 1 }, { b: 1 }, { a: 1, c: 2 }, { a: 1, b: 2, c: 3 }, { d: 1 }, { a: "wrong" },
+                { toString: 1 }, { constructor: 1 },
+            ];
             const assignments = Object.entries(cases).flatMap(([name, schema]) =>
                 inputs.map((value, i) => {
                     const expected = schema.safeParse(value).success ? "" : "// @ts-expect-error rejected by Zod\n";
