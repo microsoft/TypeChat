@@ -70,13 +70,19 @@ type KeyExpression = string | {
 };
 interface RecordKey {
     expression: KeyExpression;
+    // Reuse a declared name by default. "narrow" removes non-key members from
+    // that type; "inline" uses the projected input instead of the declaration.
     reference?: "narrow" | "inline";
     literal?: string | number;
+    // A union like "a" | number contains a literal, but Zod does not enumerate
+    // its keys to check for missing values.
     hasLiterals?: boolean;
     enumerated?: boolean;
     mayBeEmpty?: boolean;
 }
 
+// A pipe can pass undefined to the next stage or supply a replacement. Track
+// defaults separately because an outer optional wrapper can preserve them.
 type MissingValue = "rejected" | "undefined" | "defaulted" | "handled";
 
 function isUnconstrainedPrimitive(type: z.core.$ZodType): boolean {
@@ -142,7 +148,7 @@ function isValidPropertyName(name: string): boolean {
  * property provides a name for an associated Zod type. The return value is a string containing the TypeScript source
  * code corresponding to the schema. Each property of the schema object is emitted as a named `interface` or `type`
  * declaration for the associated type and is referenced by that name in the emitted type declarations. Other types
- * referenced in the schema are emitted in their structural form.
+ * are emitted structurally, except that shared record-key expressions can receive aliases to avoid repeated expansion.
  * @param schema A schema object where each property provides a name for an associated Zod type.
  * @returns The TypeScript source code corresponding to the schema.
  */
@@ -154,6 +160,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
+    // The bare name is the first choice, so the first retry is RecordInputKey2
+    // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
     const recordKey = memoizeByType(projectRecordKey);
     const missingValue = memoizeByType(recordValueOnMissingInput);
@@ -423,6 +431,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
 
     function addKeyAlias(base: string, expression: KeyExpression): string {
         let alias = base;
+        // Generated aliases and user-supplied type names share a namespace.
         while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
             alias = `${base}${nextAlias++}`;
         }
@@ -433,6 +442,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function keyInput(type: z.core.$ZodType): RecordKey {
         const def = getTypeDef(type);
         switch (def.type) {
+            // A transform from "raw" to "canonical" still expects "raw" in the JSON.
             case "pipe": return recordKey(def.in);
             case "readonly": return recordKey(def.innerType);
             case "default": case "prefault": case "nonoptional":
@@ -473,6 +483,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     ...(reference && { reference }),
                 };
                 if (!union) {
+                    // A union can discard a branch with no keys. An intersection
+                    // needs a key that satisfies both branches.
                     const [left, right] = parts;
                     const a = left.expression, b = right.expression;
                     if (a === "never" || b === "never" || (a === "string" && b === "number") ||
@@ -513,6 +525,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
 
     function appendKey(expression: KeyExpression, declaring = false): void {
         if (typeof expression === "string") return append(expression);
+        // Expand the expression in its own declaration to avoid a self-reference.
         if (!declaring && expression.alias) return append(expression.alias);
         const { operator, terms } = expression;
         terms.forEach((term, i) => {
@@ -531,6 +544,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (key.expression === "never") return append("Record<string, never>");
         const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || missingValue(valueType) !== "rejected");
         if (key.mayBeEmpty) {
+            // Let TypeScript decide whether a more complex intersection reduces
+            // to never, rather than expanding every possible key here.
             append("([");
             appendKey(key.expression);
             append("] extends [never] ? Record<string, never> : ");
