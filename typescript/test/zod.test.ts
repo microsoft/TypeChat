@@ -495,6 +495,37 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("T", z.record(z.string(), z.number())), /type T = Record<string, number>;/);
         });
 
+        it("matches exclusive string record keys against strict assignments", () => {
+            const finite = z.xor([z.enum(["a", "b"]), z.literal(["b", "c"])]);
+            const cases = {
+                Empty: z.record(z.xor([z.string(), z.string()]), z.number()),
+                Except: z.record(z.xor([z.string(), z.literal("b")]), z.number()),
+                Required: z.record(finite, z.number()),
+                PartialKeys: z.partialRecord(finite, z.number()),
+                Disjoint: z.record(z.xor([z.literal("a"), z.literal("c")]), z.number()),
+                Inclusive: z.record(z.union([z.string(), z.string()]), z.number()),
+            };
+            const inputs = [{}, { a: 1 }, { b: 1 }, { a: 1, c: 2 }, { a: 1, b: 2, c: 3 }, { d: 1 }, { a: "wrong" }];
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                inputs.map((value, i) => {
+                    const expected = schema.safeParse(value).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    return `${expected}const ${name}${i}: ${name} = ${JSON.stringify(value)};`;
+                })
+            );
+            assertSchemasCompile([getZodSchemaAsTypeScript(cases) + assignments.join("\n")]);
+        });
+
+        it("does not run key refinements or transforms to infer overlap", () => {
+            let calls = 0;
+            const refined = z.string().refine(() => { calls++; return false; });
+            const transformed = z.string().transform(s => { calls++; return s; });
+            for (const key of [refined, transformed, z.email(), z.string().min(1)]) {
+                const text = schemaOf("T", z.record(z.xor([z.string(), key]), z.number()));
+                assert.doesNotMatch(text, /never/);
+            }
+            assert.equal(calls, 0);
+        });
+
     });
 
     // -----------------------------------------------------------------------

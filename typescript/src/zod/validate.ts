@@ -318,11 +318,68 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendRecordType(recordType: z.ZodType) {
+        const record = recordType._zod.def as z.core.$ZodRecordDef;
+        if (appendExclusiveStringRecord(record)) return;
         append("Record<");
-        appendType((recordType._zod.def as z.core.$ZodRecordDef).keyType as z.ZodType);
+        appendType(record.keyType as z.ZodType);
         append(", ");
-        appendType((recordType._zod.def as z.core.$ZodRecordDef).valueType as z.ZodType);
+        appendType(record.valueType as z.ZodType);
         append(">");
+    }
+
+    // Only infer overlap when every branch has a statically known set of string inputs.
+    // Parsing candidate keys here could run user refinements or transforms.
+    function appendExclusiveStringRecord(record: z.core.$ZodRecordDef): boolean {
+        const key = record.keyType._zod.def as z.core.$ZodUnionDef;
+        if (key.type !== "union" || key.inclusive !== false || key.checks?.length || record.mode === "loose") {
+            return false;
+        }
+        let strings = 0;
+        const counts = new Map<string, number>();
+        for (const option of key.options) {
+            const def = option._zod.def;
+            if (def.checks?.length) return false;
+            if (def.type === "string" && !("format" in def) && !("check" in def)) {
+                strings++;
+            }
+            else if ((def.type === "literal" || def.type === "enum") && option._zod.values) {
+                for (const value of option._zod.values) {
+                    if (typeof value !== "string") return false;
+                    counts.set(value, (counts.get(value) ?? 0) + 1);
+                }
+            }
+            else return false;
+        }
+
+        if (strings === 1) {
+            // Each listed key also matches the unrestricted string branch.
+            append("(globalThis.Record<string, ");
+            appendType(record.valueType as z.ZodType);
+            append("> & { ");
+            for (const key of counts.keys()) append(`${JSON.stringify(key)}?: never; `);
+            append("})");
+        }
+        else if (strings > 1) {
+            append("globalThis.Record<string, never>");
+        }
+        else {
+            const unique = [...counts.keys()].filter(key => counts.get(key) === 1);
+            // Zod checks every declared key in an exhaustive record, even if
+            // absent. One overlapping key therefore makes the record impossible.
+            if (record.keyType._zod.values && !("partial" in record && record.partial)) {
+                if (unique.length === counts.size) return false;
+                append("never");
+            }
+            else if (!unique.length) {
+                append("globalThis.Record<string, never>");
+            }
+            else {
+                append(`globalThis.Partial<globalThis.Record<${unique.map(key => JSON.stringify(key)).join(" | ")}, `);
+                appendType(record.valueType as z.ZodType);
+                append(">>");
+            }
+        }
+        return true;
     }
 
     function appendReadonlyType(readonlyType: z.ZodType) {
