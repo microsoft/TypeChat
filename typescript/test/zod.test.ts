@@ -598,6 +598,29 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("keeps enumerated keys required when checks can reject a coerced missing value", () => {
+            const key = z.enum(["a"]);
+            let checks = 0;
+            const Text = z.record(key, z.coerce.string().min(10));
+            const Flag = z.record(key, z.coerce.boolean().refine(value => { checks++; return value; }));
+            const Plain = z.record(key, z.coerce.string());
+            const out = getZodSchemaAsTypeScript({ Text, Flag, Plain });
+            assert.equal(checks, 0);
+            assert.match(out, /type Text = Record<"a", string>;/);
+            assert.ok(!Text.safeParse({}).success);
+            assert.ok(Text.safeParse({ a: "abcdefghij" }).success);
+            assert.ok(!Flag.safeParse({}).success);
+            assert.ok(Plain.safeParse({}).success);
+            generatedSchemas.push(`${out}
+                // @ts-expect-error "undefined" is only nine characters.
+                const missingText: Text = {};
+                // @ts-expect-error The refinement rejects false.
+                const missingFlag: Flag = {};
+                const valid: Text = { a: "abcdefghij" };
+                const omitted: Plain = {};
+            `);
+        });
+
         it("checks a missing enumerated value through pipes and exclusive unions", () => {
             const key = z.enum(["a"]);
             const Pipe = z.record(key, z.literal(["1", undefined]).pipe(z.coerce.number()));
