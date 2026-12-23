@@ -395,7 +395,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append("globalThis.Record<string, never>");
             }
             else if (unique.some(name => name in Object.prototype)) {
+                // Primitives also inherit methods such as toString, but are not records.
+                append("(object & ");
                 appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
+                append(")");
             }
             else {
                 append(`globalThis.Partial<globalThis.Record<${unique.map(key => JSON.stringify(key)).join(" | ")}, `);

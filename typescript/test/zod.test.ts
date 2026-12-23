@@ -510,6 +510,7 @@ describe("getZodSchemaAsTypeScript", () => {
             const inputs: unknown[] = [
                 {}, { a: 1 }, { b: 1 }, { a: 1, c: 2 }, { a: 1, b: 2, c: 3 }, { d: 1 }, { a: "wrong" },
                 { toString: 1 }, { constructor: 1 }, { toString: "wrong" },
+                1, "text", true, false, null,
             ];
             const assignments = Object.entries(cases).flatMap(([name, schema]) =>
                 inputs.map((value, i) => {
