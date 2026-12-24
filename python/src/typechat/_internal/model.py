@@ -442,7 +442,8 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                         if self._use_responses_api:
                             try:
                                 response_body: object = json.loads(raw)
-                            except ValueError:
+                            except (ValueError, RecursionError):
+                                # Deeply nested input can raise RecursionError instead of ValueError.
                                 return Failure("Responses API returned malformed JSON.")
                             return _responses_completion_result(response_body)
                         return _chat_completion_result(raw)
