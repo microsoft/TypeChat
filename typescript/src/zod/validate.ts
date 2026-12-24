@@ -231,7 +231,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // Union contextual typing can otherwise use Object's method type alone
         // for an own entry such as { toString: 1 }. Emit the value type once.
         appendNewLine();
-        append(`type ${stringRecordAlias}<V> = globalThis.Record<string, V> & { [K in keyof globalThis.Object]?: V | globalThis.Object[K] };`);
+        append(`type ${stringRecordAlias}<V, Supplied extends string = never, Checked extends string = never> = `);
+        append("(globalThis.Record<string, V> & { [K in keyof globalThis.Object]?: V | globalThis.Object[K] })");
+        append(" | ([Supplied] extends [never] ? never : { [K in Supplied | Checked]?: K extends Supplied ? unknown : V });");
         appendNewLine();
     }
     return result;
@@ -722,15 +724,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             // checks their values, while the index checks other literal entries.
             const supplied = sibling && [...counts.keys()].filter(name =>
                 Object.prototype.hasOwnProperty.call(sibling.shape, name) && sibling.shape[name] !== record.valueType);
-            append(supplied?.length ? "((" : "(");
-            append(`${stringRecordAlias}<`);
+            append(`(${stringRecordAlias}<`);
             appendType(record.valueType as z.ZodType);
-            append(">");
-            if (supplied?.length) {
-                append(" | { ");
-                for (const name of supplied) append(`${JSON.stringify(name)}?: unknown; `);
-                append("})");
+            if (sibling && supplied?.length) {
+                // A sibling property is exempt from the index only if the XOR
+                // rejected its key. All other named properties still need V.
+                const checked = Object.keys(sibling.shape).filter(name => !counts.has(name));
+                append(", " + supplied.map(name => JSON.stringify(name)).join(" | "));
+                if (checked.length) append(", " + checked.map(name => JSON.stringify(name)).join(" | "));
             }
+            append(">");
             appendExcludedKeys(excluded);
             append(")");
         }
@@ -756,10 +759,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             // toFixed. Keep ordinary partial records weak so unrelated variables
             // still need at least one property in common.
             append("({ [globalThis.Symbol.iterator]?: never; __proto__?: unknown }");
+            const inherited = [...counts.keys()].some(name => name in Object.prototype);
+            if (inherited) append(" & object");
             if (unique.length) {
                 append(" & ");
-                if (unique.some(name => name in Object.prototype)) append("object & ");
-                else if (unique.some(name => name in Number.prototype)) {
+                if (!inherited && unique.some(name => name in Number.prototype)) {
                     // Reject a numeric input by excluding an undeclared Number
                     // method, keeping the weak type check for indirect assignments.
                     const absent = ["toFixed", "toExponential", "toPrecision"].find(name => !counts.has(name));

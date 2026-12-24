@@ -584,17 +584,26 @@ describe("getZodSchemaAsTypeScript", () => {
             const n = z.number();
             const record = z.record(z.xor([z.string(), z.literal("b")]), n);
             const other = z.object({ b: z.string() });
+            const extra = other.extend({ c: z.string() });
+            const numeric = other.extend({ c: n });
             const cases = {
                 Left: record.and(other),
                 Right: other.and(record),
+                LeftExtra: record.and(extra),
+                RightExtra: extra.and(record),
+                LeftNumeric: record.and(numeric),
+                RightNumeric: numeric.and(record),
+                Excluded: z.partialRecord(z.xor([z.literal("toString"), z.literal("toString")]), n),
+                ExcludedMethod: z.partialRecord(z.xor([z.enum(["valueOf", "a"]), z.literal("valueOf")]), n),
                 Proto: z.record(z.xor([z.literal("__proto__"), z.literal("__proto__")]), n.optional()),
                 Length: z.record(z.xor([z.literal("__proto__"), z.literal("length")]), n),
                 Methods: z.partialRecord(z.xor([z.literal("toFixed"), z.literal("a")]), z.unknown()),
             };
-            const inputs = [
+            const inputs: unknown[] = [
                 {}, { b: "ok" }, { b: "ok", x: 1 }, { b: "ok", x: "wrong" }, { b: 1 },
                 { ["__proto__"]: 1 }, { length: 2 }, { length: 2, ["__proto__"]: 1 },
-                { toFixed: 1 }, 1, "text", [1, 2],
+                { toFixed: 1 }, 1, "text", [1, 2], true, { a: 1 }, { toString: 1 },
+                { b: "ok", c: 2 }, { b: "ok", c: "wrong" },
             ];
             const assignments = Object.entries(cases).flatMap(([name, schema]) =>
                 inputs.map((input, i) => {
