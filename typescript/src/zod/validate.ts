@@ -77,6 +77,7 @@ interface RecordKey {
     literal?: string | number;
     // A union like "a" | number contains a literal, but Zod does not enumerate
     // its keys to check for missing values.
+    hasLiterals?: boolean;
     // Track coverage by domain, even when expression refers to a named type.
     stringKeys?: KeyCoverage;
     numberKeys?: KeyCoverage;
@@ -464,6 +465,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const left = missingValue(def.left), right = missingValue(def.right);
                 if (left === "rejected" || right === "rejected") return "rejected";
                 if (left === "unknown" || right === "unknown") return "unknown";
+                // A replacement and an unchanged undefined need not be mergeable.
+                if (left !== right && (left === "undefined" || right === "undefined")) return "unknown";
                 return left === right ? left : "handled";
             }
             default: return "rejected";
@@ -520,7 +523,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const keys = values.filter(isKeyLiteral);
                 return {
                     expression: keys.map(v => JSON.stringify(v)).join(" | ") || "never",
-                    enumerated: true,
+                    enumerated: true, hasLiterals: keys.length > 0,
                     stringKeys: keys.some(k => typeof k === "string") ? "literal" : undefined,
                     numberKeys: keys.some(k => typeof k === "number") ? "literal" : undefined,
                     ...(keys.length === 1 && { literal: keys[0] }),
@@ -546,6 +549,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 };
                 const common: Omit<RecordKey, "expression"> = {
                     enumerated: union && parts.every(p => p.enumerated),
+                    hasLiterals: parts.some(p => p.hasLiterals),
                     stringKeys: coverage("stringKeys"),
                     numberKeys: coverage("numberKeys"),
                     mayBeEmpty: parts.some(p => p.mayBeEmpty),
@@ -605,16 +609,24 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         });
     }
 
+    function needsPartialRecord(key: RecordKey, def: z.core.$ZodRecordDef): boolean {
+        const optionalKeys = !key.enumerated || isPartialRecord(def);
+        if (optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal")) return true;
+        const missing = missingValue(def.valueType);
+        if (missing !== "unknown" || !optionalKeys) return acceptsMissing(missing);
+        // A default may come from a factory. Preserve the existing optional input
+        // for a defaulted pipe without invoking it or making finite keys optional.
+        const value = getTypeDef(def.valueType);
+        return value.type === "pipe" && missingValue(value.in) === "defaulted";
+    }
+
     function appendRecordType(recordType: z.ZodType) {
         const def = recordType._zod.def as z.core.$ZodRecordDef;
         const { keyType, valueType } = def;
         const key = recordKey(keyType);
         // Record<never, V> would also allow objects with arbitrary properties.
         if (key.expression === "never") return append("Record<string, never>");
-        // Partial on a pure index signature would also allow explicit undefined.
-        const hasLiterals = key.stringKeys === "literal" || key.numberKeys === "literal";
-        const partial = (hasLiterals && (!key.enumerated || isPartialRecord(def))) ||
-            acceptsMissing(missingValue(valueType));
+        const partial = key.hasLiterals && needsPartialRecord(key, def);
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.

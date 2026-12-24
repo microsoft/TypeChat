@@ -608,6 +608,31 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("only adjusts partial records for keys that actually had literals", () => {
+            const key = z.union([z.literal("a"), z.string()]);
+            const pipeline = z.string().default("abc").pipe(z.literal("abc"));
+            const Pipe = z.record(key, pipeline);
+            const conflict = z.string().default("x").and(z.string().optional());
+            const Plain = z.record(z.string(), conflict);
+            const Mixed = z.record(key, conflict);
+            assert.ok(Pipe.safeParse({ a: undefined }).success);
+            assert.ok(Plain.safeParse({ a: "x" }).success);
+            assert.throws(() => Plain.safeParse({ a: undefined }));
+            let calls = 0;
+            const lazyDefault = z.string().default(() => { calls++; return "abc"; });
+            const Factory = z.record(key, lazyDefault.pipe(z.literal("abc")));
+            const out = getZodSchemaAsTypeScript({ Pipe, Plain, Mixed, Factory });
+            assert.equal(calls, 0);
+            generatedSchemas.push(`${out}
+                const supplied: Pipe = { a: undefined };
+                const valid: Plain = { a: "x" };
+                // @ts-expect-error The two outputs, "x" and undefined, cannot be merged.
+                const plain: Plain = { a: undefined };
+                // @ts-expect-error Covering a literal does not change the value schema.
+                const mixed: Mixed = { a: undefined };
+            `);
+        });
+
         it("keeps finite partial keys optional but enforces exhaustive records", () => {
             const key = z.literal(["a", "b"]).nullable().transform(k => k ?? "a");
             const T = z.partialRecord(key, z.number());
