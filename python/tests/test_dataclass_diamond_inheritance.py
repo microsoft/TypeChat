@@ -2,10 +2,11 @@ import shutil
 import subprocess
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from pathlib import Path
-from typing import Any, Generic, Literal, TypedDict, TypeVar
+from typing import Any, Generic, Literal, Never, TypedDict, TypeVar
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
+from typing_extensions import TypeAliasType
 
 from typechat import python_type_to_typescript_schema
 
@@ -126,6 +127,20 @@ class ReorderedUnionRight:
 @dataclass
 class ReorderedUnionFields(UnionFieldBase, ReorderedUnionRight):
     pass
+
+
+Bottom = TypeAliasType("Bottom", Never)
+Top = TypeAliasType("Top", Any)
+Identity = TypeAliasType("Identity", T, type_params=(T,))
+aliased_fields: list[tuple[str, object]] = [
+    ("direct", Bottom),
+    ("both", Bottom | Never),
+    ("bound", Identity[Never]),
+    ("mixed", Bottom | str),
+]
+AnyFields = make_dataclass("AnyFields", [("direct", Any), ("both", Any), ("bound", Any), ("mixed", int | Top)])
+AliasedFields = make_dataclass("AliasedFields", aliased_fields)
+AnyWins = make_dataclass("AnyWins", [], bases=(AnyFields, AliasedFields))
 
 
 @dataclass
@@ -438,6 +453,7 @@ def test_descendant_sees_the_winning_init_variable_of_a_diamond() -> None:
         (AgreeingFields, "interface AgreeingFields extends AgreeingLeft, AgreeingRight {\n"),
         (NumberFields, "interface NumberFields extends AgreeingLeft, FloatRight {\n"),
         (ReorderedUnionFields, "interface ReorderedUnionFields extends UnionFieldBase, ReorderedUnionRight {\n"),
+        (AnyWins, 'interface AnyWins extends AnyFields, Omit<AliasedFields, "direct" | "both" | "bound"> {\n'),
         (AgreeingGenericFields, "interface AgreeingGenericFields extends IntGenericField, AgreeingRight {\n"),
     ],
 )
@@ -589,6 +605,7 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         AgreeingFields,
         NumberFields,
         ReorderedUnionFields,
+        AnyWins,
         AgreeingGenericFields,
         NarrowWins,
         RequiredWinsOverDefault,

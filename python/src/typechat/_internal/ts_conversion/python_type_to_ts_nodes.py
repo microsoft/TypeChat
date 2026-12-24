@@ -434,8 +434,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
     cached_errors: set[str] = set()
-    # What a reference with no type arguments stands for, by its name.
-    referenced_types: dict[str, type | TypeAliasType] = {}
+    # Keep the arguments of each alias application when comparing inherited fields.
+    referenced_types: dict[str, TypeReferenceTarget] = {}
     omit_context: str | None = None
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
@@ -590,7 +590,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 return AnyTypeReferenceNode
 
         if is_generic(py_type):
-            return generic_alias_to_type_reference(py_type)
+            reference = generic_alias_to_type_reference(py_type)
+            if is_type_alias_type(py_type_to_declare):
+                referenced_types[ts_type_to_str(reference)] = py_type
+            return reference
 
         if is_python_type_or_alias(py_type):
             referenced_types[py_type.__name__] = py_type
@@ -737,6 +740,26 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
+    def unaliased_union_members(node: TypeNode) -> collections.abc.Iterator[TypeNode]:
+        """Look through aliases and unions, but not into containers or recursive class fields."""
+        pending = _flattened_union_members(node)
+        seen: set[str] = set()
+        while pending:
+            member = pending.pop()
+            if isinstance(member, TypeReferenceNode):
+                name = ts_type_to_str(member)
+                if name in seen:
+                    continue
+                seen.add(name)
+                reference = referenced_types.get(name)
+                alias = get_origin(reference) or reference
+                if is_type_alias_type(alias):
+                    arguments: dict[object, object] = dict(zip(alias.__type_params__, get_args(reference)))
+                    hint = _substitute_type_arguments(alias.__value__, arguments)
+                    pending.extend(_flattened_union_members(convert_to_type_node(hint)))
+                    continue
+            yield member
+
     # The pairs of types that `is_assignable` has compared, and the ones it took to be true, in order.
     compared: dict[tuple[str, str], bool] = {}
     trail: list[tuple[str, str]] = []
@@ -744,18 +767,14 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     def is_assignable(source: TypeNode, target: TypeNode) -> bool:
         """
         Whether TypeScript certainly accepts a `source` where it expects a `target`.
-        References with different type arguments are not looked into.
+        Class references with different type arguments are not looked into.
 
         A pair counts as true while it is being compared, since recursive types meet it again.
         If it turns out false, what was found true meanwhile may rest on it, and is forgotten.
         """
-        sources, targets = _flattened_union_members(source), _flattened_union_members(target)
         pair = (_order_independent_type_text(source), _order_independent_type_text(target))
-        # A union with `any` in it is `any`.
-        if pair[0] == pair[1] or pair[0] == "never" or AnyTypeReferenceNode in targets:
+        if pair[0] == pair[1] or pair[0] == "never":
             return True
-        if AnyTypeReferenceNode in sources:
-            return pair[1] != "never"
         if pair not in compared:
             compared[pair] = True
             start = len(trail)
@@ -769,6 +788,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     def compare_types(source: TypeNode, target: TypeNode) -> bool:
         """The rules of `is_assignable`, for two types that are not trivially alike."""
+        # A union containing `any` is `any`, which satisfies every target except `never`.
+        if AnyTypeReferenceNode in unaliased_union_members(source):
+            return any(member != NeverTypeReferenceNode for member in unaliased_union_members(target))
+        if AnyTypeReferenceNode in unaliased_union_members(target):
+            return True
+
         sources, targets = _flattened_union_members(source), _flattened_union_members(target)
         if len(sources) > 1:
             return all(is_assignable(member, target) for member in sources)
