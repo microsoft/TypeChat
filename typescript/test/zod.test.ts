@@ -25,7 +25,7 @@ function schemasOf(schema: Record<string, z.ZodType>): string {
     return text;
 }
 
-function assertSchemasCompile(schemas: readonly string[]): void {
+function assertSchemasCompile(schemas: readonly string[], exactOptionalPropertyTypes = false): void {
     const directory = mkdtempSync(join(tmpdir(), "typechat-zod-schema-"));
     try {
         const files = schemas.map((schema, index) => {
@@ -39,6 +39,7 @@ function assertSchemasCompile(schemas: readonly string[]): void {
                 lib: ["es2021"],
                 module: "node16",
                 strict: true,
+                exactOptionalPropertyTypes,
                 skipLibCheck: true,
                 noEmit: true,
                 types: []
@@ -365,6 +366,27 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /x: number; \/\/ x coordinate/);
         });
 
+        it("puts a multi-line field description in comments above the field", () => {
+            const out = schemaOf("T", z.object({
+                x: z.number().describe("x coordinate\nin pixels"),
+            }));
+            assert.match(out, /\/\/ x coordinate\n\s*\/\/ in pixels\n\s*x: number;\n/);
+            assertSchemasCompile([out]);
+        });
+
+        for (const [name, separator] of [["CRLF", "\r\n"], ["CR", "\r"], ["LS", "\u2028"], ["PS", "\u2029"]]) {
+            it(`keeps every line of a description commented when split by ${name}`, () => {
+                const out = schemaOf("T", z.object({
+                    x: z.number().describe(`x coordinate${separator}unit: string;`),
+                    y: z.number().optional().describe(`y coordinate${separator}scale: number;`),
+                }));
+                assert.doesNotMatch(out, /[\r\u2028\u2029]/);
+                assert.match(out, /\/\/ x coordinate\n\s*\/\/ unit: string;\n\s*x: number;\n/);
+                assert.match(out, /\/\/ y coordinate\n\s*\/\/ scale: number;\n\s*y\?: number;\n/);
+                assertSchemasCompile([out]);
+            });
+        }
+
         it("escapes non-identifier property names in interfaces", () => {
             const out = schemaOf("InventoryItem", z.object({
                 "part-number": z.string(),
@@ -527,6 +549,48 @@ describe("getZodSchemaAsTypeScript", () => {
             `]);
         });
 
+        it("matches exclusive record inputs through intersections, unions and variables", () => {
+            const n = z.number();
+            const R = z.record(z.xor([z.string(), z.literal("b")]), n);
+            const required = z.object({ b: n });
+            const cases = {
+                R,
+                Left: R.and(required),
+                Right: required.and(R),
+                Alternative: R.or(z.string()),
+                Finite: z.partialRecord(z.xor([z.literal("a"), z.literal("c")]), n),
+                Proto: z.record(z.xor([z.literal("__proto__"), z.literal("__proto__")]), n.optional()),
+                Overlap: z.record(z.xor([z.literal("b"), z.literal("b")]), n.optional()),
+            };
+            const inputs: unknown[] = [{}, { b: 1 }, { b: "wrong" }, { toString: 1 }, { toString: "wrong" }];
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                inputs.map((value, i) => {
+                    // Zod versions differ on reconciled keys and the special __proto__ key.
+                    const expected = schema.safeParse(value).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    return `${expected}const ${name}${i}: ${name} = ${JSON.stringify(value)};`;
+                })
+            );
+            assert.ok(!cases.Finite.safeParse({ other: 1 }).success);
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const input = { other: 1 };
+                // @ts-expect-error no declared key in common with the partial record
+                const unrelated: Finite = input;
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("keeps allowed method entries available in separately rendered unions", () => {
+            const values = z.record(z.xor([z.string(), z.literal("other")]), z.number()).or(z.string());
+            const first = getZodSchemaAsTypeScript({ First: values, FirstStringRecord: z.boolean() });
+            const second = getZodSchemaAsTypeScript({ Second: values });
+            generatedSchemas.push(first + second + `
+                const one: First = { toString: 1 };
+                const two: Second = { valueOf: 2 };
+                const existing: FirstStringRecord = true;
+            `);
+        });
+
         it("keeps numeric-key retries for coercing string branches", () => {
             const key = z.xor([z.string(), z.coerce.string()]);
             const Counts = z.record(key, z.number());
@@ -559,6 +623,52 @@ describe("getZodSchemaAsTypeScript", () => {
                 // @ts-expect-error explicit property values must still be numbers
                 const invalid: Counts = { toString: "toString" };
             `]);
+        });
+
+        it("accepts an optional empty name alongside numeric inputs for unconstrained coerced keys", () => {
+            const Coerced = z.record(z.coerce.number(), z.number());
+            const Plain = z.record(z.number(), z.number());
+            const Positive = z.record(z.coerce.number().positive(), z.number());
+            assert.deepEqual(Coerced.parse({ "": 7 }), { 0: 7 });
+            for (const name of ["2", "01", "1e2"]) {
+                assert.deepEqual(Coerced.parse({ [name]: 7 }), { [Number(name)]: 7 });
+            }
+            assert.ok(Coerced.safeParse({}).success);
+            assert.ok(!Coerced.safeParse({ nope: 7 }).success);
+            assert.ok(!Coerced.safeParse({ "": "seven" }).success);
+            assert.ok(!Plain.safeParse({ "": 7 }).success);
+            assert.ok(!Positive.safeParse({ "": 7 }).success);
+            generatedSchemas.push(getZodSchemaAsTypeScript({ Coerced, Plain, Positive }) + `
+                const empty: Coerced = { "": 7 }, none: Coerced = {};
+                const numeric: Coerced = { "2": 7, "01": 7, "1e2": 7 };
+                const numericValue: number = numeric[2];
+                // @ts-expect-error Arbitrary nonnumeric keys are not allowed.
+                const badKey: Coerced = { nope: 7 };
+                // @ts-expect-error The empty key still checks the value type.
+                const badValue: Coerced = { "": "seven" };
+                // @ts-expect-error The empty key may be absent.
+                const required: number = none[""];
+                // @ts-expect-error A plain numeric key rejects the empty name.
+                const plain: Plain = { "": 7 };
+                // @ts-expect-error Numeric coercion with a positive check rejects zero.
+                const positive: Positive = { "": 7 };
+            `);
+        });
+
+        it("prints nested coerced record values once and avoids helper-name collisions", () => {
+            const Nested = z.array(z.record(z.coerce.number(), z.record(z.coerce.number(), z.object({
+                uniqueLeaf: z.number(),
+            }))));
+            const out = getZodSchemaAsTypeScript({
+                Nested, TypeChatCoercedNumberRecord: z.boolean(), TypeChatCoercedNumberRecord2: z.string(),
+            });
+            assert.equal(out.match(/uniqueLeaf/g)?.length, 1);
+            generatedSchemas.push(out + `
+                const nested: Nested = [{ "": { "": { uniqueLeaf: 7 }, "1e2": { uniqueLeaf: 8 } } }];
+                const leaf: number = nested[0][""]![100].uniqueLeaf;
+                const existing: TypeChatCoercedNumberRecord = true;
+                const suffixed: TypeChatCoercedNumberRecord2 = "unchanged";
+            `);
         });
 
         it("does not revisit every path through a shared named key schema", () => {

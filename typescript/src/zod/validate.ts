@@ -162,6 +162,9 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     }
 }
 
+// Every line terminator TypeScript recognizes, so no part of a description escapes its `//` comment
+const lineTerminator = /\r\n|[\r\n\u2028\u2029]/;
+
 /**
  * Returns the TypeScript source code corresponding to a Zod schema. The schema is supplied as an object where each
  * property provides a name for an associated Zod type. The return value is a string containing the TypeScript source
@@ -179,6 +182,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
+    let coercedNumberRecordAlias: string | undefined;
+    let stringRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
@@ -194,7 +199,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
         const description = type.description;
         if (description) {
-            for (const comment of description.split("\n")) {
+            for (const comment of description.split(lineTerminator)) {
                 append(`// ${comment}`);
                 appendNewLine();
             }
@@ -215,6 +220,18 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(`type ${name} = `);
         appendKey(expression, true);
         append(";");
+        appendNewLine();
+    }
+    if (coercedNumberRecordAlias) {
+        appendNewLine();
+        append(`type ${coercedNumberRecordAlias}<K extends string | number, V> = globalThis.Record<K, V> & { ""?: V };`);
+        appendNewLine();
+    }
+    if (stringRecordAlias) {
+        // Union contextual typing can otherwise use Object's method type alone
+        // for an own entry such as { toString: 1 }. Emit the value type once.
+        appendNewLine();
+        append(`type ${stringRecordAlias}<V> = globalThis.Record<string, V> & { [K in keyof globalThis.Object]?: V | globalThis.Object[K] };`);
         appendNewLine();
     }
     return result;
@@ -342,7 +359,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;
                 if (wrapperDescription) {
-                    for (const line of wrapperDescription.split("\n")) {
+                    for (const line of wrapperDescription.split(lineTerminator)) {
                         append(`// ${line}`);
                         appendNewLine();
                     }
@@ -353,7 +370,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
                 }
             } else {
-                inlineComment = type.description;
+                const lines = type.description?.split(lineTerminator);
+                if (lines && lines.length > 1) {
+                    // A line comment can't span lines, so a multi-line description goes above the field
+                    for (const line of lines) {
+                        append(`// ${line}`);
+                        appendNewLine();
+                    }
+                }
+                else {
+                    inlineComment = type.description;
+                }
                 append(propertyName);
             }
             append(": ");
@@ -367,12 +394,15 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence) {
-        let first = true;
-        for (const type of types) {
-            if (!first) append(minPrecedence === TypePrecedence.Intersection ? " & " : " | ");
-            appendType(type, minPrecedence);
-            first = false;
+        if (minPrecedence === TypePrecedence.Intersection) {
+            appendIntersectionSide(types[0], types[1]);
+            append(" & ");
+            return appendIntersectionSide(types[1], types[0]);
         }
+        types.forEach((type, index) => {
+            if (index) append(" | ");
+            appendType(type, minPrecedence);
+        });
     }
 
     function appendTupleType(tupleType: z.ZodType) {
@@ -477,12 +507,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         return { ...key, expression: addKeyAlias(`${name}InputKey`, key.expression) };
     }
 
-    function addKeyAlias(base: string, expression: KeyExpression): string {
+    function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias || alias === stringRecordAlias) {
             alias = `${base}${nextAlias++}`;
         }
+        return alias;
+    }
+
+    function addKeyAlias(base: string, expression: KeyExpression): string {
+        const alias = availableAlias(base);
         keyAliases.set(alias, expression);
         return alias;
     }
@@ -600,7 +635,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("] extends [never] ? Record<string, never> : ");
         }
         if (partial) append("globalThis.Partial<");
-        append("Record<");
+        const keyDef = getTypeDef(keyType);
+        // Blank input coerces to zero. Keep only that extra property optional;
+        // the ordinary projected key and the value type are each emitted once.
+        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(keyType)
+            ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord"))
+            : "Record";
+        append(record + "<");
         appendKey(key.expression);
         append(", ");
         appendType(valueType as z.ZodType);
@@ -635,9 +676,19 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
     }
 
+    function appendIntersectionSide(type: z.core.$ZodType, other: z.core.$ZodType) {
+        const def = getTypeDef(type);
+        const sibling = getTypeDef(other);
+        // Starting in Zod 4.5 an object can supply a key rejected by a record
+        // on the other side. This applies even if the record has a named alias.
+        if (def.type === "record" && sibling.type === "object" && type._zod.version.minor >= 5 &&
+            appendExclusiveStringRecord(def, sibling)) return;
+        appendType(type as z.ZodType, TypePrecedence.Intersection);
+    }
+
     // Only infer overlap when every branch has a statically known set of string inputs.
     // Parsing candidate keys here could run user refinements or transforms.
-    function appendExclusiveStringRecord(record: z.core.$ZodRecordDef): boolean {
+    function appendExclusiveStringRecord(record: z.core.$ZodRecordDef, sibling?: z.core.$ZodObjectDef): boolean {
         const key = record.keyType._zod.def as z.core.$ZodUnionDef;
         if (key.type !== "union" || key.inclusive !== false || key.checks?.length || record.mode === "loose") {
             return false;
@@ -660,24 +711,39 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             else return false;
         }
 
+        if (sibling && strings !== 1) return false;
         if (strings === 1) {
-            // Each listed key also matches the unrestricted string branch.
-            append("(globalThis.Record<string, ");
+            // Only drop exclusions for keys supplied by the other object.
+            const excluded = [...counts.keys()].filter(name => !sibling || !Object.prototype.hasOwnProperty.call(sibling.shape, name));
+            if (sibling && excluded.length === counts.size) return false;
+            stringRecordAlias ??= availableAlias(`${entries[0][0]}StringRecord`);
+            append(`(${stringRecordAlias}<`);
             appendType(record.valueType as z.ZodType);
             append(">");
-            appendExcludedKeys([...counts.keys()]);
+            appendExcludedKeys(excluded);
             append(")");
         }
         else if (strings > 1) {
             append("globalThis.Record<string, never>");
         }
         else {
+            // Since Zod 4.5 an exhaustive record skips __proto__ before
+            // running the key schema, so it cannot cause an XOR conflict.
+            const skippedPrototype = record.keyType._zod.version.minor >= 5 && counts.delete("__proto__");
             const unique = [...counts.keys()].filter(key => counts.get(key) === 1);
             // Zod checks every declared key in an exhaustive record, even if
             // absent. One overlapping key therefore makes the record impossible.
             if (!isPartialRecord(record)) {
-                if (unique.length === counts.size) return false;
-                append("never");
+                if (unique.length !== counts.size) append("never");
+                else if (!skippedPrototype) return false;
+                else if (!unique.length) append("globalThis.Record<string, never>");
+                else {
+                    const optional = acceptsMissing(missingValue(record.valueType));
+                    if (optional) append("globalThis.Partial<");
+                    append(`globalThis.Record<${unique.map(name => JSON.stringify(name)).join(" | ")}, `);
+                    appendType(record.valueType as z.ZodType);
+                    append(optional ? ">>" : ">");
+                }
             }
             else if (!unique.length) {
                 append("globalThis.Record<string, never>");
@@ -685,8 +751,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             else {
                 // Within JSON, primitives and arrays can also have properties such
                 // as length or toString. Neither is a record of named inputs.
-                append("(object & { [globalThis.Symbol.iterator]?: never } & ");
+                // Keep ordinary partial records weak so TypeScript rejects
+                // variables that share no declared keys. Methods need a separate
+                // object guard because primitives inherit them as well.
+                append("({ [globalThis.Symbol.iterator]?: never } & ");
                 if (unique.some(name => name in Object.prototype)) {
+                    append("object & ");
                     appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
                 }
                 else {
