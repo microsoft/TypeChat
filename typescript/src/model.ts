@@ -129,7 +129,7 @@ export function createLanguageModel(env: Record<string, string | undefined>, opt
         const apiKey = env.OPENAI_API_KEY ?? missingEnvironmentVariable("OPENAI_API_KEY");
         const model = env.OPENAI_MODEL ?? missingEnvironmentVariable("OPENAI_MODEL");
         const org = env.OPENAI_ORGANIZATION ?? "";
-        const endPoint = env.OPENAI_ENDPOINT ?? "https://api.openai.com/v1/chat/completions";
+        const endPoint = env.OPENAI_ENDPOINT || "https://api.openai.com/v1/chat/completions";
         return createOpenAILanguageModel(apiKey, model, endPoint, org, modelOptions);
     }
     if (env.AZURE_OPENAI_API_KEY) {
