@@ -555,6 +555,34 @@ describe("getZodSchemaAsTypeScript", () => {
             }
         });
 
+        it("does not widen record values when an index covers the literal keys", () => {
+            const Name = z.string();
+            const Named = z.union([z.literal("a"), Name]);
+            const A = z.record(Named, z.number());
+            const B = z.record(z.union([z.number(), z.literal(1)]), z.number());
+            const C = z.record(z.union([z.literal("a"), z.number()]), z.number());
+            const D = z.record(z.intersection(Name, z.literal("a")), z.number());
+            for (const type of [A, B, C, D]) assert.ok(type.safeParse({}).success);
+            assert.ok(A.safeParse({ a: 1, b: 2 }).success);
+            assert.ok(!A.safeParse({ a: undefined }).success);
+            assert.ok(!A.safeParse({ b: undefined }).success);
+            assert.ok(!B.safeParse({ "2": undefined }).success);
+            assert.ok(C.safeParse({ "2": 3 }).success);
+            const out = getZodSchemaAsTypeScript({ Name, Named, A, B, C, D });
+            generatedSchemas.push(`${out}
+                const a: A = { a: 1, b: 2 };
+                const empty: A = {};
+                // @ts-expect-error An explicitly present value must be a number.
+                const named: A = { a: undefined };
+                // @ts-expect-error Other keys have the same value type.
+                const other: A = { b: undefined };
+                // @ts-expect-error Numeric index signatures have the same constraint.
+                const numeric: B = { 2: undefined };
+                const c: C = { "2": 3 };
+                const d: D = {};
+            `);
+        });
+
         it("keeps finite partial keys optional but enforces exhaustive records", () => {
             const key = z.literal(["a", "b"]).nullable().transform(k => k ?? "a");
             const T = z.partialRecord(key, z.number());

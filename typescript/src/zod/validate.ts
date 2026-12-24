@@ -76,7 +76,9 @@ interface RecordKey {
     literal?: string | number;
     // A union like "a" | number contains a literal, but Zod does not enumerate
     // its keys to check for missing values.
-    hasLiterals?: boolean;
+    // Track coverage by domain, even when expression refers to a named type.
+    stringKeys?: "index" | "literal" | undefined;
+    numberKeys?: "index" | "literal" | undefined;
     enumerated?: boolean;
     mayBeEmpty?: boolean;
 }
@@ -182,6 +184,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
+    const allKeys: RecordKey = {
+        expression: "string | number", stringKeys: "index", numberKeys: "index", reference: "inline",
+    };
     const recordKey = memoizeByType(projectRecordKey);
     const missingValue = memoizeByType((type): MissingValue => {
         const result = recordValueOnMissingInput(type);
@@ -500,11 +505,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return { ...key, reference: key.reference ?? "narrow" };
             }
             case "string":
-                return def.coerce ? { expression: "string | number", reference: "inline" } : { expression: "string" };
+                return def.coerce ? allKeys : { expression: "string", stringKeys: "index" };
             case "number":
-                return def.coerce ? { expression: "number | `${number}`", reference: "inline" } : { expression: "number" };
+                return def.coerce ? { expression: "number | `${number}`", numberKeys: "index", reference: "inline" }
+                    : { expression: "number", numberKeys: "index" };
             case "boolean": case "bigint": case "date":
-                return { expression: def.coerce ? "string | number" : "never", reference: "inline" };
+                return def.coerce ? allKeys : { expression: "never", reference: "inline" };
             case "null": case "undefined":
                 return { expression: "never", enumerated: true, reference: "narrow" };
             case "literal": case "enum": {
@@ -512,7 +518,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const keys = values.filter(isKeyLiteral);
                 return {
                     expression: keys.map(v => JSON.stringify(v)).join(" | ") || "never",
-                    enumerated: true, hasLiterals: keys.length > 0,
+                    enumerated: true,
+                    stringKeys: keys.some(k => typeof k === "string") ? "literal" : undefined,
+                    numberKeys: keys.some(k => typeof k === "number") ? "literal" : undefined,
                     ...(keys.length === 1 && { literal: keys[0] }),
                     ...(keys.length !== values.length && { reference: "narrow" }),
                     ...(def.type === "enum" && Object.keys(def.entries).length !== keys.length && { reference: "inline" }),
@@ -524,9 +532,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const terms = [...new Set(parts.map(p => p.expression).filter(t => t !== "never"))];
                 const reference = parts.some(p => p.reference === "inline") ? "inline" :
                     parts.some(p => p.reference === "narrow") ? "narrow" : undefined;
+                // One index covers its literals in a union. In an intersection
+                // every branch must admit the index for it to remain broad.
+                const coverage = (kind: "stringKeys" | "numberKeys") => {
+                    const broad = (part: RecordKey) => part[kind] === "index";
+                    if (union ? parts.some(broad) : parts.every(broad)) return "index";
+                    return parts.some(p => p[kind] === "literal") ? "literal" : undefined;
+                };
                 const common: Omit<RecordKey, "expression"> = {
                     enumerated: union && parts.every(p => p.enumerated),
-                    hasLiterals: parts.some(p => p.hasLiterals),
+                    stringKeys: coverage("stringKeys"),
+                    numberKeys: coverage("numberKeys"),
                     mayBeEmpty: parts.some(p => p.mayBeEmpty),
                     ...(reference && { reference }),
                 };
@@ -567,7 +583,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return { expression: "never", reference: "inline" };
             default:
                 // Zod can retry a numeric JSON property name as a number.
-                return { expression: "string | number", reference: "inline" };
+                return allKeys;
         }
     }
 
@@ -590,7 +606,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const key = recordKey(keyType);
         // Record<never, V> would also allow objects with arbitrary properties.
         if (key.expression === "never") return append("Record<string, never>");
-        const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
+        // Partial on a pure index signature would also allow explicit undefined.
+        const hasLiterals = key.stringKeys === "literal" || key.numberKeys === "literal";
+        const partial = hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.
