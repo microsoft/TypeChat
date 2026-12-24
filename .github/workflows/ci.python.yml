@@ -52,6 +52,9 @@ jobs:
           echo $HATCH_ENV
           echo "$HATCH_ENV/bin" >> $GITHUB_PATH
 
+      - name: Install Node Dependencies
+        run: npm ci
+
       - name: Get Pyright Version
         id: pyright-version
         run: |
