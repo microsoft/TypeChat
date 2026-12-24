@@ -754,7 +754,11 @@ def test_http_errors_never_switch_apis_or_expose_provider_payloads(status: int, 
     assert all("input" in json.loads(request.content) and "messages" not in json.loads(request.content) for request in requests)
 
 
-@pytest.mark.parametrize("raw", [b"not JSON: private-marker", b"\xff", b'{"output":'])
+@pytest.mark.parametrize(
+    "raw",
+    [b"not JSON: private-marker", b"\xff", b'{"output":', b'{"output":' + b"[" * 32768],
+    ids=["text", "invalid-utf8", "truncated", "deeply-nested"],
+)
 def test_http_invalid_json_is_a_fixed_failure_without_a_retry(raw: bytes, mock_client: MockClient):
     requests: list[httpx.Request] = []
 
