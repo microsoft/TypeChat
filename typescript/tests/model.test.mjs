@@ -796,6 +796,18 @@ describe("createLanguageModel environment variable routing", () => {
         assert.equal(capturedRequests[0].url, customUrl);
     });
 
+    test("blank OPENAI_ENDPOINT uses the default endpoint", async () => {
+        setupFetch([makeChatCompletionsResponse("OK")]);
+        const model = createLanguageModel({
+            OPENAI_API_KEY: "sk-test",
+            OPENAI_MODEL: "gpt-4",
+            OPENAI_ENDPOINT: "",
+        });
+        const result = await model.complete("test");
+        assert.equal(result.success, true);
+        assert.equal(capturedRequests[0].url, "https://api.openai.com/v1/chat/completions");
+    });
+
     test("OPENAI_ENDPOINT pointing to custom /responses URL uses Responses API", async () => {
         setupFetch([makeResponsesAPIResponse("OK")]);
         const customUrl = "https://proxy.example.com/v1/responses";

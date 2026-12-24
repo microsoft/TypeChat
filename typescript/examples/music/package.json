@@ -16,7 +16,7 @@
   "author": "",
   "license": "MIT",
   "dependencies": {
-    "axios": "^1.20.0",
+    "axios": "^1.22.0",
     "chalk": "^2.3.1",
     "dotenv": "^16.3.1",
     "express": "^4.22.3",
