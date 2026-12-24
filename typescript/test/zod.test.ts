@@ -609,6 +609,32 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("keeps the surviving index strict when literal sets are disjoint", () => {
+            const byNumber = z.literal("a").or(z.number()).and(z.literal("b").or(z.number()));
+            const byString = z.literal(1).or(z.string()).and(z.literal(2).or(z.string()));
+            const Numeric = z.record(byNumber, z.number());
+            const Text = z.record(byString, z.number());
+            const WithDefault = z.record(byNumber, z.number().default(0));
+            const Shared = z.record(z.enum(["a", "b"]).or(z.number()).and(z.enum(["b", "c"]).or(z.number())), z.number());
+            assert.ok(!Numeric.safeParse({ 2: undefined }).success);
+            assert.ok(!Text.safeParse({ a: undefined }).success);
+            assert.ok(WithDefault.safeParse({ 2: undefined }).success);
+            assert.ok(Shared.safeParse({ 2: 3 }).success);
+            assert.ok(Shared.safeParse({ b: 1 }).success);
+            const out = getZodSchemaAsTypeScript({ Numeric, Text, WithDefault, Shared });
+            const source = out + `
+                // @ts-expect-error Only the number index survives.
+                const invalidNumber: Numeric = { 2: undefined };
+                // @ts-expect-error Only the string index survives.
+                const invalidString: Text = { a: undefined };
+                const supplied: WithDefault = { 2: undefined };
+                const omitted: Shared = { 2: 3 };
+                const present: Shared = { b: 1 };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("only adjusts partial records for keys that actually had literals", () => {
             const key = z.union([z.literal("a"), z.string()]);
             const pipeline = z.string().default("abc").pipe(z.literal("abc"));

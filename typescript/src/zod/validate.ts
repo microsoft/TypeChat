@@ -183,6 +183,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
+    let mixedRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
@@ -231,6 +232,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             appendTypeDefinition(type);
             append(";");
         }
+        appendNewLine();
+    }
+    if (mixedRecordAlias) {
+        appendNewLine();
+        append(`type ${mixedRecordAlias}<K extends string | number, V> = globalThis.Partial<globalThis.Record<K, V>>`);
+        append(" & globalThis.Record<globalThis.Extract<string | number, K>, V>;");
         appendNewLine();
     }
     for (const [name, expression] of keyAliases) {
@@ -510,12 +517,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         return { ...key, expression: addKeyAlias(`${name}InputKey`, key.expression) };
     }
 
-    function addKeyAlias(base: string, expression: KeyExpression): string {
+    function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === mixedRecordAlias) {
             alias = `${base}${nextAlias++}`;
         }
+        return alias;
+    }
+
+    function addKeyAlias(base: string, expression: KeyExpression): string {
+        const alias = availableAlias(base);
         keyAliases.set(alias, expression);
         return alias;
     }
@@ -633,9 +645,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         });
     }
 
-    function needsPartialRecord(key: RecordKey, def: z.core.$ZodRecordDef): boolean {
-        const optionalKeys = !key.enumerated || isPartialRecord(def);
-        if (optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal")) return true;
+    function permitsMissingValue(def: z.core.$ZodRecordDef, optionalKeys: boolean): boolean {
         const missing = missingValue(def.valueType);
         if (missing !== "unknown" || !optionalKeys) return acceptsMissing(missing);
         let value = getTypeDef(def.valueType);
@@ -653,7 +663,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const key = recordKey(keyType);
         // Record<never, V> would also allow objects with arbitrary properties.
         if (key.expression === "never") return append("Record<string, never>");
-        const partial = key.hasLiterals && needsPartialRecord(key, def);
+        const optionalKeys = !key.enumerated || isPartialRecord(def);
+        const optionalValues = key.hasLiterals && permitsMissingValue(def, optionalKeys);
+        const optionalLiterals = optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal");
+        // Intersections can eliminate every literal but leave an index. Keep
+        // the index strict without expanding the key or value a second time.
+        const mixed = optionalLiterals && !optionalValues && (key.stringKeys === "index" || key.numberKeys === "index");
+        const partial = !mixed && (optionalValues || optionalLiterals);
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.
@@ -662,7 +678,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("] extends [never] ? Record<string, never> : ");
         }
         if (partial) append("globalThis.Partial<");
-        append("Record<");
+        if (mixed) mixedRecordAlias ??= availableAlias(`${entries[0][0]}MixedRecord`);
+        append(mixed ? `${mixedRecordAlias}<` : "Record<");
         appendKey(key.expression);
         append(", ");
         appendType(valueType as z.ZodType);
