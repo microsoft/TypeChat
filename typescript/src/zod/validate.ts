@@ -197,16 +197,24 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // coercion branch can leave undefined unchanged for an intersection.
         if (def.type === "string" && def.coerce && def.checks?.length && !("format" in def)) {
             const length = String(undefined).length;
+            let uncertain = false;
             for (const check of def.checks) {
+                // A refinement can reject but cannot replace the string. Keep
+                // looking for a decisive length failure without invoking it.
                 const rule = (check as z.core.$ZodChecks)._zod.def;
+                if ("type" in rule && rule.type === "custom") {
+                    uncertain = true;
+                    continue;
+                }
                 switch (rule.check) {
                     case "min_length": if (length < rule.minimum) return "rejected"; break;
                     case "max_length": if (length > rule.maximum) return "rejected"; break;
                     case "length_equals": if (length !== rule.length) return "rejected"; break;
+                    // An overwrite can change the length seen by subsequent checks.
                     default: return "unknown";
                 }
             }
-            return "coercedString";
+            return uncertain ? "unknown" : "coercedString";
         }
         const result = recordValueOnMissingInput(type);
         // A refinement can invalidate a match, but cannot rescue a rejected input.

@@ -685,6 +685,34 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+        it("sees decisive length checks after refinements without running them", () => {
+            const key = z.enum(["a"]);
+            let calls = 0;
+            const refine = () => { calls++; return true; };
+            const text = z.coerce.string().min(9).refine(refine);
+            const Min = z.record(key, text.min(10).or(z.undefined()).and(z.undefined()));
+            const Max = z.record(key, z.coerce.string().refine(refine).max(8).or(z.undefined()).and(z.undefined()));
+            const Exact = z.record(key, text.length(10).or(z.undefined()).and(z.undefined()));
+            const Uncertain = z.record(key, text.length(9));
+            const changed = text.overwrite(value => { calls++; return value + "!"; });
+            const Changed = z.record(key, changed.min(10).or(z.undefined()).and(z.undefined()));
+            const out = getZodSchemaAsTypeScript({ Min, Max, Exact, Uncertain, Changed });
+            assert.equal(calls, 0);
+            for (const schema of [Min, Max, Exact]) assert.ok(schema.safeParse({}).success);
+            assert.throws(() => Changed.safeParse({}));
+            const source = out + `
+                const min: Min = {};
+                const max: Max = {};
+                const exact: Exact = {};
+                // @ts-expect-error Passing length alone does not prove the refinement accepts.
+                const uncertain: Uncertain = {};
+                // @ts-expect-error An overwrite may change the length before the last check.
+                const changed: Changed = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("requires mergeable outputs before omitting a finite record key", () => {
             const key = z.enum(["a"]);
             const text = z.coerce.string().min(9);
