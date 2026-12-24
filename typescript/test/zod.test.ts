@@ -836,6 +836,38 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /name: string \| null;/);
         });
 
+        it("preserves omittable inputs inside nullable wrappers", () => {
+            let calls = 0;
+            const Order = z.object({
+                coupon: z.string().optional().nullable(),
+                name: z.string().nullable(),
+                gift: z.string().default(() => { calls++; return "SAVE"; }).nullable(),
+                note: z.string().optional().nullable().readonly(),
+            });
+            const out = getZodSchemaAsTypeScript({ Order });
+            assert.equal(calls, 0, "schema emission must not evaluate defaults");
+            assert.match(out, /coupon\?: string \| undefined \| null;/);
+            assert.match(out, /name: string \| null;/);
+            assert.match(out, /gift\?: string \| null;/);
+            assert.match(out, /note\?: Readonly<string \| undefined \| null>;/);
+            assert.ok(Order.safeParse({ name: null }).success);
+            assert.ok(Order.safeParse({ coupon: null, name: "example", gift: null, note: null }).success);
+            assert.ok(Order.safeParse({ coupon: "SAVE", name: "example", gift: "SAVE", note: "example" }).success);
+            assert.ok(!Order.safeParse({ coupon: 42, name: null }).success);
+            assert.ok(!Order.safeParse({}).success);
+            generatedSchemas.push(`${out}
+                const omitted: Order = { name: null };
+                const full: Order = { coupon: "SAVE", name: "example", gift: null, note: null };
+                const explicitUndefined: Order = { coupon: undefined, name: null };
+                // @ts-expect-error coupon must be a string, null, or undefined
+                const invalid: Order = { coupon: 42, name: null };
+                // @ts-expect-error a nullable property without an optional input cannot be omitted
+                const missing: Order = {};
+                // @ts-expect-error gift must be a string or null
+                const invalidGift: Order = { name: null, gift: 42 };
+            `);
+        });
+
         it("parenthesizes a nullable element type", () => {
             assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
         });

@@ -157,6 +157,8 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
             return type;
         case "readonly":
             return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
+        case "nullable":
+            return getOptionalInput((type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType);
         case "pipe":
             return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
     }
