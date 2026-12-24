@@ -717,9 +717,20 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             const excluded = [...counts.keys()].filter(name => !sibling || !Object.prototype.hasOwnProperty.call(sibling.shape, name));
             if (sibling && excluded.length === counts.size) return false;
             stringRecordAlias ??= availableAlias(`${entries[0][0]}StringRecord`);
-            append(`(${stringRecordAlias}<`);
+            // A string index cannot omit a literal. For a different sibling
+            // schema, also allow its keys as a finite alternative. The sibling
+            // checks their values, while the index checks other literal entries.
+            const supplied = sibling && [...counts.keys()].filter(name =>
+                Object.prototype.hasOwnProperty.call(sibling.shape, name) && sibling.shape[name] !== record.valueType);
+            append(supplied?.length ? "((" : "(");
+            append(`${stringRecordAlias}<`);
             appendType(record.valueType as z.ZodType);
             append(">");
+            if (supplied?.length) {
+                append(" | { ");
+                for (const name of supplied) append(`${JSON.stringify(name)}?: unknown; `);
+                append("})");
+            }
             appendExcludedKeys(excluded);
             append(")");
         }
@@ -729,45 +740,45 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         else {
             // Since Zod 4.5 an exhaustive record skips __proto__ before
             // running the key schema, so it cannot cause an XOR conflict.
-            const skippedPrototype = record.keyType._zod.version.minor >= 5 && counts.delete("__proto__");
+            const partial = isPartialRecord(record);
+            // Partial records ignore this input even if it isn't a declared key.
+            const skippedPrototype = (partial || record.keyType._zod.version.minor >= 5) && counts.delete("__proto__");
             const unique = [...counts.keys()].filter(key => counts.get(key) === 1);
             // Zod checks every declared key in an exhaustive record, even if
             // absent. One overlapping key therefore makes the record impossible.
-            if (!isPartialRecord(record)) {
-                if (unique.length !== counts.size) append("never");
-                else if (!skippedPrototype) return false;
-                else if (!unique.length) append("globalThis.Record<string, never>");
+            if (!partial && unique.length !== counts.size) {
+                append("never");
+                return true;
+            }
+            if (!partial && !skippedPrototype) return false;
+
+            // Strings and arrays are iterable. Numbers can share methods such as
+            // toFixed. Keep ordinary partial records weak so unrelated variables
+            // still need at least one property in common.
+            append("({ [globalThis.Symbol.iterator]?: never; __proto__?: unknown }");
+            if (unique.length) {
+                append(" & ");
+                if (unique.some(name => name in Object.prototype)) append("object & ");
+                else if (unique.some(name => name in Number.prototype)) {
+                    // Reject a numeric input by excluding an undeclared Number
+                    // method, keeping the weak type check for indirect assignments.
+                    const absent = ["toFixed", "toExponential", "toPrecision"].find(name => !counts.has(name));
+                    append(absent ? `{ ${absent}?: never } & ` : "object & ");
+                }
+                const optional = partial || acceptsMissing(missingValue(record.valueType));
+                if (optional && unique.some(name => name in Object.prototype)) {
+                    appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
+                }
                 else {
-                    const optional = acceptsMissing(missingValue(record.valueType));
                     if (optional) append("globalThis.Partial<");
                     append(`globalThis.Record<${unique.map(name => JSON.stringify(name)).join(" | ")}, `);
                     appendType(record.valueType as z.ZodType);
                     append(optional ? ">>" : ">");
                 }
             }
-            else if (!unique.length) {
-                append("globalThis.Record<string, never>");
-            }
-            else {
-                // Within JSON, primitives and arrays can also have properties such
-                // as length or toString. Neither is a record of named inputs.
-                // Keep ordinary partial records weak so TypeScript rejects
-                // variables that share no declared keys. Methods need a separate
-                // object guard because primitives inherit them as well.
-                append("({ [globalThis.Symbol.iterator]?: never } & ");
-                if (unique.some(name => name in Object.prototype)) {
-                    append("object & ");
-                    appendOptionalMethodKeys(unique, record.valueType as z.ZodType);
-                }
-                else {
-                    append(`globalThis.Partial<globalThis.Record<${unique.map(key => JSON.stringify(key)).join(" | ")}, `);
-                    appendType(record.valueType as z.ZodType);
-                    append(">>");
-                }
-                // Excess property checks alone don't cover assignments through variables.
-                appendExcludedKeys([...counts.keys()].filter(name => counts.get(name) !== 1));
-                append(")");
-            }
+            // Excess property checks alone don't cover assignments through variables.
+            if (partial) appendExcludedKeys([...counts.keys()].filter(name => counts.get(name) !== 1));
+            append(")");
         }
         return true;
     }

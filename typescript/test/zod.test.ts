@@ -580,6 +580,38 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+        it("compares sibling values, ignored keys and primitive properties with Zod", () => {
+            const n = z.number();
+            const record = z.record(z.xor([z.string(), z.literal("b")]), n);
+            const other = z.object({ b: z.string() });
+            const cases = {
+                Left: record.and(other),
+                Right: other.and(record),
+                Proto: z.record(z.xor([z.literal("__proto__"), z.literal("__proto__")]), n.optional()),
+                Length: z.record(z.xor([z.literal("__proto__"), z.literal("length")]), n),
+                Methods: z.partialRecord(z.xor([z.literal("toFixed"), z.literal("a")]), z.unknown()),
+            };
+            const inputs = [
+                {}, { b: "ok" }, { b: "ok", x: 1 }, { b: "ok", x: "wrong" }, { b: 1 },
+                { ["__proto__"]: 1 }, { length: 2 }, { length: 2, ["__proto__"]: 1 },
+                { toFixed: 1 }, 1, "text", [1, 2],
+            ];
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                inputs.map((input, i) => {
+                    const expected = schema.safeParse(input).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    const source = JSON.stringify(input).replace('"__proto__":', '["__proto__"]:');
+                    return `${expected}const ${name}${i}: ${name} = ${source};`;
+                })
+            );
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const indirect = { other: 1 };
+                // @ts-expect-error A numeric method key should not admit unrelated variables.
+                const unrelated: Methods = indirect;
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("keeps allowed method entries available in separately rendered unions", () => {
             const values = z.record(z.xor([z.string(), z.literal("other")]), z.number()).or(z.string());
             const first = getZodSchemaAsTypeScript({ First: values, FirstStringRecord: z.boolean() });
