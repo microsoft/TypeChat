@@ -88,7 +88,7 @@ preview; prefer a fresh public proposal for development.
 
 | I want to... | My next action | What I get |
 | --- | --- | --- |
-| See who needs to act on a changed issue | After [separate activation](./AUTOMATION.md#event-driven-issue-triage), open **Actions > TypeChat issue triage** and select the latest run for the issue. | A checked advisory summary, not a public reply. Off by default; no backfill. |
+| See who needs to act on a changed issue | Open **Actions > TypeChat issue triage** and select the latest run for the issue. [Issue triage](./AUTOMATION.md#event-driven-issue-triage) is enabled. | A checked advisory summary, not a public reply. No backfill. |
 | See whether a Q&A or General user needs help | After [separate activation](./AUTOMATION.md#event-driven-discussion-support), open **Actions > TypeChat discussion support** and check the latest run. | A support assessment and, when needed, a suggested reply with source links. Review before responding. Nothing is posted or marked answered; no backlog sweep. |
 | Decide what to tackle | [Run a backlog assessment](#refresh-the-backlog-live). | An advisory report, not acceptance. Artifacts follow public repository visibility. |
 | Have the agent answer an issue or Discussion | [Request one direct reply](#reply-directly); the Issue path is live-verified. | One checked conversational response, without accepting work. |

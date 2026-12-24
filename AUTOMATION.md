@@ -80,7 +80,7 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | 2026-11-02 | Acceptance and build acknowledgments | Merged through [#510](https://github.com/microsoft/TypeChat/pull/510). A thumbs-up on the [#75 acceptance command](https://github.com/microsoft/TypeChat/issues/75#issuecomment-6592727753) confirmed recorded acceptance; a rocket on the [build command](https://github.com/microsoft/TypeChat/issues/75#issuecomment-6592903964) acknowledged startup, not success. Discussion acknowledgment remains unverified live. |
 | 2026-11-03 | [Successful App publication and human review](#successful-app-publication-and-human-review) | [Run 41559378978](https://github.com/microsoft/TypeChat/actions/runs/41559378978) created [#513](https://github.com/microsoft/TypeChat/pull/513). Normal CI and Copilot reviews ran, human follow-up fixes were verified, and the owner approved and merged the PR. Original automated evidence remains bound to its original commit; activation is again unset. |
 | Prepared, not live-verified | [Public proposal rounds](#public-proposal-rounds-prepared) | Owner-triggered Issue proposals, visible-version acceptance/build commands, and preserved legacy review mode. Requires review, merge, and controlled owner-commanded live verification. |
-| 2026-12-21 | [Event-driven issue triage](#event-driven-issue-triage) | Merged via [#583](https://github.com/microsoft/TypeChat/pull/583) and enabled with owner authorization. First assessment not yet verified. |
+| 2026-12-21 | [Event-driven issue triage](#event-driven-issue-triage) | Merged via [#583](https://github.com/microsoft/TypeChat/pull/583) and enabled with owner authorization. [Run 51156474992](https://github.com/microsoft/TypeChat/actions/runs/51156474992) produced a checked assessment on 2026-12-22. |
 | Prepared, default-off | [Discussion support](#event-driven-discussion-support) | A separate, read-only Q&A and General assessment with suggested replies for unmet needs. Not live-verified. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
@@ -507,12 +507,13 @@ human-review enforcement remain a separate owner decision.
 
 ## Event-driven issue triage
 
-**Enabled on 2026-12-21 (UTC); first assessment not yet verified.** The
+**Enabled on 2026-12-21 (UTC).** The
 [triage workflow](./.github/workflows/issue-triage.md) assesses one issue, not
-the backlog. Once the compiled workflow is on the default branch and the owner
-authorizes spending, set the repository Actions variable
-`TYPECHAT_ISSUE_TRIAGE_ENABLED=true`. Remove it or set it to `false` to stop
-new assessments. Enabling it does not replay old events.
+the backlog. The [checked report for #587](https://github.com/microsoft/TypeChat/actions/runs/51156474992/job/157997484523)
+completed on 2026-12-22 (UTC). To pause new assessments, remove the repository
+Actions variable `TYPECHAT_ISSUE_TRIAGE_ENABLED` or set it to `false`. Restore
+it to `true` only with owner authorization for spending. Re-enabling it does
+not replay old events.
 
 - Opening, editing or reopening an issue, or creating, editing or deleting an
   issue comment, triggers a fresh assessment. No label or slash command is
@@ -539,8 +540,7 @@ Community activity can consume organization-billed inference once enabled.
 The main agent has 15 minutes, 60 turns and 50 AI credits per run; detection
 has a separate 25-credit budget. The 250-credit daily workflow guardrail is
 checked at activation, not a guaranteed billing ceiling. No repository write
-permission or App credentials are needed. Verify the first approved event and
-record the run here before claiming live operation.
+permission or App credentials are needed.
 
 ## Event-driven Discussion support
 

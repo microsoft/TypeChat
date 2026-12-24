@@ -72,8 +72,8 @@ proposals progress from discussion to accepted, reviewed changes with less
 manual coordination. Read about the [automation experiment](./AUTOMATION.md)
 and how to participate.
 
-The [issue triage pilot](./AUTOMATION.md#event-driven-issue-triage) can assess
-issue and comment changes in GitHub Actions. The separate
+The [issue triage pilot](./AUTOMATION.md#event-driven-issue-triage) is enabled
+and assesses eligible issue and comment changes in GitHub Actions. The separate
 [Discussion support pilot](./AUTOMATION.md#event-driven-discussion-support)
 is off by default. It checks whether Q&A and General users still need help
 and suggests a reply with source links when appropriate. Both are read-only:
