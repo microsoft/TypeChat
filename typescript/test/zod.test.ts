@@ -365,6 +365,27 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /x: number; \/\/ x coordinate/);
         });
 
+        it("puts a multi-line field description in comments above the field", () => {
+            const out = schemaOf("T", z.object({
+                x: z.number().describe("x coordinate\nin pixels"),
+            }));
+            assert.match(out, /\/\/ x coordinate\n\s*\/\/ in pixels\n\s*x: number;\n/);
+            assertSchemasCompile([out]);
+        });
+
+        for (const [name, separator] of [["CRLF", "\r\n"], ["CR", "\r"], ["LS", "\u2028"], ["PS", "\u2029"]]) {
+            it(`keeps every line of a description commented when split by ${name}`, () => {
+                const out = schemaOf("T", z.object({
+                    x: z.number().describe(`x coordinate${separator}unit: string;`),
+                    y: z.number().optional().describe(`y coordinate${separator}scale: number;`),
+                }));
+                assert.doesNotMatch(out, /[\r\u2028\u2029]/);
+                assert.match(out, /\/\/ x coordinate\n\s*\/\/ unit: string;\n\s*x: number;\n/);
+                assert.match(out, /\/\/ y coordinate\n\s*\/\/ scale: number;\n\s*y\?: number;\n/);
+                assertSchemasCompile([out]);
+            });
+        }
+
         it("escapes non-identifier property names in interfaces", () => {
             const out = schemaOf("InventoryItem", z.object({
                 "part-number": z.string(),
@@ -495,6 +516,318 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("T", z.record(z.string(), z.number())), /type T = Record<string, number>;/);
         });
 
+        it("accepts an optional empty name alongside numeric inputs for unconstrained coerced keys", () => {
+            const Coerced = z.record(z.coerce.number(), z.number());
+            const Plain = z.record(z.number(), z.number());
+            const Positive = z.record(z.coerce.number().positive(), z.number());
+            assert.deepEqual(Coerced.parse({ "": 7 }), { 0: 7 });
+            for (const name of ["2", "01", "1e2"]) {
+                assert.deepEqual(Coerced.parse({ [name]: 7 }), { [Number(name)]: 7 });
+            }
+            assert.ok(Coerced.safeParse({}).success);
+            assert.ok(!Coerced.safeParse({ nope: 7 }).success);
+            assert.ok(!Coerced.safeParse({ "": "seven" }).success);
+            assert.ok(!Plain.safeParse({ "": 7 }).success);
+            assert.ok(!Positive.safeParse({ "": 7 }).success);
+            generatedSchemas.push(getZodSchemaAsTypeScript({ Coerced, Plain, Positive }) + `
+                const empty: Coerced = { "": 7 }, none: Coerced = {};
+                const numeric: Coerced = { "2": 7, "01": 7, "1e2": 7 };
+                const numericValue: number = numeric[2];
+                // @ts-expect-error Arbitrary nonnumeric keys are not allowed.
+                const badKey: Coerced = { nope: 7 };
+                // @ts-expect-error The empty key still checks the value type.
+                const badValue: Coerced = { "": "seven" };
+                // @ts-expect-error The empty key may be absent.
+                const required: number = none[""];
+                // @ts-expect-error A plain numeric key rejects the empty name.
+                const plain: Plain = { "": 7 };
+                // @ts-expect-error Numeric coercion with a positive check rejects zero.
+                const positive: Positive = { "": 7 };
+            `);
+        });
+
+        it("prints nested coerced record values once and avoids helper-name collisions", () => {
+            const Nested = z.array(z.record(z.coerce.number(), z.record(z.coerce.number(), z.object({
+                uniqueLeaf: z.number(),
+            }))));
+            const out = getZodSchemaAsTypeScript({
+                Nested, TypeChatCoercedNumberRecord: z.boolean(), TypeChatCoercedNumberRecord2: z.string(),
+            });
+            assert.equal(out.match(/uniqueLeaf/g)?.length, 1);
+            generatedSchemas.push(out + `
+                const nested: Nested = [{ "": { "": { uniqueLeaf: 7 }, "1e2": { uniqueLeaf: 8 } } }];
+                const leaf: number = nested[0][""]![100].uniqueLeaf;
+                const existing: TypeChatCoercedNumberRecord = true;
+                const suffixed: TypeChatCoercedNumberRecord2 = "unchanged";
+            `);
+        });
+
+        it("does not revisit every path through a shared named key schema", () => {
+            let reads = 0;
+            let key: z.ZodType<string> = new Proxy(z.string(), {
+                get(target, property, receiver) {
+                    if (property === "_zod") reads++;
+                    return Reflect.get(target, property, receiver);
+                }
+            });
+            const schemas: Record<string, z.ZodType> = { Key0: key };
+            for (let i = 1; i <= 12; i++) {
+                key = z.union([key, key]);
+                schemas[`Key${i}`] = key;
+            }
+            schemas.T = z.record(key, z.number());
+            reads = 0;
+            assert.match(schemasOf(schemas), /type T = Record<Key12, number>;/);
+            assert.ok(reads < 100, `Visited the shared leaf ${reads} times for 12 unions`);
+        });
+
+        it("references a growing named union without materializing its lazy key set", () => {
+            let key: z.ZodType<string> = z.literal("k0");
+            const schemas: Record<string, z.ZodType> = { Key0: key };
+            for (let i = 1; i <= 128; i++) {
+                key = z.union([key, z.literal(`k${i}`)]);
+                schemas[`Key${i}`] = key;
+            }
+            schemas.T = z.record(key, z.number());
+            Object.defineProperty(key._zod, "values", {
+                get() { throw new Error("Enumerated all prefixes of the key union"); },
+            });
+            assert.match(schemasOf(schemas), /type T = Record<Key128, number>;/);
+        });
+
+        it("emits shared coerced union terms once even when the original aliases cannot be used", () => {
+            let a: z.ZodType<string> = z.coerce.number().transform(String);
+            let b: z.ZodType<string> = z.literal("other");
+            const schema: Record<string, z.ZodType> = { A: a, B: b };
+            for (let i = 0; i < 16; i++) {
+                const next = z.union([a, b]);
+                schema[`Key${i}`] = next;
+                b = a;
+                a = next;
+            }
+            const out = schemasOf({ ...schema, T: z.record(a, z.number()) });
+            assert.ok(out.length < 2000, `Repeated key references expanded to ${out.length} characters`);
+        });
+
+        it("shares projected keys across named and anonymous unions and intersections", () => {
+            let key: z.ZodType<number> = z.coerce.number();
+            const schema: Record<string, z.ZodType> = { Key0: key, Key1InputKey: z.boolean() };
+            for (let i = 1; i <= 10; i++) {
+                key = z.union([key.and(z.number()), key.and(z.literal(1))]);
+                schema[`Key${i}`] = key;
+            }
+            const T = z.record(key, z.string());
+            for (const out of [schemasOf({ ...schema, T }), schemasOf({ T }), schemasOf({ RecordInputKey: z.string(), T })]) {
+                assert.ok(out.length < 3000, `Mixed operators expanded to ${out.length} characters`);
+            }
+        });
+
+        it("keeps finite partial keys optional but enforces exhaustive records", () => {
+            const key = z.literal(["a", "b"]).nullable().transform(k => k ?? "a");
+            const T = z.partialRecord(key, z.number());
+            const Full = z.record(key, z.number());
+            assert.ok(T.safeParse({ a: 1 }).success);
+            assert.ok(!Full.safeParse({ a: 1 }).success);
+            const out = getZodSchemaAsTypeScript({ T, Full, Partial: z.string() });
+            generatedSchemas.push(`${out}
+                const partial: T = { a: 1 };
+                const full: Full = { a: 1, b: 2 };
+                // @ts-expect-error A partial record still restricts key names.
+                const extra: T = { c: 1 };
+                // @ts-expect-error A regular record requires both keys.
+                const missing: Full = { a: 1 };
+            `);
+        });
+
+        it("keeps value checks when a non-key type accepts strings by coercion", () => {
+            const Key = z.coerce.boolean().transform(String);
+            const T = z.record(Key, z.number());
+            assert.ok(T.safeParse({ a: 1 }).success);
+            assert.ok(!T.safeParse({ a: "bad" }).success);
+            const out = getZodSchemaAsTypeScript({ Key, T });
+            generatedSchemas.push(`${out}
+                const valid: T = { a: 1 };
+                // @ts-expect-error Coercing a key does not change the value type.
+                const invalid: T = { a: "bad" };
+            `);
+        });
+
+        it("intersects key inputs before coercion without running user transforms", () => {
+            let calls = 0;
+            const flag = z.coerce.boolean().transform(() => { calls++; return "a"; });
+            const A = z.record(z.intersection(flag, z.literal("a").nullable()), z.number());
+            const B = z.record(z.intersection(z.coerce.number().transform(String), z.literal("1").nullable()), z.number());
+            const out = getZodSchemaAsTypeScript({ A, B });
+            assert.equal(calls, 0);
+            assert.ok(A.safeParse({ a: 1 }).success);
+            assert.ok(!A.safeParse({ a: "bad" }).success);
+            assert.ok(!A.safeParse({ b: 1 }).success);
+            assert.ok(B.safeParse({ "1": 2 }).success);
+            generatedSchemas.push(`${out}
+                const a: A = { a: 1 };
+                const b: B = { "1": 2 };
+                // @ts-expect-error Intersecting a coercion with a literal must not lose the value type.
+                const bad: A = { a: "bad" };
+                // @ts-expect-error Only the literal "a" survives the intersection.
+                const extra: A = { b: 1 };
+            `);
+        });
+
+        it("preserves numeric key fallback through intersections, without admitting enum reverse names", () => {
+            enum Status { Active }
+            const K = z.enum(Status);
+            const A = z.record(z.unknown().and(z.number()), z.number());
+            const B = z.record(z.coerce.string().and(z.number().pipe(z.coerce.string())), z.number());
+            const C = z.record(K.and(z.number()), z.number());
+            assert.ok(A.safeParse({ "1": 7 }).success);
+            assert.ok(B.safeParse({ "1": 7 }).success);
+            assert.ok(C.safeParse({ 0: 7 }).success);
+            assert.ok(!C.safeParse({ Active: 7 }).success);
+            const out = getZodSchemaAsTypeScript({ K, A, B, C });
+            generatedSchemas.push(`${out}
+                const a: A = { "1": 7 };
+                const b: B = { "1": 7 };
+                const c: C = { 0: 7 };
+                // @ts-expect-error The reverse mapping is not an input key.
+                const extra: C = { Active: 7 };
+            `);
+        });
+
+        it("uses the value's undefined input, not object-property optionality, for missing record keys", () => {
+            const key = z.enum(["a"]);
+            const Required = z.record(key, z.string().exactOptional());
+            const Union = z.record(key, z.union([z.string(), z.undefined()]));
+            const Literal = z.record(key, z.literal(["yes", undefined]));
+            assert.ok(!Required.safeParse({}).success);
+            assert.ok(Union.safeParse({}).success);
+            assert.ok(Literal.safeParse({}).success);
+            const out = getZodSchemaAsTypeScript({ Required, Union, Literal });
+            generatedSchemas.push(`${out}
+                // @ts-expect-error Zod passes undefined for a missing enumerated key.
+                const missing: Required = {};
+                const union: Union = {};
+                const literal: Literal = {};
+            `);
+        });
+
+        it("keeps enumerated keys required when checks can reject a coerced missing value", () => {
+            const key = z.enum(["a"]);
+            let checks = 0;
+            const Text = z.record(key, z.coerce.string().min(10));
+            const Flag = z.record(key, z.coerce.boolean().refine(value => { checks++; return value; }));
+            const Plain = z.record(key, z.coerce.string());
+            const out = getZodSchemaAsTypeScript({ Text, Flag, Plain });
+            assert.equal(checks, 0);
+            assert.match(out, /type Text = Record<"a", string>;/);
+            assert.ok(!Text.safeParse({}).success);
+            assert.ok(Text.safeParse({ a: "abcdefghij" }).success);
+            assert.ok(!Flag.safeParse({}).success);
+            assert.ok(Plain.safeParse({}).success);
+            generatedSchemas.push(`${out}
+                // @ts-expect-error "undefined" is only nine characters.
+                const missingText: Text = {};
+                // @ts-expect-error The refinement rejects false.
+                const missingFlag: Flag = {};
+                const valid: Text = { a: "abcdefghij" };
+                const omitted: Plain = {};
+            `);
+        });
+
+        it("checks a missing enumerated value through pipes and exclusive unions", () => {
+            const key = z.enum(["a"]);
+            const Pipe = z.record(key, z.literal(["1", undefined]).pipe(z.coerce.number()));
+            const Xor = z.record(key, z.xor([z.literal(["yes", undefined]), z.literal(["no", undefined])]));
+            const Defaulted = z.record(key, z.string().default("abc").pipe(z.string()));
+            assert.ok(!Pipe.safeParse({}).success);
+            assert.ok(!Xor.safeParse({}).success);
+            assert.ok(Defaulted.safeParse({}).success);
+            const out = getZodSchemaAsTypeScript({ Pipe, Xor, Defaulted });
+            generatedSchemas.push(`${out}
+                // @ts-expect-error The second stage rejects undefined.
+                const missing: Pipe = {};
+                // @ts-expect-error Both exclusive alternatives accept undefined.
+                const ambiguous: Xor = {};
+                const valid: Defaulted = {};
+            `);
+        });
+
+        it("does not skip a possible first union match before a pipe", () => {
+            const key = z.enum(["a"]);
+            const text = z.coerce.string().min(1);
+            const short = z.string().max(5).optional();
+            const union = z.union([text, z.undefined()]);
+            const First = z.record(key, union.pipe(short));
+            const Reversed = z.record(key, z.union([z.undefined(), text]).pipe(short));
+            const Unpiped = z.record(key, union);
+            assert.ok(!First.safeParse({}).success);
+            assert.ok(Reversed.safeParse({}).success);
+            assert.ok(Unpiped.safeParse({}).success);
+            const out = getZodSchemaAsTypeScript({ First, Reversed, Unpiped });
+            assert.match(out, /type First = Record<"a", string \| undefined>;/);
+            generatedSchemas.push(`${out}
+                // @ts-expect-error The first branch returns "undefined", which is too long.
+                const missing: First = {};
+                const valid: First = { a: "ok" };
+                const reversed: Reversed = {};
+                const fallback: Unpiped = {};
+            `);
+        });
+
+        it("requires exactly one proven match for an omitted exclusive-union value", () => {
+            const key = z.enum(["a"]);
+            const text = z.coerce.string().min(1);
+            const First = z.record(key, z.xor([text, z.undefined()]));
+            const Last = z.record(key, z.xor([z.undefined(), text]));
+            const Unique = z.record(key, z.xor([z.string(), z.undefined()]));
+            let calls = 0;
+            const Lazy = z.record(key, z.xor([z.lazy(() => { calls++; return z.undefined(); }), z.undefined()]));
+            const out = getZodSchemaAsTypeScript({ First, Last, Unique, Lazy });
+            assert.equal(calls, 0);
+            assert.ok(!First.safeParse({}).success);
+            assert.ok(!Last.safeParse({}).success);
+            assert.ok(Unique.safeParse({}).success);
+            assert.ok(!Lazy.safeParse({}).success);
+            assert.match(out, /type First = Record<"a", string \| undefined>;/);
+            generatedSchemas.push(`${out}
+                // @ts-expect-error Both branches accept undefined.
+                const first: First = {};
+                // @ts-expect-error Reordering the branches does not remove the second match.
+                const last: Last = {};
+                // @ts-expect-error A lazy branch cannot be ruled out without running it.
+                const lazy: Lazy = {};
+                const unique: Unique = {};
+            `);
+        });
+
+        it("inspects missing record values without invoking lazy schemas or default factories", () => {
+            let calls = 0;
+            const key = z.enum(["a"]);
+            const Lazy = z.record(key, z.lazy(() => { calls++; return z.string(); }).optional());
+            const Defaulted = z.record(key, z.string().default(() => { calls++; return "a"; }));
+            schemasOf({ Lazy, Defaulted });
+            assert.equal(calls, 0);
+        });
+
+        it("does not assume a prefault or the output of a pipe passes later checks", () => {
+            const key = z.enum(["a"]);
+            const Prefault = z.record(key, z.string().min(2).prefault("x"));
+            const Coerced = z.record(key, z.coerce.string().pipe(z.literal("present")));
+            const Defaulted = z.record(key, z.string().default("absent").pipe(z.literal("present")));
+            const Plain = z.record(key, z.string().prefault("x"));
+            for (const type of [Prefault, Coerced, Defaulted]) assert.ok(!type.safeParse({}).success);
+            assert.ok(Plain.safeParse({}).success);
+            const out = getZodSchemaAsTypeScript({ Prefault, Coerced, Defaulted, Plain });
+            generatedSchemas.push(`${out}
+                // @ts-expect-error The inner check rejects the prefault.
+                const a: Prefault = {};
+                // @ts-expect-error The coerced string fails the literal check.
+                const b: Coerced = {};
+                // @ts-expect-error The default fails the literal check.
+                const c: Defaulted = {};
+                const d: Plain = {};
+            `);
+        });
+
     });
 
     // -----------------------------------------------------------------------
@@ -555,6 +888,115 @@ describe("getZodSchemaAsTypeScript", () => {
         it("emits T | undefined for a standalone optional", () => {
             const out = schemaOf("T", z.optional(z.string()));
             assert.match(out, /type T = string \| undefined;/);
+        });
+
+    });
+
+    // -----------------------------------------------------------------------
+    // Nullable
+    // -----------------------------------------------------------------------
+
+    describe("z.nullable()", () => {
+
+        it("emits T | null for a nullable property", () => {
+            const out = schemaOf("T", z.object({ name: z.string().nullable() }));
+            assert.match(out, /name: string \| null;/);
+        });
+
+        it("parenthesizes a nullable element type", () => {
+            assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
+        });
+
+        it("leaves null out of a nullable record key", () => {
+            const key = z.string().nullable().transform(key => key ?? "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number().nullable())), /type T = Record<string, number \| null>;/);
+        });
+
+        it("leaves null out of a named record key", () => {
+            const Key = z.string().nullable().transform(key => key ?? "unknown");
+            const output = schemasOf({ Key, T: z.record(Key, z.number()) });
+            assert.match(output, /type Key = string \| null;/);
+            assert.match(output, /type T = Record<Key & \(string \| number \| symbol\), number>;/);
+        });
+
+        it("keeps a named record key that can't be null as it is", () => {
+            const Key = z.enum(["a", "b"]);
+            assert.match(schemasOf({ Key, T: z.record(Key, z.number()) }), /type T = Record<Key, number>;/);
+        });
+
+        it("leaves null out of a union record key", () => {
+            const key = z.union([z.string(), z.null()]).transform(key => key ?? "unknown");
+            assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<string, number>;/);
+        });
+
+        it("removes null from literal keys but not from the same literal in value position", () => {
+            const literal = z.literal(["a", null]);
+            const key = literal.nullable().transform(k => k ?? "a");
+            const T = z.record(key, literal);
+            assert.ok(T.safeParse({ a: null }).success);
+            assert.match(schemaOf("T", T), /type T = Record<"a", "a" \| null>;/);
+        });
+
+        it("drops null-only literal and piped inputs from union keys", () => {
+            const key = z.union([z.string(), z.literal(null), z.null().transform(() => "a")])
+                .nullable().transform(k => k ?? "a");
+            assert.match(schemaOf("T", z.record(key, z.number())), /type T = Record<string, number>;/);
+        });
+
+        it("narrows a named nullable intersection only where it is used as a key", () => {
+            const Key = z.intersection(z.string().nullable(), z.string().nullable()).transform(k => k ?? "a");
+            const out = schemasOf({ Key, T: z.record(Key, z.number()) });
+            assert.match(out, /type Key = \(string \| null\) & \(string \| null\);/);
+            assert.match(out, /type T = Record<Key & \(string \| number \| symbol\), number>;/);
+        });
+
+        it("restricts transformed inputs to property keys without widening literal keys", () => {
+            const Key = z.literal(["a", true, null]).nullable().transform(k => String(k));
+            const T = z.record(Key, z.number());
+            const U = z.record(z.unknown().nullable().transform(k => String(k)), z.number());
+            assert.match(schemaOf("T", T), /type T = Record<"a", number>;/);
+            const out = schemasOf({ Key, T, U });
+            generatedSchemas.push(`${out}
+                const valid: T = { a: 1 };
+                const other: U = { b: 2 };
+                // @ts-expect-error Only "a" is a valid literal key.
+                const invalid: T = { b: 2 };
+            `);
+        });
+
+        it("preserves undefined in a named key instead of widening the record to any", () => {
+            const Key = z.literal(["a", undefined]).nullable().transform(k => k ?? "a");
+            const T = z.record(Key, z.number());
+            assert.ok(T.safeParse({ a: 1 }).success);
+            assert.ok(!T.safeParse({ b: 2 }).success);
+            const out = getZodSchemaAsTypeScript({ Key, T });
+            assert.match(out, /type Key = "a" \| undefined \| null;/);
+            generatedSchemas.push(`${out}
+                const valid: T = { a: 1 };
+                // @ts-expect-error The named key admits only "a".
+                const invalid: T = { b: 2 };
+            `);
+        });
+
+        it("allows only an empty object when the key input cannot match a property", () => {
+            for (const key of [
+                z.union([z.null(), z.undefined()]).transform(() => "unknown"),
+                z.symbol().nullable().transform(k => k ?? Symbol()),
+                z.boolean().transform(String),
+                z.intersection(z.string().nullable(), z.number().nullable()).transform(String),
+                z.intersection(z.literal("a").nullable(), z.literal("b").nullable()).transform(String),
+            ]) {
+                const T = z.record(key, z.number());
+                assert.ok(T.safeParse({}).success);
+                assert.ok(!T.safeParse({ a: 1 }).success);
+                const out = getZodSchemaAsTypeScript({ T });
+                assert.match(out, /type T = Record<string, never>;/);
+                generatedSchemas.push(`${out}
+                    const empty: T = {};
+                    // @ts-expect-error No property name satisfies the key schema.
+                    const invalid: T = { a: 1 };
+                `);
+            }
         });
 
     });

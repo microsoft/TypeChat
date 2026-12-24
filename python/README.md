@@ -251,6 +251,10 @@ The prompt uses a subclass's own annotations for inherited inputs. If you
 narrow a field, decorate the subclass with `@dataclass` too; otherwise
 Pydantic may still validate against the base field's type.
 
+When multiple dataclass bases declare the same input, the schema follows the
+field selected by `@dataclass`. It uses `Omit` to remove incompatible inherited
+properties, including an alias for `Never` when the selected field is `Any`.
+
 Dataclass `InitVar[T]` constructor inputs appear in the prompt schema using `T`,
 including inherited inputs. `ClassVar` annotations are not constructor inputs.
 When a constructor input involving `InitVar` is redeclared or shared by multiple bases,
