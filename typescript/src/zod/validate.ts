@@ -645,8 +645,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         let strings = 0;
         const counts = new Map<string, number>();
         for (const option of key.options) {
-            const def = option._zod.def;
-            if (def.checks?.length) return false;
+            const def = getTypeDef(option);
+            // A coercing string can also match Zod's numeric retry of a JSON key.
+            if (def.checks?.length || (def.type === "string" && def.coerce)) return false;
             if (def.type === "string" && !("format" in def) && !("check" in def)) {
                 strings++;
             }

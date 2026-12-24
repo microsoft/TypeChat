@@ -527,6 +527,17 @@ describe("getZodSchemaAsTypeScript", () => {
             `]);
         });
 
+        it("keeps numeric-key retries for coercing string branches", () => {
+            const key = z.xor([z.string(), z.coerce.string()]);
+            const Counts = z.record(key, z.number());
+            assert.ok(Counts.safeParse({ "1": 1 }).success);
+            assertSchemasCompile([getZodSchemaAsTypeScript({ Counts }) + `
+                const numeric: Counts = { "1": 1 };
+                // @ts-expect-error coercing a key must not widen the value
+                const invalid: Counts = { "1": "wrong" };
+            `]);
+        });
+
         it("does not run key refinements or transforms to infer overlap", () => {
             let calls = 0;
             const refined = z.string().refine(() => { calls++; return false; });
