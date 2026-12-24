@@ -438,7 +438,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "prefault":
                 // Unlike a default, a prefault must still pass the inner checks.
                 return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "unknown";
-            case "catch": case "transform": return "handled";
+            case "catch": {
+                // When the inner parse succeeds, the fallback never sees the input.
+                const inner = missingValue(def.innerType);
+                return acceptsMissing(inner) ? inner : "handled";
+            }
+            case "transform": return "handled";
             case "custom": case "lazy": return "unknown";
             case "string": case "boolean":
                 // Coercion produces "undefined" or false, but a subsequent check can reject it.

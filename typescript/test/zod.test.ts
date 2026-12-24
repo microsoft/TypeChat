@@ -689,6 +689,31 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+
+        it("keeps known outputs through a catch when the fallback cannot run", () => {
+            const key = z.enum(["a"]);
+            let calls = 0;
+            const fallback = () => { calls++; return "fallback"; };
+            const text = z.coerce.string();
+            const Text = z.record(key, text.catch(fallback).and(text));
+            const Flag = z.record(key, z.coerce.boolean().and(z.coerce.boolean().catch(true)));
+            const Optional = z.record(key, z.string().optional().catch(fallback).and(z.undefined()));
+            const Uncertain = z.record(key, z.string().catch(fallback).and(text));
+            assert.deepEqual(Text.parse({}), { a: "undefined" });
+            assert.deepEqual(Flag.parse({}), { a: false });
+            assert.equal(Optional.safeParse({}).success, true);
+            const out = getZodSchemaAsTypeScript({ Text, Flag, Optional, Uncertain });
+            assert.equal(calls, 0);
+            const source = out + `
+                const text: Text = {};
+                const flag: Flag = {};
+                const optional: Optional = {};
+                // @ts-expect-error A catch fallback can return a different string.
+                const uncertain: Uncertain = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
         it("does not execute callbacks when checking wrapped record inputs", () => {
             let calls = 0;
             const key = z.union([z.literal("a"), z.string()]);
