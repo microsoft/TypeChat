@@ -25,7 +25,7 @@ function schemasOf(schema: Record<string, z.ZodType>): string {
     return text;
 }
 
-function assertSchemasCompile(schemas: readonly string[]): void {
+function assertSchemasCompile(schemas: readonly string[], exactOptionalPropertyTypes = false): void {
     const directory = mkdtempSync(join(tmpdir(), "typechat-zod-schema-"));
     try {
         const files = schemas.map((schema, index) => {
@@ -39,6 +39,7 @@ function assertSchemasCompile(schemas: readonly string[]): void {
                 lib: ["es2021"],
                 module: "node16",
                 strict: true,
+                exactOptionalPropertyTypes,
                 skipLibCheck: true,
                 noEmit: true,
                 types: []
@@ -620,6 +621,298 @@ describe("getZodSchemaAsTypeScript", () => {
             for (const out of [schemasOf({ ...schema, T }), schemasOf({ T }), schemasOf({ RecordInputKey: z.string(), T })]) {
                 assert.ok(out.length < 3000, `Mixed operators expanded to ${out.length} characters`);
             }
+        });
+
+        it("does not widen record values when an index covers the literal keys", () => {
+            const Name = z.string();
+            const Named = z.union([z.literal("a"), Name]);
+            const A = z.record(Named, z.number());
+            const B = z.record(z.union([z.number(), z.literal(1)]), z.number());
+            const C = z.record(z.union([z.literal("a"), z.number()]), z.number());
+            const D = z.record(z.intersection(Name, z.literal("a")), z.number());
+            for (const type of [A, B, C, D]) assert.ok(type.safeParse({}).success);
+            assert.ok(A.safeParse({ a: 1, b: 2 }).success);
+            assert.ok(!A.safeParse({ a: undefined }).success);
+            assert.ok(!A.safeParse({ b: undefined }).success);
+            assert.ok(!B.safeParse({ "2": undefined }).success);
+            assert.ok(C.safeParse({ "2": 3 }).success);
+            const out = getZodSchemaAsTypeScript({ Name, Named, A, B, C, D });
+            generatedSchemas.push(`${out}
+                const a: A = { a: 1, b: 2 };
+                const empty: A = {};
+                // @ts-expect-error An explicitly present value must be a number.
+                const named: A = { a: undefined };
+                // @ts-expect-error Other keys have the same value type.
+                const other: A = { b: undefined };
+                // @ts-expect-error Numeric index signatures have the same constraint.
+                const numeric: B = { 2: undefined };
+                const c: C = { "2": 3 };
+                const d: D = {};
+            `);
+        });
+
+        it("discards literals removed by intersections and keeps defaulted values", () => {
+            const key = z.union([z.literal("a"), z.number()]).and(z.number());
+            const Numeric = z.record(key, z.number());
+            const Text = z.record(z.union([z.literal(1), z.string()]).and(z.string()), z.number());
+            const Defaulted = z.record(z.union([z.literal("a"), z.string()]), z.number().default(0));
+            assert.ok(Numeric.safeParse({ 2: 3 }).success);
+            assert.ok(!Numeric.safeParse({ 2: undefined }).success);
+            assert.ok(!Text.safeParse({ b: undefined }).success);
+            assert.ok(Defaulted.safeParse({ a: undefined }).success);
+            const Pattern = z.record(z.coerce.number().pipe(z.coerce.string()).and(z.literal("1")), z.number());
+            assert.ok(Pattern.safeParse({}).success);
+            assert.ok(Pattern.safeParse({ "1": 1 }).success);
+            const out = getZodSchemaAsTypeScript({ Numeric, Text, Defaulted, Pattern });
+            generatedSchemas.push(`${out}
+                const valid: Numeric = { 2: 3 };
+                // @ts-expect-error The intersection removed the string literal.
+                const invalid: Numeric = { 2: undefined };
+                // @ts-expect-error The intersection removed the number literal.
+                const invalidText: Text = { b: undefined };
+                const supplied: Defaulted = { a: undefined, b: undefined };
+                const empty: Pattern = {};
+                const present: Pattern = { "1": 1 };
+            `);
+        });
+
+        it("keeps the surviving index strict when literal sets are disjoint", () => {
+            const byNumber = z.literal("a").or(z.number()).and(z.literal("b").or(z.number()));
+            const byString = z.literal(1).or(z.string()).and(z.literal(2).or(z.string()));
+            const Numeric = z.record(byNumber, z.number());
+            const Text = z.record(byString, z.number());
+            const WithDefault = z.record(byNumber, z.number().default(0));
+            const Shared = z.record(z.enum(["a", "b"]).or(z.number()).and(z.enum(["b", "c"]).or(z.number())), z.number());
+            assert.ok(!Numeric.safeParse({ 2: undefined }).success);
+            assert.ok(!Text.safeParse({ a: undefined }).success);
+            assert.ok(WithDefault.safeParse({ 2: undefined }).success);
+            assert.ok(Shared.safeParse({ 2: 3 }).success);
+            assert.ok(Shared.safeParse({ b: 1 }).success);
+            const out = getZodSchemaAsTypeScript({ Numeric, Text, WithDefault, Shared });
+            const source = out + `
+                // @ts-expect-error Only the number index survives.
+                const invalidNumber: Numeric = { 2: undefined };
+                // @ts-expect-error Only the string index survives.
+                const invalidString: Text = { a: undefined };
+                const supplied: WithDefault = { 2: undefined };
+                const omitted: Shared = { 2: 3 };
+                const present: Shared = { b: 1 };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("only adjusts partial records for keys that actually had literals", () => {
+            const key = z.union([z.literal("a"), z.string()]);
+            const pipeline = z.string().default("abc").pipe(z.literal("abc"));
+            const Pipe = z.record(key, pipeline);
+            const conflict = z.string().default("x").and(z.string().optional());
+            const Plain = z.record(z.string(), conflict);
+            const Mixed = z.record(key, conflict);
+            assert.ok(Pipe.safeParse({ a: undefined }).success);
+            assert.ok(Plain.safeParse({ a: "x" }).success);
+            assert.throws(() => Plain.safeParse({ a: undefined }));
+            let calls = 0;
+            const lazyDefault = z.string().default(() => { calls++; return "abc"; });
+            const Factory = z.record(key, lazyDefault.pipe(z.literal("abc")));
+            const out = getZodSchemaAsTypeScript({ Pipe, Plain, Mixed, Factory });
+            assert.equal(calls, 0);
+            generatedSchemas.push(`${out}
+                const supplied: Pipe = { a: undefined };
+                const valid: Plain = { a: "x" };
+                // @ts-expect-error The two outputs, "x" and undefined, cannot be merged.
+                const plain: Plain = { a: undefined };
+                // @ts-expect-error Covering a literal does not change the value schema.
+                const mixed: Mixed = { a: undefined };
+            `);
+        });
+
+        it("follows failed coercions and transparent wrappers for missing record inputs", () => {
+            const key = z.union([z.literal("a"), z.string()]);
+            const fallback = z.coerce.string().min(10).or(z.undefined()).and(z.string().optional());
+            const coerced = z.coerce.string().min(9);
+            const pipe = z.string().default("abc").pipe(z.literal("abc"));
+            const cases = {
+                Finite: z.record(z.enum(["a"]), fallback),
+                Nullable: z.record(key, coerced.nullable()),
+                ReadonlyValue: z.record(key, coerced.readonly()),
+                NullablePipe: z.record(key, pipe.nullable()),
+                ReadonlyPipe: z.record(key, pipe.readonly()),
+                NumberValue: z.record(key, z.number()),
+                TooLong: z.record(key, z.coerce.string().min(10).readonly().nullable()),
+            };
+            const assignments = Object.entries(cases).map(([name, schema]) => {
+                const omitted = name === "Finite";
+                const valid = schema.safeParse(omitted ? {} : { a: undefined }).success;
+                const expected = valid ? "" : "// @ts-expect-error rejected by Zod\n";
+                return `${expected}const input${name}: ${name} = ${omitted ? "{}" : "{ a: undefined }"};`;
+            });
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n");
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("keeps numeric strings strict alongside optional literal keys", () => {
+            const key = z.literal("other").or(z.coerce.number());
+            const Mixed = z.record(key, z.number());
+            const Defaulted = z.record(key, z.number().default(0));
+            assert.ok(Mixed.safeParse({ "01": 1 }).success);
+            assert.ok(!Mixed.safeParse({ "01": undefined }).success);
+            assert.ok(Defaulted.safeParse({ "01": undefined }).success);
+            const source = getZodSchemaAsTypeScript({ Mixed, Defaulted }) + `
+                const empty: Mixed = {};
+                const present: Mixed = { "01": 1, other: 2 };
+                // @ts-expect-error This key belongs to the numeric string pattern.
+                const invalid: Mixed = { "01": undefined };
+                const defaulted: Defaulted = { "01": undefined };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("does not assume conditional length checks reject a missing input", () => {
+            let calls = 0;
+            const when = () => { calls++; return false; };
+            const key = z.enum(["a"]);
+            const check = z.minLength(10);
+            check._zod.def.when = when;
+            const conditional = z.coerce.string().check(check);
+            const Skipped = z.record(key, conditional.or(z.undefined()).and(z.undefined()));
+            const Later = z.record(key, conditional.min(11).or(z.undefined()).and(z.undefined()));
+            const out = getZodSchemaAsTypeScript({ Skipped, Later });
+            assert.equal(calls, 0);
+            assert.throws(() => Skipped.safeParse({}));
+            assert.ok(Later.safeParse({}).success);
+            const source = out + `
+                // @ts-expect-error The skipped check leaves conflicting outputs.
+                const skipped: Skipped = {};
+                const later: Later = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("sees decisive length checks after refinements without running them", () => {
+            const key = z.enum(["a"]);
+            let calls = 0;
+            const refine = () => { calls++; return true; };
+            const text = z.coerce.string().min(9).refine(refine);
+            const Min = z.record(key, text.min(10).or(z.undefined()).and(z.undefined()));
+            const Max = z.record(key, z.coerce.string().refine(refine).max(8).or(z.undefined()).and(z.undefined()));
+            const Exact = z.record(key, text.length(10).or(z.undefined()).and(z.undefined()));
+            const Uncertain = z.record(key, text.length(9));
+            const changed = text.overwrite(value => { calls++; return value + "!"; });
+            const Changed = z.record(key, changed.min(10).or(z.undefined()).and(z.undefined()));
+            const out = getZodSchemaAsTypeScript({ Min, Max, Exact, Uncertain, Changed });
+            assert.equal(calls, 0);
+            for (const schema of [Min, Max, Exact]) assert.ok(schema.safeParse({}).success);
+            assert.throws(() => Changed.safeParse({}));
+            const source = out + `
+                const min: Min = {};
+                const max: Max = {};
+                const exact: Exact = {};
+                // @ts-expect-error Passing length alone does not prove the refinement accepts.
+                const uncertain: Uncertain = {};
+                // @ts-expect-error An overwrite may change the length before the last check.
+                const changed: Changed = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("requires mergeable outputs before omitting a finite record key", () => {
+            const key = z.enum(["a"]);
+            const text = z.coerce.string().min(9);
+            const FromDefault = z.record(key, text.and(z.string().default("x")));
+            const FromBoolean = z.record(key, text.and(z.coerce.boolean()));
+            const SameText = z.record(key, text.and(z.coerce.string().length(9)));
+            const SameBoolean = z.record(key, z.coerce.boolean().and(z.coerce.boolean()));
+            assert.throws(() => FromDefault.safeParse({}));
+            assert.throws(() => FromBoolean.safeParse({}));
+            assert.deepEqual(SameText.parse({}), { a: "undefined" });
+            assert.deepEqual(SameBoolean.parse({}), { a: false });
+            let calls = 0;
+            const factory = z.string().default(() => { calls++; return "x"; });
+            const Factory = z.record(key, factory.and(factory));
+            const out = getZodSchemaAsTypeScript({ FromDefault, FromBoolean, SameText, SameBoolean, Factory });
+            assert.equal(calls, 0);
+            const source = out + `
+                // @ts-expect-error "undefined" and "x" cannot merge.
+                const differentStrings: FromDefault = {};
+                // @ts-expect-error "undefined" and false cannot merge.
+                const differentTypes: FromBoolean = {};
+                // @ts-expect-error A factory need not return the same value twice.
+                const uncertain: Factory = {};
+                const text: SameText = {};
+                const flag: SameBoolean = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+
+        it("keeps known outputs through a catch when the fallback cannot run", () => {
+            const key = z.enum(["a"]);
+            let calls = 0;
+            const fallback = () => { calls++; return "fallback"; };
+            const text = z.coerce.string();
+            const Text = z.record(key, text.catch(fallback).and(text));
+            const Flag = z.record(key, z.coerce.boolean().and(z.coerce.boolean().catch(true)));
+            const Optional = z.record(key, z.string().optional().catch(fallback).and(z.undefined()));
+            const Uncertain = z.record(key, z.string().catch(fallback).and(text));
+            assert.deepEqual(Text.parse({}), { a: "undefined" });
+            assert.deepEqual(Flag.parse({}), { a: false });
+            assert.equal(Optional.safeParse({}).success, true);
+            const out = getZodSchemaAsTypeScript({ Text, Flag, Optional, Uncertain });
+            assert.equal(calls, 0);
+            const source = out + `
+                const text: Text = {};
+                const flag: Flag = {};
+                const optional: Optional = {};
+                // @ts-expect-error A catch fallback can return a different string.
+                const uncertain: Uncertain = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+        it("does not execute callbacks when checking wrapped record inputs", () => {
+            let calls = 0;
+            const key = z.union([z.literal("a"), z.string()]);
+            const factory = z.string().default(() => { calls++; return "abc"; });
+            const checked = z.coerce.string().min(9).refine(() => { calls++; return true; });
+            const mapped = z.coerce.string().transform(value => { calls++; return value; });
+            schemasOf({
+                Factory: z.record(key, factory.pipe(z.literal("abc")).nullable()),
+                Checked: z.record(key, checked.readonly()),
+                Mapped: z.record(key, mapped.nullable().readonly()),
+            });
+            assert.equal(calls, 0);
+        });
+
+        it("checks the length of a coerced undefined without running refinements", () => {
+            const key = z.union([z.literal("a"), z.string()]);
+            const Nine = z.record(key, z.coerce.string().min(9));
+            const Ten = z.record(key, z.coerce.string().min(10));
+            const Exact = z.record(key, z.coerce.string().length(9));
+            const Short = z.record(key, z.coerce.string().max(8));
+            assert.ok(Nine.safeParse({ a: undefined }).success);
+            assert.ok(!Ten.safeParse({ a: undefined }).success);
+            assert.ok(Exact.safeParse({ b: undefined }).success);
+            assert.ok(!Short.safeParse({ b: undefined }).success);
+            let calls = 0;
+            const Checked = z.record(key, z.coerce.string().min(9).refine(() => { calls++; return false; }));
+            const out = getZodSchemaAsTypeScript({ Nine, Ten, Exact, Short, Checked });
+            assert.equal(calls, 0);
+            generatedSchemas.push(`${out}
+                const nine: Nine = { a: undefined };
+                const exact: Exact = { b: undefined };
+                // @ts-expect-error "undefined" has only nine characters.
+                const ten: Ten = { a: undefined };
+                // @ts-expect-error "undefined" exceeds the maximum.
+                const short: Short = { b: undefined };
+                // @ts-expect-error A user refinement can still reject the value.
+                const checked: Checked = { a: undefined };
+            `);
         });
 
         it("keeps finite partial keys optional but enforces exhaustive records", () => {
