@@ -633,6 +633,32 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("checks the length of a coerced undefined without running refinements", () => {
+            const key = z.union([z.literal("a"), z.string()]);
+            const Nine = z.record(key, z.coerce.string().min(9));
+            const Ten = z.record(key, z.coerce.string().min(10));
+            const Exact = z.record(key, z.coerce.string().length(9));
+            const Short = z.record(key, z.coerce.string().max(8));
+            assert.ok(Nine.safeParse({ a: undefined }).success);
+            assert.ok(!Ten.safeParse({ a: undefined }).success);
+            assert.ok(Exact.safeParse({ b: undefined }).success);
+            assert.ok(!Short.safeParse({ b: undefined }).success);
+            let calls = 0;
+            const Checked = z.record(key, z.coerce.string().min(9).refine(() => { calls++; return false; }));
+            const out = getZodSchemaAsTypeScript({ Nine, Ten, Exact, Short, Checked });
+            assert.equal(calls, 0);
+            generatedSchemas.push(`${out}
+                const nine: Nine = { a: undefined };
+                const exact: Exact = { b: undefined };
+                // @ts-expect-error "undefined" has only nine characters.
+                const ten: Ten = { a: undefined };
+                // @ts-expect-error "undefined" exceeds the maximum.
+                const short: Short = { b: undefined };
+                // @ts-expect-error A user refinement can still reject the value.
+                const checked: Checked = { a: undefined };
+            `);
+        });
+
         it("keeps finite partial keys optional but enforces exhaustive records", () => {
             const key = z.literal(["a", "b"]).nullable().transform(k => k ?? "a");
             const T = z.partialRecord(key, z.number());

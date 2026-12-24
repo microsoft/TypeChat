@@ -614,9 +614,23 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal")) return true;
         const missing = missingValue(def.valueType);
         if (missing !== "unknown" || !optionalKeys) return acceptsMissing(missing);
+        const value = getTypeDef(def.valueType);
+        // Coercion turns an explicit undefined into "undefined". Only inspect
+        // built-in length checks. Running transforms or refinements can have side effects.
+        if (value.type === "string" && value.coerce && value.checks?.length && !("format" in value)) {
+            const length = String(undefined).length;
+            return value.checks.every(check => {
+                const rule = (check as z.core.$ZodChecks)._zod.def;
+                switch (rule.check) {
+                    case "min_length": return length >= rule.minimum;
+                    case "max_length": return length <= rule.maximum;
+                    case "length_equals": return length === rule.length;
+                    default: return false;
+                }
+            });
+        }
         // A default may come from a factory. Preserve the existing optional input
         // for a defaulted pipe without invoking it or making finite keys optional.
-        const value = getTypeDef(def.valueType);
         return value.type === "pipe" && missingValue(value.in) === "defaulted";
     }
 
