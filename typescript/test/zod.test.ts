@@ -25,7 +25,7 @@ function schemasOf(schema: Record<string, z.ZodType>): string {
     return text;
 }
 
-function assertSchemasCompile(schemas: readonly string[]): void {
+function assertSchemasCompile(schemas: readonly string[], exactOptionalPropertyTypes = false): void {
     const directory = mkdtempSync(join(tmpdir(), "typechat-zod-schema-"));
     try {
         const files = schemas.map((schema, index) => {
@@ -39,6 +39,7 @@ function assertSchemasCompile(schemas: readonly string[]): void {
                 lib: ["es2021"],
                 module: "node16",
                 strict: true,
+                exactOptionalPropertyTypes,
                 skipLibCheck: true,
                 noEmit: true,
                 types: []
@@ -631,6 +632,45 @@ describe("getZodSchemaAsTypeScript", () => {
                 // @ts-expect-error Covering a literal does not change the value schema.
                 const mixed: Mixed = { a: undefined };
             `);
+        });
+
+        it("follows failed coercions and transparent wrappers for missing record inputs", () => {
+            const key = z.union([z.literal("a"), z.string()]);
+            const fallback = z.coerce.string().min(10).or(z.undefined()).and(z.string().optional());
+            const coerced = z.coerce.string().min(9);
+            const pipe = z.string().default("abc").pipe(z.literal("abc"));
+            const cases = {
+                Finite: z.record(z.enum(["a"]), fallback),
+                Nullable: z.record(key, coerced.nullable()),
+                ReadonlyValue: z.record(key, coerced.readonly()),
+                NullablePipe: z.record(key, pipe.nullable()),
+                ReadonlyPipe: z.record(key, pipe.readonly()),
+                NumberValue: z.record(key, z.number()),
+                TooLong: z.record(key, z.coerce.string().min(10).readonly().nullable()),
+            };
+            const assignments = Object.entries(cases).map(([name, schema]) => {
+                const omitted = name === "Finite";
+                const valid = schema.safeParse(omitted ? {} : { a: undefined }).success;
+                const expected = valid ? "" : "// @ts-expect-error rejected by Zod\n";
+                return `${expected}const input${name}: ${name} = ${omitted ? "{}" : "{ a: undefined }"};`;
+            });
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n");
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("does not execute callbacks when checking wrapped record inputs", () => {
+            let calls = 0;
+            const key = z.union([z.literal("a"), z.string()]);
+            const factory = z.string().default(() => { calls++; return "abc"; });
+            const checked = z.coerce.string().min(9).refine(() => { calls++; return true; });
+            const mapped = z.coerce.string().transform(value => { calls++; return value; });
+            schemasOf({
+                Factory: z.record(key, factory.pipe(z.literal("abc")).nullable()),
+                Checked: z.record(key, checked.readonly()),
+                Mapped: z.record(key, mapped.nullable().readonly()),
+            });
+            assert.equal(calls, 0);
         });
 
         it("checks the length of a coerced undefined without running refinements", () => {

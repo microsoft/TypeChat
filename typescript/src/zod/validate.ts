@@ -191,6 +191,22 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     };
     const recordKey = memoizeByType(projectRecordKey);
     const missingValue = memoizeByType((type): MissingValue => {
+        const def = getTypeDef(type);
+        // Resolve built-in length checks before a union picks a fallback. A failed
+        // coercion branch can leave undefined unchanged for an intersection.
+        if (def.type === "string" && def.coerce && def.checks?.length && !("format" in def)) {
+            const length = String(undefined).length;
+            for (const check of def.checks) {
+                const rule = (check as z.core.$ZodChecks)._zod.def;
+                switch (rule.check) {
+                    case "min_length": if (length < rule.minimum) return "rejected"; break;
+                    case "max_length": if (length > rule.maximum) return "rejected"; break;
+                    case "length_equals": if (length !== rule.length) return "rejected"; break;
+                    default: return "unknown";
+                }
+            }
+            return "handled";
+        }
         const result = recordValueOnMissingInput(type);
         // A refinement can invalidate a match, but cannot rescue a rejected input.
         return acceptsMissing(result) && getTypeDef(type).checks?.length ? "unknown" : result;
@@ -614,20 +630,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal")) return true;
         const missing = missingValue(def.valueType);
         if (missing !== "unknown" || !optionalKeys) return acceptsMissing(missing);
-        const value = getTypeDef(def.valueType);
-        // Coercion turns an explicit undefined into "undefined". Only inspect
-        // built-in length checks. Running transforms or refinements can have side effects.
-        if (value.type === "string" && value.coerce && value.checks?.length && !("format" in value)) {
-            const length = String(undefined).length;
-            return value.checks.every(check => {
-                const rule = (check as z.core.$ZodChecks)._zod.def;
-                switch (rule.check) {
-                    case "min_length": return length >= rule.minimum;
-                    case "max_length": return length <= rule.maximum;
-                    case "length_equals": return length === rule.length;
-                    default: return false;
-                }
-            });
+        let value = getTypeDef(def.valueType);
+        while ((value.type === "nullable" || value.type === "readonly") && !value.checks?.length) {
+            value = getTypeDef(value.innerType);
         }
         // A default may come from a factory. Preserve the existing optional input
         // for a defaulted pipe without invoking it or making finite keys optional.
