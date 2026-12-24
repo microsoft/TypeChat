@@ -639,6 +639,54 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("does not skip a possible first union match before a pipe", () => {
+            const key = z.enum(["a"]);
+            const text = z.coerce.string().min(1);
+            const short = z.string().max(5).optional();
+            const union = z.union([text, z.undefined()]);
+            const First = z.record(key, union.pipe(short));
+            const Reversed = z.record(key, z.union([z.undefined(), text]).pipe(short));
+            const Unpiped = z.record(key, union);
+            assert.ok(!First.safeParse({}).success);
+            assert.ok(Reversed.safeParse({}).success);
+            assert.ok(Unpiped.safeParse({}).success);
+            const out = getZodSchemaAsTypeScript({ First, Reversed, Unpiped });
+            assert.match(out, /type First = Record<"a", string \| undefined>;/);
+            generatedSchemas.push(`${out}
+                // @ts-expect-error The first branch returns "undefined", which is too long.
+                const missing: First = {};
+                const valid: First = { a: "ok" };
+                const reversed: Reversed = {};
+                const fallback: Unpiped = {};
+            `);
+        });
+
+        it("requires exactly one proven match for an omitted exclusive-union value", () => {
+            const key = z.enum(["a"]);
+            const text = z.coerce.string().min(1);
+            const First = z.record(key, z.xor([text, z.undefined()]));
+            const Last = z.record(key, z.xor([z.undefined(), text]));
+            const Unique = z.record(key, z.xor([z.string(), z.undefined()]));
+            let calls = 0;
+            const Lazy = z.record(key, z.xor([z.lazy(() => { calls++; return z.undefined(); }), z.undefined()]));
+            const out = getZodSchemaAsTypeScript({ First, Last, Unique, Lazy });
+            assert.equal(calls, 0);
+            assert.ok(!First.safeParse({}).success);
+            assert.ok(!Last.safeParse({}).success);
+            assert.ok(Unique.safeParse({}).success);
+            assert.ok(!Lazy.safeParse({}).success);
+            assert.match(out, /type First = Record<"a", string \| undefined>;/);
+            generatedSchemas.push(`${out}
+                // @ts-expect-error Both branches accept undefined.
+                const first: First = {};
+                // @ts-expect-error Reordering the branches does not remove the second match.
+                const last: Last = {};
+                // @ts-expect-error A lazy branch cannot be ruled out without running it.
+                const lazy: Lazy = {};
+                const unique: Unique = {};
+            `);
+        });
+
         it("inspects missing record values without invoking lazy schemas or default factories", () => {
             let calls = 0;
             const key = z.enum(["a"]);

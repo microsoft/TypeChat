@@ -81,9 +81,13 @@ interface RecordKey {
     mayBeEmpty?: boolean;
 }
 
-// A pipe can pass undefined to the next stage or supply a replacement. Track
-// defaults separately because an outer optional wrapper can preserve them.
-type MissingValue = "rejected" | "undefined" | "defaulted" | "handled";
+// Only a proven rejection lets a union skip a branch. An unknown result may
+// still win the union, even though it cannot justify omitting a key on its own.
+type MissingValue = "rejected" | "unknown" | "undefined" | "defaulted" | "handled";
+
+function acceptsMissing(result: MissingValue): boolean {
+    return result !== "rejected" && result !== "unknown";
+}
 
 function isUnconstrainedPrimitive(type: z.core.$ZodType): boolean {
     const def = getTypeDef(type);
@@ -164,7 +168,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
     const recordKey = memoizeByType(projectRecordKey);
-    const missingValue = memoizeByType(recordValueOnMissingInput);
+    const missingValue = memoizeByType((type): MissingValue => {
+        const result = recordValueOnMissingInput(type);
+        // A refinement can invalidate a match, but cannot rescue a rejected input.
+        return acceptsMissing(result) && getTypeDef(type).checks?.length ? "unknown" : result;
+    });
     for (const [name, type] of entries) {
         if (result) {
             appendNewLine();
@@ -379,39 +387,57 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         switch (def.type) {
             case "optional": {
                 const inner = missingValue(def.innerType);
+                // An outer optional wrapper can preserve a default supplied by its inner schema.
                 return inner === "defaulted" || type._zod.traits.has("$ZodExactOptional") ? inner : "undefined";
             }
             case "undefined": case "void": case "unknown": case "any": return "undefined";
             case "default": return "defaulted";
             case "prefault":
                 // Unlike a default, a prefault must still pass the inner checks.
-                return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "rejected";
+                return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "unknown";
             case "catch": case "transform": return "handled";
+            case "custom": case "lazy": return "unknown";
             case "string": case "boolean":
                 // Coercion produces "undefined" or false, but a subsequent check can reject it.
-                return def.coerce && isUnconstrainedPrimitive(type) ? "handled" : "rejected";
+                if (!def.coerce) return "rejected";
+                return isUnconstrainedPrimitive(type) ? "handled" : "unknown";
             case "nullable": case "readonly": return missingValue(def.innerType);
             case "literal": return def.values.includes(undefined) ? "undefined" : "rejected";
             case "pipe": {
                 // Follow undefined into the next stage, but never evaluate a factory or transform.
                 const input = missingValue(def.in);
-                if (input === "rejected") return input;
+                if (!acceptsMissing(input)) return input;
                 if (input === "undefined") return missingValue(def.out);
                 const target = getTypeDef(def.out);
                 if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
                 // A replacement is not proof that a downstream literal or refinement will accept it.
                 const source = getTypeDef(def.in);
                 const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;
-                return supplied.type === target.type && isUnconstrainedPrimitive(def.out) ? input : "rejected";
+                return supplied.type === target.type && isUnconstrainedPrimitive(def.out) ? input : "unknown";
             }
             case "union": {
-                const matches = def.options.map(missingValue).filter(result => result !== "rejected");
-                if (def.inclusive === false && matches.length !== 1) return "rejected";
-                return matches[0] ?? "rejected";
+                let uncertain = false;
+                let match: MissingValue = "rejected";
+                for (const option of def.options) {
+                    const result = missingValue(option);
+                    if (result === "rejected") continue;
+                    if (result === "unknown") {
+                        uncertain = true;
+                        continue;
+                    }
+                    // A fallback guarantees acceptance, but an earlier branch may
+                    // supply a different value to the next stage of a pipe.
+                    if (def.inclusive !== false) return uncertain ? "handled" : result;
+                    if (match !== "rejected") return "rejected";
+                    match = result;
+                }
+                // An exclusive union needs one match and no other possible matches.
+                return uncertain ? "unknown" : match;
             }
             case "intersection": {
                 const left = missingValue(def.left), right = missingValue(def.right);
                 if (left === "rejected" || right === "rejected") return "rejected";
+                if (left === "unknown" || right === "unknown") return "unknown";
                 return left === right ? left : "handled";
             }
             default: return "rejected";
@@ -544,7 +570,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const key = recordKey(keyType);
         // Record<never, V> would also allow objects with arbitrary properties.
         if (key.expression === "never") return append("Record<string, never>");
-        const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || missingValue(valueType) !== "rejected");
+        const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.
