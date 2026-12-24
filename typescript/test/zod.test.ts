@@ -752,6 +752,46 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+        it("keeps numeric strings strict alongside optional literal keys", () => {
+            const key = z.literal("other").or(z.coerce.number());
+            const Mixed = z.record(key, z.number());
+            const Defaulted = z.record(key, z.number().default(0));
+            assert.ok(Mixed.safeParse({ "01": 1 }).success);
+            assert.ok(!Mixed.safeParse({ "01": undefined }).success);
+            assert.ok(Defaulted.safeParse({ "01": undefined }).success);
+            const source = getZodSchemaAsTypeScript({ Mixed, Defaulted }) + `
+                const empty: Mixed = {};
+                const present: Mixed = { "01": 1, other: 2 };
+                // @ts-expect-error This key belongs to the numeric string pattern.
+                const invalid: Mixed = { "01": undefined };
+                const defaulted: Defaulted = { "01": undefined };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("does not assume conditional length checks reject a missing input", () => {
+            let calls = 0;
+            const when = () => { calls++; return false; };
+            const key = z.enum(["a"]);
+            const check = z.minLength(10);
+            check._zod.def.when = when;
+            const conditional = z.coerce.string().check(check);
+            const Skipped = z.record(key, conditional.or(z.undefined()).and(z.undefined()));
+            const Later = z.record(key, conditional.min(11).or(z.undefined()).and(z.undefined()));
+            const out = getZodSchemaAsTypeScript({ Skipped, Later });
+            assert.equal(calls, 0);
+            assert.throws(() => Skipped.safeParse({}));
+            assert.ok(Later.safeParse({}).success);
+            const source = out + `
+                // @ts-expect-error The skipped check leaves conflicting outputs.
+                const skipped: Skipped = {};
+                const later: Later = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("sees decisive length checks after refinements without running them", () => {
             const key = z.enum(["a"]);
             let calls = 0;

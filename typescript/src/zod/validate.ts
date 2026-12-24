@@ -35,6 +35,16 @@ export function createZodJsonValidator<T extends Record<string, z.ZodType>, K ex
 // every case label in switch statements is a legitimate Zod type kind.
 type ZodTypeKind = z.core.$ZodTypeDef["type"];
 
+// Zod installs a guard even on unconditional length checks. Older v4 releases
+// create it per check, so compare with the installed built-in without calling it.
+const lengthGuard = z.minLength(0)._zod.def.when;
+const sharedLengthGuard = lengthGuard === z.minLength(1)._zod.def.when;
+
+function hasCustomLengthGuard(when: typeof lengthGuard) {
+    return when && when !== lengthGuard && (sharedLengthGuard || !lengthGuard ||
+        Function.prototype.toString.call(when) !== Function.prototype.toString.call(lengthGuard));
+}
+
 function getTypeDef(type: z.core.$ZodType) {
     return (type as z.core.$ZodTypes)._zod.def;
 }
@@ -210,6 +220,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     uncertain = true;
                     continue;
                 }
+                if ((rule.check === "min_length" || rule.check === "max_length" || rule.check === "length_equals") &&
+                    hasCustomLengthGuard(rule.when)) {
+                    uncertain = true;
+                    continue;
+                }
                 switch (rule.check) {
                     case "min_length": if (length < rule.minimum) return "rejected"; break;
                     case "max_length": if (length > rule.maximum) return "rejected"; break;
@@ -249,7 +264,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     if (mixedRecordAlias) {
         appendNewLine();
         append(`type ${mixedRecordAlias}<K extends string | number, V> = globalThis.Partial<globalThis.Record<K, V>>`);
-        append(" & globalThis.Record<globalThis.Extract<string | number, K>, V>;");
+        // Extract the numeric string pattern separately: string would absorb it
+        // in the first union, and a number index alone does not cover "01".
+        append(" & globalThis.Record<globalThis.Extract<string | number, K> | globalThis.Extract<`${number}`, K>, V>;");
         appendNewLine();
     }
     for (const [name, expression] of keyAliases) {
