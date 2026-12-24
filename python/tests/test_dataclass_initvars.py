@@ -489,7 +489,7 @@ def test_changed_init_variable_reports_a_conflicting_omit_type_name() -> None:
 
     result = python_type_to_typescript_schema(Omit)
     assert result.errors == [
-        "Cannot use the schema type name 'Omit' when InitVar inheritance requires TypeScript's built-in Omit utility."
+        "Cannot use the schema type name 'Omit' when dataclass inheritance requires TypeScript's built-in Omit utility."
     ]
 
 
@@ -510,7 +510,7 @@ def test_changed_init_variable_reports_a_conflicting_omit_type_parameter() -> No
 
     result = python_type_to_typescript_schema(GenericOverride)
     assert result.errors == [
-        "Cannot use the type parameter name 'Omit' in 'GenericOverride' when InitVar inheritance requires TypeScript's built-in Omit utility."
+        "Cannot use the type parameter name 'Omit' in 'GenericOverride' when dataclass inheritance requires TypeScript's built-in Omit utility."
     ]
 
 
