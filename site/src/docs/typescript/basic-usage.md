@@ -427,6 +427,22 @@ and provide it, along with our expected type name, to `createZodJsonValidator`:
 const validator = createZodJsonValidator(SentimentSchema, "SentimentResponse");
 ```
 
+The generated TypeScript schema keeps `null` in nullable values. For example,
+`z.record(z.string(), z.number().nullable())` becomes `Record<string, number | null>`.
+
+JSON property names are strings, so `null`, `undefined`, and symbols cannot be
+record keys. If no key can match, `Record<string, never>` describes an empty
+object. For an enumerated key such as `z.enum(["a", "b"])`, `z.partialRecord`
+allows either key to be omitted. With `z.record`, a missing key passes `undefined`
+to the value schema, so a required number must be supplied for both keys.
+
+The prompt describes the input before transforms. TypeChat can give a projected
+key type its own name when it differs from the original declaration or is shared
+across expressions. It does not run transforms or default factories to infer
+keys. A prefault or a value passed through another validation stage may still
+fail a check, so TypeChat keeps the key required when it cannot establish that
+the replacement is accepted. Zod still validates the actual input.
+
 ## Creating a JSON Translator
 
 A `TypeChatJsonTranslator` brings these together.
