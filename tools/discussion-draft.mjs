@@ -292,7 +292,8 @@ export async function readThread(github, target, { includeAnswer = false } = {})
         if (includeAnswer) {
             current.category = identifier(item.category?.slug, "Missing discussion category.");
             current.isAnswerable = item.category.isAnswerable;
-            current.isAnswered = item.isAnswered;
+            // GitHub's nullable flag and false mean the same thing only in categories without answers.
+            current.isAnswered = current.isAnswerable === false && item.isAnswered === null ? false : item.isAnswered;
             current.answerId = item.answer === null ? null : identifier(item.answer?.id, "Missing answer ID.");
             current.answerChosenAt = item.answerChosenAt;
         }

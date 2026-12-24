@@ -2458,7 +2458,7 @@ function supportFixture(t, category = "q-a") {
     parent.replies.push(reply);
     const qa = category === "q-a";
     Object.assign(state.thread, {
-        category: { slug: category, isAnswerable: qa }, isAnswered: qa ? true : null,
+        category: { slug: category, isAnswerable: qa }, isAnswered: qa,
         answer: qa ? { id: parent.id } : null, answerChosenAt: qa ? NOW.toISOString() : null,
     });
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-support-"));
@@ -2519,6 +2519,8 @@ test("answer and category changes invalidate support even when the text is ident
     Object.assign(state.thread, { answer: null, isAnswered: false, answerChosenAt: null });
     await assert.rejects(show, /stale/);
     await assert.rejects(prepareSupport(github, context, env), /stale/);
+    state.thread.isAnswered = null;
+    await assert.rejects(captureSupport(github, context), /answer state/);
     state.thread.category.slug = "ideas";
     assert.equal(await captureSupport(github, context), null);
     await assert.rejects(show, /stale/);
@@ -2538,6 +2540,8 @@ test("General can be covered without a marked answer; no unsolicited or unsuppor
     const report = await show();
     assert.ok(report.includes("Information already provided"));
     assert.doesNotMatch(report, /Suggested reply|answer marked/);
+    state.thread.isAnswered = null;
+    assert.equal(await show(), report);
     state.thread.locked = true;
     assert.equal(await captureSupport(github, context), null);
 });

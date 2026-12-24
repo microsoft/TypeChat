@@ -41,7 +41,7 @@ async function supportContext(github, context, ref, paths = []) {
     const { state, locked, category, isAnswerable, isAnswered, answerId, answerChosenAt } = thread.target;
     if (state !== "OPEN" || locked || category !== context.payload.discussion.category.slug) return null;
     const marked = answerId !== null;
-    if (typeof isAnswerable !== "boolean" || isAnswered !== (isAnswerable ? marked : null) ||
+    if (typeof isAnswerable !== "boolean" || isAnswered !== marked ||
         (!marked && answerChosenAt !== null) || (marked && (!isAnswerable ||
             !Number.isFinite(Date.parse(answerChosenAt)) || !thread.comments.some(comment => comment.id === answerId)))) {
         throw new Error("The answer state could not be verified against the complete conversation.");
@@ -130,8 +130,8 @@ export async function checkedSupport(github, context, env) {
     if (sources.some(source => source.sha !== current.fingerprints[source.file])) {
         throw new Error("A cited source has changed. The suggested reply is stale.");
     }
-    const { category, isAnswered } = current.thread.target;
-    const marker = isAnswered === null ? "" : isAnswered ? " - answer marked" : " - no answer marked";
+    const { category, isAnswerable, isAnswered } = current.thread.target;
+    const marker = !isAnswerable ? "" : isAnswered ? " - answer marked" : " - no answer marked";
     const sections = [
         `## Support for [Discussion #${target.number}](${target.url}) (${categories[category]}${marker})`,
         `**${outcomes[report.status]}** - for human review. Nothing has been posted.`,
