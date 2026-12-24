@@ -162,6 +162,9 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     }
 }
 
+// Every line terminator TypeScript recognizes, so no part of a description escapes its `//` comment
+const lineTerminator = /\r\n|[\r\n\u2028\u2029]/;
+
 /**
  * Returns the TypeScript source code corresponding to a Zod schema. The schema is supplied as an object where each
  * property provides a name for an associated Zod type. The return value is a string containing the TypeScript source
@@ -194,7 +197,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
         const description = type.description;
         if (description) {
-            for (const comment of description.split("\n")) {
+            for (const comment of description.split(lineTerminator)) {
                 append(`// ${comment}`);
                 appendNewLine();
             }
@@ -342,7 +345,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;
                 if (wrapperDescription) {
-                    for (const line of wrapperDescription.split("\n")) {
+                    for (const line of wrapperDescription.split(lineTerminator)) {
                         append(`// ${line}`);
                         appendNewLine();
                     }
@@ -353,7 +356,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
                 }
             } else {
-                inlineComment = type.description;
+                const lines = type.description?.split(lineTerminator);
+                if (lines && lines.length > 1) {
+                    // A line comment can't span lines, so a multi-line description goes above the field
+                    for (const line of lines) {
+                        append(`// ${line}`);
+                        appendNewLine();
+                    }
+                }
+                else {
+                    inlineComment = type.description;
+                }
                 append(propertyName);
             }
             append(": ");

@@ -365,6 +365,27 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /x: number; \/\/ x coordinate/);
         });
 
+        it("puts a multi-line field description in comments above the field", () => {
+            const out = schemaOf("T", z.object({
+                x: z.number().describe("x coordinate\nin pixels"),
+            }));
+            assert.match(out, /\/\/ x coordinate\n\s*\/\/ in pixels\n\s*x: number;\n/);
+            assertSchemasCompile([out]);
+        });
+
+        for (const [name, separator] of [["CRLF", "\r\n"], ["CR", "\r"], ["LS", "\u2028"], ["PS", "\u2029"]]) {
+            it(`keeps every line of a description commented when split by ${name}`, () => {
+                const out = schemaOf("T", z.object({
+                    x: z.number().describe(`x coordinate${separator}unit: string;`),
+                    y: z.number().optional().describe(`y coordinate${separator}scale: number;`),
+                }));
+                assert.doesNotMatch(out, /[\r\u2028\u2029]/);
+                assert.match(out, /\/\/ x coordinate\n\s*\/\/ unit: string;\n\s*x: number;\n/);
+                assert.match(out, /\/\/ y coordinate\n\s*\/\/ scale: number;\n\s*y\?: number;\n/);
+                assertSchemasCompile([out]);
+            });
+        }
+
         it("escapes non-identifier property names in interfaces", () => {
             const out = schemaOf("InventoryItem", z.object({
                 "part-number": z.string(),
