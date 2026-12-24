@@ -182,6 +182,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
+    let coercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
@@ -218,6 +219,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(`type ${name} = `);
         appendKey(expression, true);
         append(";");
+        appendNewLine();
+    }
+    if (coercedNumberRecordAlias) {
+        appendNewLine();
+        append(`type ${coercedNumberRecordAlias}<K extends string | number, V> = globalThis.Record<K, V> & { ""?: V };`);
         appendNewLine();
     }
     return result;
@@ -490,12 +496,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         return { ...key, expression: addKeyAlias(`${name}InputKey`, key.expression) };
     }
 
-    function addKeyAlias(base: string, expression: KeyExpression): string {
+    function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
             alias = `${base}${nextAlias++}`;
         }
+        return alias;
+    }
+
+    function addKeyAlias(base: string, expression: KeyExpression): string {
+        const alias = availableAlias(base);
         keyAliases.set(alias, expression);
         return alias;
     }
@@ -612,7 +623,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("] extends [never] ? Record<string, never> : ");
         }
         if (partial) append("globalThis.Partial<");
-        append("Record<");
+        const keyDef = getTypeDef(keyType);
+        // Blank input coerces to zero. Keep only that extra property optional;
+        // the ordinary projected key and the value type are each emitted once.
+        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(keyType)
+            ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord"))
+            : "Record";
+        append(record + "<");
         appendKey(key.expression);
         append(", ");
         appendType(valueType as z.ZodType);
