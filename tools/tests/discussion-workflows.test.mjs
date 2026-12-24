@@ -533,12 +533,93 @@ test("the candidate-file validator enforces the exact 64-KiB bound and safe JSON
     }
 });
 
-test("CI covers helper changes and compiles all three workflows with the pinned runtime", () => {
+const triage = parse(fs.readFileSync(new URL("issue-triage.lock.yml", directory), "utf8"));
+
+test("opted-in issue triage follows community conversations without interrupting owner commands or PRs", () => {
+    assert.deepEqual(triage.on, {
+        issues: { types: ["opened", "edited", "reopened"] },
+        issue_comment: { types: ["created", "edited", "deleted"] },
+    });
+    const issue = {
+        repository: "microsoft/TypeChat", repository_id: "655948482", ref: "refs/heads/main", run_id: 123,
+        event_name: "issues", event: { sender: { type: "User", id: 42 }, repository: { default_branch: "main" },
+            issue: { number: 20, state: "open", locked: false } },
+    };
+    const comment = structuredClone(issue);
+    comment.event_name = "issue_comment";
+    comment.event.comment = { user: comment.event.sender, body: "Here is the missing information." };
+    const evaluate = (condition, github, enabled = "true") =>
+        new Function("github", "vars", "format", "startsWith", `return (${condition});`)(github,
+            { TYPECHAT_ISSUE_TRIAGE_ENABLED: enabled },
+            (text, ...args) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[index])),
+            (text, prefix) => text.startsWith(prefix));
+    const group = event => evaluate(triage.concurrency.group.trim().slice(3, -2), event);
+    assert.equal(triage.concurrency["cancel-in-progress"], true);
+    assert.equal(group(issue), group(comment));
+    const another = structuredClone(issue);
+    another.event.issue.number++;
+    assert.notEqual(group(issue), group(another));
+    for (const job of [triage.jobs.activation, triage.jobs.prepare]) {
+        assert.equal(evaluate(job.if, issue), true);
+        assert.equal(evaluate(job.if, comment), true);
+        assert.equal(evaluate(job.if, issue, ""), false);
+        for (const change of [
+            value => { value.ref = "refs/heads/untrusted"; },
+            value => { value.repository_id = "1"; },
+            value => { value.event.issue.state = "closed"; },
+            value => { value.event.issue.locked = true; },
+        ]) {
+            const other = structuredClone(issue);
+            change(other);
+            assert.equal(evaluate(job.if, other), false);
+        }
+        for (const change of [
+            value => { value.event.issue.pull_request = {}; },
+            value => { value.event.sender.type = "Bot"; },
+            value => { value.event.comment.user.id = 25374553; value.event.comment.body = "/typechat reply"; },
+        ]) {
+            const other = structuredClone(comment);
+            change(other);
+            assert.equal(evaluate(job.if, other), false);
+            assert.notEqual(group(other), group(issue));
+        }
+    }
+});
+
+test("automatic triage has bounded inference, no repository writes, and requires a successful scan", () => {
+    const { activation, agent, detection, report } = triage.jobs;
+    assert.deepEqual(triage.permissions, {});
+    for (const [name, job] of Object.entries(triage.jobs)) {
+        for (const [scope, permission] of Object.entries(job.permissions ?? {})) {
+            if (permission === "write") {
+                assert.ok(["agent", "detection"].includes(name));
+                assert.equal(scope, "copilot-requests");
+            }
+        }
+    }
+    assert.equal(activation.env.GH_AW_MAX_DAILY_AI_CREDITS, "250");
+    assert.ok(agent.if.includes("daily_ai_credits_exceeded") && agent.if.includes("needs.prepare.outputs.snapshot"));
+    for (const [job, id, limit] of [[agent, "agentic_execution", 50], [detection, "detection_agentic_execution", 25]]) {
+        assert.ok(job.steps.find(step => step.id === id).run.includes(`GH_AW_MAX_AI_CREDITS="${limit}"`));
+    }
+    const allowed = new Function("needs", `return (${report.if.trim().slice(3, -2)});`);
+    const needs = { agent: { result: "success" }, detection: { result: "success", outputs: {
+        detection_success: "true", run_detection: "true", detection_conclusion: "success",
+    } } };
+    assert.equal(allowed(needs), true);
+    for (const key of Object.keys(needs.detection.outputs)) {
+        const missing = structuredClone(needs);
+        delete missing.detection.outputs[key];
+        assert.equal(allowed(missing), false);
+    }
+});
+
+test("CI covers helper changes and compiles the agent workflows with the pinned runtime", () => {
     for (const event of ["push", "pull_request"]) {
         assert.ok(checks.on[event].paths.includes("tools/**"));
         assert.ok(checks.on[event].paths.includes(".github/workflows/**"));
     }
     const compile = checks.jobs.compile.steps.find(step => step.name === "Validate and compile agent workflows");
-    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-implementation --strict --no-check-update --no-logo/);
+    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage issue-implementation --strict --no-check-update --no-logo/);
     assert.match(compile.run, /--action-tag 32ecafbc061c9af57e9361942099e381102ae304/);
 });

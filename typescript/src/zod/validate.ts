@@ -35,20 +35,83 @@ export function createZodJsonValidator<T extends Record<string, z.ZodType>, K ex
 // every case label in switch statements is a legitimate Zod type kind.
 type ZodTypeKind = z.core.$ZodTypeDef["type"];
 
-function getTypeKind(type: z.ZodType): ZodTypeKind {
-    return (type._zod.def as z.core.$ZodTypeDef).type;
+function getTypeDef(type: z.core.$ZodType) {
+    return (type as z.core.$ZodTypes)._zod.def;
 }
 
-function getTypeIdentity(type: z.ZodType): object {
-    switch (getTypeKind(type)) {
+function getTypeKind(type: z.ZodType): ZodTypeKind {
+    return getTypeDef(type).type;
+}
+
+function getTypeIdentity(type: z.core.$ZodType): object {
+    const def = getTypeDef(type);
+    switch (def.type) {
         case "object":
-            return (type._zod.def as z.core.$ZodObjectDef).shape;
+            return def.shape;
         case "enum":
-            return (type._zod.def as z.core.$ZodEnumDef).entries;
+            return def.entries;
         case "union":
-            return (type._zod.def as z.core.$ZodUnionDef).options;
+            return def.options;
     }
     return type;
+}
+
+function isKeyLiteral(value: z.core.util.Literal): value is string | number {
+    return typeof value === "string" || typeof value === "number";
+}
+
+// Keep child expressions by reference. Expanding every prefix of a named union
+// would take quadratic space even though the emitted declarations are linear.
+type KeyExpression = string | {
+    operator: " | " | " & ";
+    terms: KeyExpression[];
+    references: number;
+    alias?: string;
+};
+interface RecordKey {
+    expression: KeyExpression;
+    // Reuse a declared name by default. "narrow" removes non-key members from
+    // that type; "inline" uses the projected input instead of the declaration.
+    reference?: "narrow" | "inline";
+    literal?: string | number;
+    // A union like "a" | number contains a literal, but Zod does not enumerate
+    // its keys to check for missing values.
+    hasLiterals?: boolean;
+    enumerated?: boolean;
+    mayBeEmpty?: boolean;
+}
+
+// Only a proven rejection lets a union skip a branch. An unknown result may
+// still win the union, even though it cannot justify omitting a key on its own.
+type MissingValue = "rejected" | "unknown" | "undefined" | "defaulted" | "handled";
+
+function acceptsMissing(result: MissingValue): boolean {
+    return result !== "rejected" && result !== "unknown";
+}
+
+function isUnconstrainedPrimitive(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    return (def.type === "string" || def.type === "number" || def.type === "boolean") &&
+        !def.checks?.length && !("check" in def) && !("format" in def);
+}
+
+function memoizeByType<T>(compute: (type: z.core.$ZodType) => T) {
+    const cache = new Map<z.core.$ZodType, T>();
+    return (type: z.core.$ZodType): T => {
+        const cached = cache.get(type);
+        if (cached !== undefined) return cached;
+        const result = compute(type);
+        cache.set(type, result);
+        return result;
+    };
+}
+
+function isPartialRecord(def: z.core.$ZodRecordDef): boolean {
+    if ("partial" in def && def.partial === true) return true;
+    // Older Zod 4 clears the cloned key's values. Don't invoke the lazy getter:
+    // it enumerates every prefix of a union, even when we only need its name.
+    const values = Object.getOwnPropertyDescriptor(def.keyType._zod, "values");
+    return !!values && "value" in values && values.value === undefined;
 }
 
 const enum TypePrecedence {
@@ -61,6 +124,7 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
         case "optional": // emitted as `T | undefined`
+        case "nullable": // emitted as `T | null`
         case "union": // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3)
             return TypePrecedence.Union;
         case "literal": // a multi-value literal is emitted as a union of its values
@@ -103,7 +167,7 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
  * property provides a name for an associated Zod type. The return value is a string containing the TypeScript source
  * code corresponding to the schema. Each property of the schema object is emitted as a named `interface` or `type`
  * declaration for the associated type and is referenced by that name in the emitted type declarations. Other types
- * referenced in the schema are emitted in their structural form.
+ * are emitted structurally, except that shared record-key expressions can receive aliases to avoid repeated expansion.
  * @param schema A schema object where each property provides a name for an associated Zod type.
  * @returns The TypeScript source code corresponding to the schema.
  */
@@ -114,6 +178,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    const keyAliases = new Map<string, KeyExpression>();
+    // The bare name is the first choice, so the first retry is RecordInputKey2
+    // for a base of RecordInputKey. Only collisions advance this per-render counter.
+    let nextAlias = 2;
+    const recordKey = memoizeByType(projectRecordKey);
+    const missingValue = memoizeByType((type): MissingValue => {
+        const result = recordValueOnMissingInput(type);
+        // A refinement can invalidate a match, but cannot rescue a rejected input.
+        return acceptsMissing(result) && getTypeDef(type).checks?.length ? "unknown" : result;
+    });
     for (const [name, type] of entries) {
         if (result) {
             appendNewLine();
@@ -134,6 +208,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             appendTypeDefinition(type);
             append(";");
         }
+        appendNewLine();
+    }
+    for (const [name, expression] of keyAliases) {
+        appendNewLine();
+        append(`type ${name} = `);
+        appendKey(expression, true);
+        append(";");
         appendNewLine();
     }
     return result;
@@ -212,12 +293,14 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendRecordType(type);
             case "literal": {
                 const litValues = (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values;
-                return append(litValues.map(v => v === null || typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? JSON.stringify(v) : "any").join(" | "));
+                return append(litValues.map(v => v === undefined ? "undefined" : typeof v === "bigint" ? `${v}n` : JSON.stringify(v)).join(" | "));
             }
             case "enum":
                 return append(Object.values((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | "));
             case "optional":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
+            case "nullable":
+                return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
             case "readonly":
                 return appendReadonlyType(type);
             case "pipe":
@@ -317,12 +400,212 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("]");
     }
 
+    // For an absent enumerated key, Zod parses the value undefined. This is
+    // different from omitting an object property, notably for exactOptional.
+    function recordValueOnMissingInput(type: z.core.$ZodType): MissingValue {
+        const def = getTypeDef(type);
+        switch (def.type) {
+            case "optional": {
+                const inner = missingValue(def.innerType);
+                // An outer optional wrapper can preserve a default supplied by its inner schema.
+                return inner === "defaulted" || type._zod.traits.has("$ZodExactOptional") ? inner : "undefined";
+            }
+            case "undefined": case "void": case "unknown": case "any": return "undefined";
+            case "default": return "defaulted";
+            case "prefault":
+                // Unlike a default, a prefault must still pass the inner checks.
+                return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "unknown";
+            case "catch": case "transform": return "handled";
+            case "custom": case "lazy": return "unknown";
+            case "string": case "boolean":
+                // Coercion produces "undefined" or false, but a subsequent check can reject it.
+                if (!def.coerce) return "rejected";
+                return isUnconstrainedPrimitive(type) ? "handled" : "unknown";
+            case "nullable": case "readonly": return missingValue(def.innerType);
+            case "literal": return def.values.includes(undefined) ? "undefined" : "rejected";
+            case "pipe": {
+                // Follow undefined into the next stage, but never evaluate a factory or transform.
+                const input = missingValue(def.in);
+                if (!acceptsMissing(input)) return input;
+                if (input === "undefined") return missingValue(def.out);
+                const target = getTypeDef(def.out);
+                if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
+                // A replacement is not proof that a downstream literal or refinement will accept it.
+                const source = getTypeDef(def.in);
+                const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;
+                return supplied.type === target.type && isUnconstrainedPrimitive(def.out) ? input : "unknown";
+            }
+            case "union": {
+                let uncertain = false;
+                let match: MissingValue = "rejected";
+                for (const option of def.options) {
+                    const result = missingValue(option);
+                    if (result === "rejected") continue;
+                    if (result === "unknown") {
+                        uncertain = true;
+                        continue;
+                    }
+                    // A fallback guarantees acceptance, but an earlier branch may
+                    // supply a different value to the next stage of a pipe.
+                    if (def.inclusive !== false) return uncertain ? "handled" : result;
+                    if (match !== "rejected") return "rejected";
+                    match = result;
+                }
+                // An exclusive union needs one match and no other possible matches.
+                return uncertain ? "unknown" : match;
+            }
+            case "intersection": {
+                const left = missingValue(def.left), right = missingValue(def.right);
+                if (left === "rejected" || right === "rejected") return "rejected";
+                if (left === "unknown" || right === "unknown") return "unknown";
+                return left === right ? left : "handled";
+            }
+            default: return "rejected";
+        }
+    }
+
+    function projectRecordKey(type: z.core.$ZodType): RecordKey {
+        const key = keyInput(type);
+        const name = namedTypes.get(getTypeIdentity(type));
+        if (!name || key.expression === "never") return key;
+        if (key.reference !== "inline") {
+            return { ...key, expression: key.reference === "narrow" ? `${name} & (string | number | symbol)` : name };
+        }
+        if (typeof key.expression === "string") return key;
+        // The original name describes a different type. Give a compound projection
+        // its own name so alternating unions and intersections can't duplicate it.
+        return { ...key, expression: addKeyAlias(`${name}InputKey`, key.expression) };
+    }
+
+    function addKeyAlias(base: string, expression: KeyExpression): string {
+        let alias = base;
+        // Generated aliases and user-supplied type names share a namespace.
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
+            alias = `${base}${nextAlias++}`;
+        }
+        keyAliases.set(alias, expression);
+        return alias;
+    }
+
+    function keyInput(type: z.core.$ZodType): RecordKey {
+        const def = getTypeDef(type);
+        switch (def.type) {
+            // A transform from "raw" to "canonical" still expects "raw" in the JSON.
+            case "pipe": return recordKey(def.in);
+            case "readonly": return recordKey(def.innerType);
+            case "default": case "prefault": case "nonoptional":
+                return { ...recordKey(def.innerType), reference: "inline" };
+            case "optional": case "nullable": {
+                const key = recordKey(def.innerType);
+                return { ...key, reference: key.reference ?? "narrow" };
+            }
+            case "string":
+                return def.coerce ? { expression: "string | number", reference: "inline" } : { expression: "string" };
+            case "number":
+                return def.coerce ? { expression: "number | `${number}`", reference: "inline" } : { expression: "number" };
+            case "boolean": case "bigint": case "date":
+                return { expression: def.coerce ? "string | number" : "never", reference: "inline" };
+            case "null": case "undefined":
+                return { expression: "never", enumerated: true, reference: "narrow" };
+            case "literal": case "enum": {
+                const values = def.type === "literal" ? def.values : z.core.util.getEnumValues(def.entries);
+                const keys = values.filter(isKeyLiteral);
+                return {
+                    expression: keys.map(v => JSON.stringify(v)).join(" | ") || "never",
+                    enumerated: true, hasLiterals: keys.length > 0,
+                    ...(keys.length === 1 && { literal: keys[0] }),
+                    ...(keys.length !== values.length && { reference: "narrow" }),
+                    ...(def.type === "enum" && Object.keys(def.entries).length !== keys.length && { reference: "inline" }),
+                };
+            }
+            case "union": case "intersection": {
+                const union = def.type === "union";
+                const parts = union ? def.options.map(recordKey) : [recordKey(def.left), recordKey(def.right)];
+                const terms = [...new Set(parts.map(p => p.expression).filter(t => t !== "never"))];
+                const reference = parts.some(p => p.reference === "inline") ? "inline" :
+                    parts.some(p => p.reference === "narrow") ? "narrow" : undefined;
+                const common: Omit<RecordKey, "expression"> = {
+                    enumerated: union && parts.every(p => p.enumerated),
+                    hasLiterals: parts.some(p => p.hasLiterals),
+                    mayBeEmpty: parts.some(p => p.mayBeEmpty),
+                    ...(reference && { reference }),
+                };
+                if (!union) {
+                    // A union can discard a branch with no keys. An intersection
+                    // needs a key that satisfies both branches.
+                    const [left, right] = parts;
+                    const a = left.expression, b = right.expression;
+                    if (a === "never" || b === "never" || (a === "string" && b === "number") ||
+                        (a === "number" && b === "string") ||
+                        (left.literal !== undefined && right.literal !== undefined && left.literal !== right.literal)) {
+                        return { expression: "never", reference: "inline" };
+                    }
+                    if (b === "string | number" || (left.literal !== undefined && typeof left.literal === b)) {
+                        return { ...common, expression: a };
+                    }
+                    if (a === "string | number" || (right.literal !== undefined && typeof right.literal === a)) {
+                        return { ...common, expression: b };
+                    }
+                }
+                if (terms.length < 2) return { ...common, expression: terms[0] ?? "never" };
+                // Count graph edges, not paths. On the second use both parents
+                // will print a reference, even when they use different operators.
+                for (const term of terms) {
+                    if (typeof term !== "string" && ++term.references === 2) {
+                        term.alias = addKeyAlias("RecordInputKey", term);
+                    }
+                }
+                return {
+                    ...common,
+                    expression: { operator: union ? " | " : " & ", terms, references: 0 },
+                    mayBeEmpty: !union || !!common.mayBeEmpty,
+                };
+            }
+            case "symbol": case "never": case "void": case "nan":
+            case "object": case "array": case "tuple": case "set": case "map": case "record":
+            case "function": case "file":
+                return { expression: "never", reference: "inline" };
+            default:
+                // Zod can retry a numeric JSON property name as a number.
+                return { expression: "string | number", reference: "inline" };
+        }
+    }
+
+    function appendKey(expression: KeyExpression, declaring = false): void {
+        if (typeof expression === "string") return append(expression);
+        // Expand the expression in its own declaration to avoid a self-reference.
+        if (!declaring && expression.alias) return append(expression.alias);
+        const { operator, terms } = expression;
+        terms.forEach((term, i) => {
+            if (i) append(operator);
+            if (operator === " & ") append("(");
+            appendKey(term);
+            if (operator === " & ") append(")");
+        });
+    }
+
     function appendRecordType(recordType: z.ZodType) {
+        const def = recordType._zod.def as z.core.$ZodRecordDef;
+        const { keyType, valueType } = def;
+        const key = recordKey(keyType);
+        // Record<never, V> would also allow objects with arbitrary properties.
+        if (key.expression === "never") return append("Record<string, never>");
+        const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
+        if (key.mayBeEmpty) {
+            // Let TypeScript decide whether a more complex intersection reduces
+            // to never, rather than expanding every possible key here.
+            append("([");
+            appendKey(key.expression);
+            append("] extends [never] ? Record<string, never> : ");
+        }
+        if (partial) append("globalThis.Partial<");
         append("Record<");
-        appendType((recordType._zod.def as z.core.$ZodRecordDef).keyType as z.ZodType);
+        appendKey(key.expression);
         append(", ");
-        appendType((recordType._zod.def as z.core.$ZodRecordDef).valueType as z.ZodType);
+        appendType(valueType as z.ZodType);
         append(">");
+        if (partial) append(">");
+        if (key.mayBeEmpty) append(")");
     }
 
     function appendReadonlyType(readonlyType: z.ZodType) {
