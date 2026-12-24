@@ -162,6 +162,9 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     }
 }
 
+// Every line terminator TypeScript recognizes, so no part of a description escapes its `//` comment
+const lineTerminator = /\r\n|[\r\n\u2028\u2029]/;
+
 /**
  * Returns the TypeScript source code corresponding to a Zod schema. The schema is supplied as an object where each
  * property provides a name for an associated Zod type. The return value is a string containing the TypeScript source
@@ -179,6 +182,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
+    let coercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
@@ -194,7 +198,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
         const description = type.description;
         if (description) {
-            for (const comment of description.split("\n")) {
+            for (const comment of description.split(lineTerminator)) {
                 append(`// ${comment}`);
                 appendNewLine();
             }
@@ -215,6 +219,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(`type ${name} = `);
         appendKey(expression, true);
         append(";");
+        appendNewLine();
+    }
+    if (coercedNumberRecordAlias) {
+        appendNewLine();
+        append(`type ${coercedNumberRecordAlias}<K extends string | number, V> = globalThis.Record<K, V> & { ""?: V };`);
         appendNewLine();
     }
     return result;
@@ -342,7 +351,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;
                 if (wrapperDescription) {
-                    for (const line of wrapperDescription.split("\n")) {
+                    for (const line of wrapperDescription.split(lineTerminator)) {
                         append(`// ${line}`);
                         appendNewLine();
                     }
@@ -353,7 +362,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
                 }
             } else {
-                inlineComment = type.description;
+                const lines = type.description?.split(lineTerminator);
+                if (lines && lines.length > 1) {
+                    // A line comment can't span lines, so a multi-line description goes above the field
+                    for (const line of lines) {
+                        append(`// ${line}`);
+                        appendNewLine();
+                    }
+                }
+                else {
+                    inlineComment = type.description;
+                }
                 append(propertyName);
             }
             append(": ");
@@ -477,12 +496,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         return { ...key, expression: addKeyAlias(`${name}InputKey`, key.expression) };
     }
 
-    function addKeyAlias(base: string, expression: KeyExpression): string {
+    function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias)) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
             alias = `${base}${nextAlias++}`;
         }
+        return alias;
+    }
+
+    function addKeyAlias(base: string, expression: KeyExpression): string {
+        const alias = availableAlias(base);
         keyAliases.set(alias, expression);
         return alias;
     }
@@ -599,7 +623,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("] extends [never] ? Record<string, never> : ");
         }
         if (partial) append("globalThis.Partial<");
-        append("Record<");
+        const keyDef = getTypeDef(keyType);
+        // Blank input coerces to zero. Keep only that extra property optional;
+        // the ordinary projected key and the value type are each emitted once.
+        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(keyType)
+            ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord"))
+            : "Record";
+        append(record + "<");
         appendKey(key.expression);
         append(", ");
         appendType(valueType as z.ZodType);
