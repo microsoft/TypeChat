@@ -68,6 +68,7 @@ type KeyExpression = string | {
     references: number;
     alias?: string;
 };
+type KeyCoverage = "index" | "literal" | "pattern" | undefined;
 interface RecordKey {
     expression: KeyExpression;
     // Reuse a declared name by default. "narrow" removes non-key members from
@@ -77,8 +78,8 @@ interface RecordKey {
     // A union like "a" | number contains a literal, but Zod does not enumerate
     // its keys to check for missing values.
     // Track coverage by domain, even when expression refers to a named type.
-    stringKeys?: "index" | "literal" | undefined;
-    numberKeys?: "index" | "literal" | undefined;
+    stringKeys?: KeyCoverage;
+    numberKeys?: KeyCoverage;
     enumerated?: boolean;
     mayBeEmpty?: boolean;
 }
@@ -507,7 +508,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "string":
                 return def.coerce ? allKeys : { expression: "string", stringKeys: "index" };
             case "number":
-                return def.coerce ? { expression: "number | `${number}`", numberKeys: "index", reference: "inline" }
+                return def.coerce
+                    ? { expression: "number | `${number}`", numberKeys: "index", stringKeys: "pattern", reference: "inline" }
                     : { expression: "number", numberKeys: "index" };
             case "boolean": case "bigint": case "date":
                 return def.coerce ? allKeys : { expression: "never", reference: "inline" };
@@ -535,9 +537,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 // One index covers its literals in a union. In an intersection
                 // every branch must admit the index for it to remain broad.
                 const coverage = (kind: "stringKeys" | "numberKeys") => {
+                    if (!union && parts.some(p => !p[kind])) return undefined;
                     const broad = (part: RecordKey) => part[kind] === "index";
                     if (union ? parts.some(broad) : parts.every(broad)) return "index";
-                    return parts.some(p => p[kind] === "literal") ? "literal" : undefined;
+                    if (parts.some(p => p[kind] === "literal")) return "literal";
+                    // A numeric string pattern can still intersect a literal like "1".
+                    return parts.some(p => p[kind] === "pattern") ? "pattern" : undefined;
                 };
                 const common: Omit<RecordKey, "expression"> = {
                     enumerated: union && parts.every(p => p.enumerated),
@@ -608,7 +613,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (key.expression === "never") return append("Record<string, never>");
         // Partial on a pure index signature would also allow explicit undefined.
         const hasLiterals = key.stringKeys === "literal" || key.numberKeys === "literal";
-        const partial = hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
+        const partial = (hasLiterals && (!key.enumerated || isPartialRecord(def))) ||
+            acceptsMissing(missingValue(valueType));
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.

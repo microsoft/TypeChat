@@ -583,6 +583,31 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("discards literals removed by intersections and keeps defaulted values", () => {
+            const key = z.union([z.literal("a"), z.number()]).and(z.number());
+            const Numeric = z.record(key, z.number());
+            const Text = z.record(z.union([z.literal(1), z.string()]).and(z.string()), z.number());
+            const Defaulted = z.record(z.union([z.literal("a"), z.string()]), z.number().default(0));
+            assert.ok(Numeric.safeParse({ 2: 3 }).success);
+            assert.ok(!Numeric.safeParse({ 2: undefined }).success);
+            assert.ok(!Text.safeParse({ b: undefined }).success);
+            assert.ok(Defaulted.safeParse({ a: undefined }).success);
+            const Pattern = z.record(z.coerce.number().pipe(z.coerce.string()).and(z.literal("1")), z.number());
+            assert.ok(Pattern.safeParse({}).success);
+            assert.ok(Pattern.safeParse({ "1": 1 }).success);
+            const out = getZodSchemaAsTypeScript({ Numeric, Text, Defaulted, Pattern });
+            generatedSchemas.push(`${out}
+                const valid: Numeric = { 2: 3 };
+                // @ts-expect-error The intersection removed the string literal.
+                const invalid: Numeric = { 2: undefined };
+                // @ts-expect-error The intersection removed the number literal.
+                const invalidText: Text = { b: undefined };
+                const supplied: Defaulted = { a: undefined, b: undefined };
+                const empty: Pattern = {};
+                const present: Pattern = { "1": 1 };
+            `);
+        });
+
         it("keeps finite partial keys optional but enforces exhaustive records", () => {
             const key = z.literal(["a", "b"]).nullable().transform(k => k ?? "a");
             const T = z.partialRecord(key, z.number());
