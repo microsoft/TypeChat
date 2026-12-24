@@ -87,7 +87,7 @@ interface RecordKey {
 
 // Only a proven rejection lets a union skip a branch. An unknown result may
 // still win the union, even though it cannot justify omitting a key on its own.
-type MissingValue = "rejected" | "unknown" | "undefined" | "defaulted" | "handled";
+type MissingValue = "rejected" | "unknown" | "undefined" | "coercedString" | "coercedBoolean" | "defaulted" | "handled";
 
 function acceptsMissing(result: MissingValue): boolean {
     return result !== "rejected" && result !== "unknown";
@@ -205,11 +205,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     default: return "unknown";
                 }
             }
-            return "handled";
+            return "coercedString";
         }
         const result = recordValueOnMissingInput(type);
         // A refinement can invalidate a match, but cannot rescue a rejected input.
-        return acceptsMissing(result) && getTypeDef(type).checks?.length ? "unknown" : result;
+        return acceptsMissing(result) && def.checks?.length ? "unknown" : result;
     });
     for (const [name, type] of entries) {
         if (result) {
@@ -443,7 +443,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "string": case "boolean":
                 // Coercion produces "undefined" or false, but a subsequent check can reject it.
                 if (!def.coerce) return "rejected";
-                return isUnconstrainedPrimitive(type) ? "handled" : "unknown";
+                if (!isUnconstrainedPrimitive(type)) return "unknown";
+                return def.type === "string" ? "coercedString" : "coercedBoolean";
             case "nullable": case "readonly": return missingValue(def.innerType);
             case "literal": return def.values.includes(undefined) ? "undefined" : "rejected";
             case "pipe": {
@@ -480,10 +481,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "intersection": {
                 const left = missingValue(def.left), right = missingValue(def.right);
                 if (left === "rejected" || right === "rejected") return "rejected";
-                if (left === "unknown" || right === "unknown") return "unknown";
-                // A replacement and an unchanged undefined need not be mergeable.
-                if (left !== right && (left === "undefined" || right === "undefined")) return "unknown";
-                return left === right ? left : "handled";
+                // Both sides must return the same value. A factory, catch or
+                // transform can return different values even for the same schema.
+                if (left === right && (left === "undefined" || left === "coercedString" || left === "coercedBoolean")) {
+                    return left;
+                }
+                return "unknown";
             }
             default: return "rejected";
         }

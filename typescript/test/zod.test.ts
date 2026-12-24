@@ -659,6 +659,36 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+        it("requires mergeable outputs before omitting a finite record key", () => {
+            const key = z.enum(["a"]);
+            const text = z.coerce.string().min(9);
+            const FromDefault = z.record(key, text.and(z.string().default("x")));
+            const FromBoolean = z.record(key, text.and(z.coerce.boolean()));
+            const SameText = z.record(key, text.and(z.coerce.string().length(9)));
+            const SameBoolean = z.record(key, z.coerce.boolean().and(z.coerce.boolean()));
+            assert.throws(() => FromDefault.safeParse({}));
+            assert.throws(() => FromBoolean.safeParse({}));
+            assert.deepEqual(SameText.parse({}), { a: "undefined" });
+            assert.deepEqual(SameBoolean.parse({}), { a: false });
+            let calls = 0;
+            const factory = z.string().default(() => { calls++; return "x"; });
+            const Factory = z.record(key, factory.and(factory));
+            const out = getZodSchemaAsTypeScript({ FromDefault, FromBoolean, SameText, SameBoolean, Factory });
+            assert.equal(calls, 0);
+            const source = out + `
+                // @ts-expect-error "undefined" and "x" cannot merge.
+                const differentStrings: FromDefault = {};
+                // @ts-expect-error "undefined" and false cannot merge.
+                const differentTypes: FromBoolean = {};
+                // @ts-expect-error A factory need not return the same value twice.
+                const uncertain: Factory = {};
+                const text: SameText = {};
+                const flag: SameBoolean = {};
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("does not execute callbacks when checking wrapped record inputs", () => {
             let calls = 0;
             const key = z.union([z.literal("a"), z.string()]);
