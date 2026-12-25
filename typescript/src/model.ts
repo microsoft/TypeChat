@@ -558,21 +558,66 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): number {
     const retryAfter = response.headers.get("retry-after");
     if (retryAfter) {
-        const seconds = parseInt(retryAfter, 10);
-        if (Number.isFinite(seconds)) {
-            if (seconds >= 0) {
-                return Math.min(seconds * 1000, maxMs);
-            }
-            return defaultMs;
+        if (/^\d+$/.test(retryAfter)) {
+            const seconds = Number(retryAfter);
+            return Number.isFinite(seconds) ? Math.min(seconds * 1000, maxMs) : defaultMs;
         }
 
-        const retryAt = Date.parse(retryAfter);
-        if (Number.isFinite(retryAt)) {
-            const delayMs = Math.max(0, retryAt - Date.now());
-            return Math.min(delayMs, maxMs);
+        const retryAt = parseHttpDate(retryAfter);
+        if (retryAt !== undefined) {
+            return Math.min(Math.max(0, retryAt - Date.now()), maxMs);
         }
     }
     return defaultMs;
+}
+
+// HTTP-date accepts IMF-fixdate and the two obsolete formats in RFC 9110 §5.6.7.
+function parseHttpDate(value: string): number | undefined {
+    const imf = /^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(value);
+    const rfc850 = /^(\w+), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(value);
+    const asctime = /^(\w{3}) (\w{3}) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(value);
+    const match = imf ?? rfc850 ?? asctime;
+    if (!match) return undefined;
+
+    const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const weekday = weekdays.findIndex(day => (rfc850 ? day : day.slice(0, 3)) === match[1]);
+    const month = months.indexOf(asctime ? match[2] : match[3]);
+    const day = Number(asctime ? match[3] : match[2]);
+    let year = Number(asctime ? match[7] : match[4]);
+    const hour = Number(asctime ? match[4] : match[5]);
+    const minute = Number(asctime ? match[5] : match[6]);
+    const second = Number(asctime ? match[6] : match[7]);
+    if (weekday < 0 || month < 0 || day < 1 || hour > 23 || minute > 59 || second > 60) return undefined;
+
+    if (rfc850) {
+        const now = new Date(Date.now());
+        const limit = new Date(now);
+        limit.setUTCFullYear(limit.getUTCFullYear() + 50);
+        year += Math.floor(now.getUTCFullYear() / 100) * 100;
+        if (year < now.getUTCFullYear() - 50) year += 100;
+        const candidate = new Date(0);
+        candidate.setUTCFullYear(year, month, day);
+        candidate.setUTCHours(hour, minute, Math.min(second, 59), 0);
+        if (candidate.getTime() > limit.getTime()) year -= 100;
+    }
+
+    if (second === 60) {
+        // Positive leap seconds recorded by NIST. Update when a new one is announced.
+        // https://www.nist.gov/pml/time-and-frequency-division/time-realization/leap-seconds
+        const juneYears = [1972, 1981, 1982, 1983, 1985, 1992, 1993, 1994, 1997, 2012, 2015];
+        const decemberYears = [1972, 1973, 1974, 1975, 1976, 1977, 1978, 1979, 1987, 1989, 1990, 1995, 1998, 2005, 2008, 2016];
+        const validDate = month === 5 && day === 30 && juneYears.includes(year) ||
+            month === 11 && day === 31 && decemberYears.includes(year);
+        if (hour !== 23 || minute !== 59 || !validDate) return undefined;
+    }
+
+    const date = new Date(0);
+    date.setUTCFullYear(year, month, day);
+    date.setUTCHours(hour, minute, Math.min(second, 59), 0);
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month ||
+        date.getUTCDate() !== day || date.getUTCDay() !== weekday) return undefined;
+    return date.getTime() + (second === 60 ? 1000 : 0);
 }
 
 /**
