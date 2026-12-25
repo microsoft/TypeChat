@@ -244,14 +244,16 @@ function normalizeTarget(value, target) {
     };
 }
 
-export async function readThread(github, target) {
+export async function readThread(github, target, { includeAnswer = false } = {}) {
     requireValue(["issue", "discussion"].includes(target.kind), "Unsupported target kind.");
     const discussion = target.kind === "discussion";
+    requireValue(!includeAnswer || discussion, "Only Discussions have an answer state.");
+    const answerFields = includeAnswer ? "category { slug isAnswerable } isAnswered answerChosenAt answer { id }" : "";
     const replies = discussion ? `replies(first:100) { totalCount pageInfo { hasNextPage endCursor } nodes { ${COMMENT_FIELDS} } }` : "";
     const query = `query DiscussionPilotThread($owner:String!,$repo:String!,$number:Int!,$after:String) {
       repository(owner:$owner,name:$repo) {
         target:${discussion ? "discussion" : "issue"}(number:$number) {
-          id number url title body locked lastEditedAt ${discussion ? "closed" : "state"}
+          id number url title body locked lastEditedAt ${discussion ? "closed" : "state"} ${answerFields}
           author { login __typename ... on Node { id } } repository { nameWithOwner isPrivate }
           comments(first:100,after:$after) { totalCount pageInfo { hasNextPage endCursor }
             nodes { ${COMMENT_FIELDS} ${replies} }
@@ -287,6 +289,14 @@ export async function readThread(github, target) {
         const result = await github.graphql(query, { ...API_REPO, number: target.number, after });
         const item = result.repository?.target;
         const current = normalizeTarget(item, target);
+        if (includeAnswer) {
+            current.category = identifier(item.category?.slug, "Missing discussion category.");
+            current.isAnswerable = item.category.isAnswerable;
+            // GitHub's nullable flag and false mean the same thing only in categories without answers.
+            current.isAnswered = current.isAnswerable === false && item.isAnswered === null ? false : item.isAnswered;
+            current.answerId = item.answer === null ? null : identifier(item.answer?.id, "Missing answer ID.");
+            current.answerChosenAt = item.answerChosenAt;
+        }
         requireValue(!core || equal(core, current), "The target changed while its context was being read. Request a new draft.");
         core = current;
         const page = connection(item.comments);
@@ -341,8 +351,12 @@ export async function readThread(github, target) {
     return thread;
 }
 
+export function discussionEvidence(thread) {
+    return { target: thread.target, comments: thread.comments.filter(comment => !isControlComment(comment)) };
+}
+
 export function snapshotHash(thread) {
-    return digest({ target: thread.target, comments: thread.comments.filter(comment => !isControlComment(comment)) });
+    return digest(discussionEvidence(thread));
 }
 
 async function verifyOwnerCommand(github, request) {
@@ -614,7 +628,7 @@ export async function prepareDraft(github, context, env, clock = () => new Date(
         fingerprints: controls.fingerprints,
         snapshotHash: snapshotHash(thread),
         policyText: controls.policyText,
-        thread: { target: thread.target, comments: thread.comments.filter(comment => !isControlComment(comment)) },
+        thread: discussionEvidence(thread),
         ...(request.command.action === "propose" ? { proposalVersion } : {}),
     };
     requireValue(Buffer.byteLength(JSON.stringify(prepared, null, 2) + "\n") <= MAX_CONTEXT_BYTES,

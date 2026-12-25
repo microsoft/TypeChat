@@ -11,11 +11,12 @@ import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
 import {
     OWNER, REPOSITORY, ACTIONS_BOT_ID, DRAFT_WORKFLOW, PUBLISH_WORKFLOW, STATUS_WORKFLOW, DRAFT_ARTIFACT_PREFIX, INTENT_PREFIX,
-    CONTROL_PATHS, MAX_AGE_MS, MAX_BUNDLE_BYTES, MAX_COMMENT_BYTES, authorize, parseCommand, digest, readThread, readControls,
+    CONTROL_PATHS, MAX_AGE_MS, MAX_BUNDLE_BYTES, MAX_COMMENT_BYTES, MAX_CONTEXT_BYTES, authorize, parseCommand, digest, readThread, readControls,
     prepareDraft, validateDraft, renderDraft, renderAcceptance, renderAssessment, sealDraft, identifyPublication, checkPublication, publishDraft,
     readJson, writeJson, stageCandidateForDetection, createCandidateScan, readDetectedDraft, snapshotHash,
     renderStatusReceipt, parseStatusRunTitle, identifyStatus, checkStatus, publishStatus, findPublicProposal, draftSummary,
 } from "../discussion-draft.mjs";
+import { captureSupport, checkedSupport, prepareSupport, stageTriage as stageSupport } from "../discussion-triage.mjs";
 
 const SHA = "a".repeat(40);
 const OTHER_SHA = "c".repeat(40);
@@ -2445,6 +2446,112 @@ test("issue triage summarizes only the current, scanned report without posting t
     await assert.rejects(show, /differs from the threat-scanned artifact/);
     assert.equal(summaries.length, 1);
     assert.deepEqual(state.posts, []);
+});
+
+function supportFixture(t, category = "q-a") {
+    const { state, github, event } = setup("discussion");
+    const { context, env } = event("support", "Here is the original answer.");
+    context.ref = env.GITHUB_REF;
+    context.payload.discussion.category = { slug: category };
+    const parent = state.thread.comments[0];
+    const reply = state.comment("follow-up", "How does that work for a nested type?", "user", "User", parent.id);
+    parent.replies.push(reply);
+    const qa = category === "q-a";
+    Object.assign(state.thread, {
+        category: { slug: category, isAnswerable: qa }, isAnswered: qa,
+        answer: qa ? { id: parent.id } : null, answerChosenAt: qa ? NOW.toISOString() : null,
+    });
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-support-"));
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+    Object.assign(env, { GITHUB_WORKSPACE: temp, RUNNER_TEMP: temp, TYPECHAT_OUTPUT_TYPES: "noop" });
+    const file = "site/src/docs/python/basic-usage.md";
+    const excerpt = "Use the nested input type";
+    const source = `# Input types\n\n${excerpt} in your schema.\n`;
+    state.fingerprints[file] = OTHER_SHA;
+    state.revisions.set("main", state.revisions.get(SHA));
+    const originalGetContent = github.rest.repos.getContent;
+    github.rest.repos.getContent = async request => {
+        if (request.path === "GOALS.md") return originalGetContent(request);
+        assert.equal(request.ref, SHA);
+        assert.equal(request.path, file);
+        return { data: { type: "file", path: file, encoding: "base64", sha: OTHER_SHA,
+            content: Buffer.from(source).toString("base64"), size: Buffer.byteLength(source) } };
+    };
+    const candidate = {
+        discussion: state.target.number, status: "needs_reply", need: "Nested types",
+        reason: "The marked answer predates the follow-up.", nextStep: "Explain the input schema.",
+        reply: ["Use the nested input type in the schema."], sources: [{ path: file, excerpt }], limitations: [],
+    };
+    const output = path.join(temp, "typechat-discussion-triage");
+    fs.mkdirSync(output);
+    function stage() {
+        fs.writeFileSync(path.join(output, "discussion-triage.json"), JSON.stringify(candidate));
+        return stageSupport(temp, path.join(temp, "detection"), context);
+    }
+    const scan = () => writeJson(path.join(temp, "typechat-triage-scan"), "scan.json",
+        createCandidateScan(stage(), "success", context.runId, env.GITHUB_RUN_ATTEMPT));
+    return { state, github, context, env, reply, candidate, stage, scan, show: () => checkedSupport(github, context, env) };
+}
+
+test("discussion support includes nested follow-ups to a marked answer and links a verified source line", async t => {
+    const { state, github, context, env, reply, candidate, scan, show } = supportFixture(t);
+    env.TYPECHAT_SNAPSHOT = await captureSupport(github, context);
+    await prepareSupport(github, context, env);
+    const { thread } = readJson(path.join(env.GITHUB_WORKSPACE, ".typechat-support"), "context.json", MAX_CONTEXT_BYTES);
+    assert.equal(thread.target.answerId, reply.replyTo.id);
+    assert.ok(thread.comments.some(comment => comment.parentId === thread.target.answerId && comment.body === reply.body));
+    scan();
+    const report = await show();
+    assert.ok(report.includes("Suggested reply") && report.includes("answer marked"));
+    assert.ok(report.includes(`${REPO_URL}/blob/${SHA}/${candidate.sources[0].path}?plain=1#L3`));
+    assert.deepEqual(state.posts, []);
+    reply.body = "Solved!";
+    await assert.rejects(show, /stale/);
+    reply.body = "How does that work for a nested type?";
+    state.fingerprints[candidate.sources[0].path] = "b".repeat(40);
+    await assert.rejects(show, /cited source has changed/);
+});
+
+test("answer and category changes invalidate support even when the text is identical", async t => {
+    const { state, github, context, env, scan, show } = supportFixture(t);
+    env.TYPECHAT_SNAPSHOT = await captureSupport(github, context);
+    scan();
+    Object.assign(state.thread, { answer: null, isAnswered: false, answerChosenAt: null });
+    await assert.rejects(show, /stale/);
+    await assert.rejects(prepareSupport(github, context, env), /stale/);
+    state.thread.isAnswered = null;
+    await assert.rejects(captureSupport(github, context), /answer state/);
+    state.thread.category.slug = "ideas";
+    assert.equal(await captureSupport(github, context), null);
+    await assert.rejects(show, /stale/);
+});
+
+test("General can be covered without a marked answer; no unsolicited or unsupported draft is shown", async t => {
+    const { state, github, context, env, candidate, stage, scan, show } = supportFixture(t, "general");
+    env.TYPECHAT_SNAPSHOT = await captureSupport(github, context);
+    candidate.sources[0].path = "python/examples/../../private.md";
+    assert.throws(stage, /guide, example or library/);
+    candidate.sources = [];
+    assert.throws(stage, /requires sources/);
+    candidate.status = "covered";
+    assert.throws(stage, /Only unmet needs/);
+    candidate.reply = [];
+    scan();
+    const report = await show();
+    assert.ok(report.includes("Information already provided"));
+    assert.doesNotMatch(report, /Suggested reply|answer marked/);
+    state.thread.isAnswered = null;
+    assert.equal(await show(), report);
+    state.thread.locked = true;
+    assert.equal(await captureSupport(github, context), null);
+});
+
+test("a scanned reply cannot cite an invented excerpt", async t => {
+    const { github, context, env, candidate, scan, show } = supportFixture(t);
+    env.TYPECHAT_SNAPSHOT = await captureSupport(github, context);
+    candidate.sources[0].excerpt = "Unverified advice";
+    scan();
+    await assert.rejects(show, /unique line/);
 });
 
 test("a file-only candidate and its acceptance proposal are included in detection and bound to the exact scanned bytes", t => {
