@@ -868,6 +868,30 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("keeps a property required when a pipe stage rejects omission", () => {
+            const Order = z.object({
+                coupon: z.string().optional().pipe(z.string()).nullable(),
+                note: z.string().optional().nullable(),
+                gift: z.string().default("SAVE").transform(s => s.length).nullable(),
+                tag: z.string().optional().pipe(z.string().optional()).nullable(),
+            });
+            const out = getZodSchemaAsTypeScript({ Order });
+            assert.match(out, /coupon: string \| undefined \| null;/);
+            assert.match(out, /note\?: string \| undefined \| null;/);
+            assert.match(out, /gift\?: string \| null;/);
+            assert.match(out, /tag\?: string \| undefined \| null;/);
+            assert.ok(!Order.safeParse({}).success);
+            assert.ok(!Order.safeParse({ note: null, gift: null, tag: null }).success);
+            assert.ok(Order.safeParse({ coupon: null }).success);
+            assert.ok(Order.safeParse({ coupon: "SAVE" }).success);
+            generatedSchemas.push(`${out}
+                const full: Order = { coupon: "SAVE" };
+                const explicitNull: Order = { coupon: null };
+                // @ts-expect-error coupon cannot be omitted: the pipe's second stage rejects undefined
+                const omitted: Order = {};
+            `);
+        });
+
         it("parenthesizes a nullable element type", () => {
             assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
         });
