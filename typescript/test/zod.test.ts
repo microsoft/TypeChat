@@ -828,6 +828,13 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("emits the keys of a z.partialRecord() with enum keys", () => {
+            // Zod 4.4 clears `_zod.values` on the key schema of a partial record.
+            const T = z.partialRecord(z.enum(["A", "B"]), z.number());
+            assert.match(schemaOf("T", T), /type T = globalThis\.Partial<Record<"A" \| "B", number>>;/);
+            assert.match(schemaOf("Key", T.keyType), /type Key = "A" \| "B";/);
+        });
+
     });
 
     // -----------------------------------------------------------------------
@@ -875,6 +882,23 @@ describe("getZodSchemaAsTypeScript", () => {
         it("emits a union of string literals", () => {
             const out = schemaOf("T", z.enum(["foo", "bar", "baz"]));
             assert.match(out, /type T = "foo" \| "bar" \| "baz";/);
+        });
+
+        it("emits only the values of a native enum with numeric members", () => {
+            enum Status { Active, Inactive, Unknown = "unknown" }
+            const T = z.enum(Status);
+            const out = schemaOf("T", T);
+            assert.match(out, /type T = 0 \| 1 \| "unknown";/);
+            assert.ok(T.safeParse(Status.Active).success);
+            assert.ok(!T.safeParse("Active").success);
+        });
+
+        it("emits never for an enum that accepts no value", () => {
+            // Zod reads these entries as the reverse mappings of a numeric enum.
+            const T = z.enum({ 0: 0, 1: 1 } as const);
+            assert.ok(!T.safeParse(0).success);
+            assert.ok(!T.safeParse("0").success);
+            assert.match(schemaOf("T", T), /type T = never;/);
         });
 
     });
