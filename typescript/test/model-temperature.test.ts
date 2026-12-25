@@ -107,6 +107,7 @@ for (const useResponsesApi of [false, true]) {
     });
 
     test(`${api}: HTTP-date Retry-After header controls retry delay`, async t => {
+        t.mock.method(Date, "now", () => Date.parse("Fri, 25 Dec 2026 15:00:00 GMT"));
         const delays: number[] = [];
         let calls = 0;
 
