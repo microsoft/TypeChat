@@ -623,10 +623,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("] extends [never] ? Record<string, never> : ");
         }
         if (partial) append("globalThis.Partial<");
-        const keyDef = getTypeDef(keyType);
+        // For a present property name these wrappers preserve the input.
+        // Inspect the definitions only, without evaluating a default factory.
+        let inputKey: z.core.$ZodType = keyType;
+        let keyDef = getTypeDef(inputKey);
+        while ((keyDef.type === "readonly" || keyDef.type === "default") && !keyDef.checks?.length) {
+            inputKey = keyDef.innerType;
+            keyDef = getTypeDef(inputKey);
+        }
         // Blank input coerces to zero. Keep only that extra property optional;
         // the ordinary projected key and the value type are each emitted once.
-        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(keyType)
+        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(inputKey)
             ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord"))
             : "Record";
         append(record + "<");
