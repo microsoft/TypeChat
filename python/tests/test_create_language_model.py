@@ -1,5 +1,5 @@
 """
-Tests for create_language_model's handling of the OpenAI organization variables.
+Tests for create_language_model's handling of environment variables.
 
 These only inspect the constructed model, so no request is sent.
 """
@@ -163,3 +163,45 @@ def test_http_factories_reject_invalid_temperature(use_responses_api: bool, temp
             "key", "model", "https://example.invalid/opaque",
             use_responses_api=use_responses_api, temperature=temperature,
         )
+
+
+def test_blank_openai_api_key_falls_back_to_azure():
+    model = typechat.create_language_model({
+        "OPENAI_API_KEY": "",
+        "AZURE_OPENAI_API_KEY": "azure-test-key",
+        "AZURE_OPENAI_ENDPOINT": "https://example.invalid/chat/completions",
+    })
+    assert model.url == "https://example.invalid/chat/completions"
+    assert model.headers["api-key"] == "azure-test-key"
+
+
+@pytest.mark.parametrize(
+    "vals",
+    [
+        {"OPENAI_API_KEY": "", "OPENAI_MODEL": "gpt-test"},
+        {"AZURE_OPENAI_API_KEY": "", "AZURE_OPENAI_ENDPOINT": "https://example.invalid/chat/completions"},
+        {"OPENAI_API_KEY": "", "AZURE_OPENAI_API_KEY": ""},
+    ],
+    ids=["blank-openai-key", "blank-azure-key", "both-blank"],
+)
+def test_blank_api_keys_are_treated_as_unset(vals: dict[str, str | None]):
+    with pytest.raises(ValueError, match="Missing environment variables for OPENAI_API_KEY or AZURE_OPENAI_API_KEY"):
+        typechat.create_language_model(vals)
+
+
+@pytest.mark.parametrize(
+    "vals, name",
+    [
+        ({"OPENAI_API_KEY": "openai-test-key", "OPENAI_MODEL": ""}, "OPENAI_MODEL"),
+        ({"AZURE_OPENAI_API_KEY": "azure-test-key", "AZURE_OPENAI_ENDPOINT": ""}, "AZURE_OPENAI_ENDPOINT"),
+    ],
+    ids=["blank-openai-model", "blank-azure-endpoint"],
+)
+def test_blank_required_variables_are_reported_as_missing(vals: dict[str, str | None], name: str):
+    with pytest.raises(ValueError, match=f"Missing environment variable {name}\\."):
+        typechat.create_language_model(vals)
+
+
+def test_explicit_model_still_overrides_a_blank_openai_model():
+    model = typechat.create_language_model({"OPENAI_API_KEY": "openai-test-key", "OPENAI_MODEL": ""}, model="gpt-test")
+    assert model.default_params == {"model": "gpt-test"}

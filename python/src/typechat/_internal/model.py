@@ -515,14 +515,15 @@ def create_language_model(
     Creates a language model encapsulation of an OpenAI or Azure OpenAI REST API endpoint
     chosen by a dictionary of variables (typically just `os.environ`).
 
-    If an `OPENAI_API_KEY` environment variable exists, an OpenAI model is constructed.
+    If `OPENAI_API_KEY` is set to a nonempty value, an OpenAI model is constructed.
     OPENAI_MODEL is required unless model is supplied explicitly. OPENAI_ENDPOINT defaults to
     the Chat Completions endpoint, but must be supplied in Responses mode.
 
-    If an `AZURE_OPENAI_API_KEY` environment variable exists, an Azure OpenAI model is constructed.
+    Otherwise, if `AZURE_OPENAI_API_KEY` is set to a nonempty value, an Azure OpenAI model is constructed.
     AZURE_OPENAI_ENDPOINT is required. Responses mode also requires an explicit model/deployment name.
 
-    If none of these key variables are defined, an exception is thrown.
+    If neither key variable is set, an exception is thrown. A blank value, such as `NAME=` in a
+    `.env` file, is treated as unset for every variable.
     @returns An instance of `TypeChatLanguageModel`.
 
     Args:
@@ -536,11 +537,11 @@ def create_language_model(
     
     def required_var(name: str) -> str:
         val = vals.get(name, None)
-        if val is None:
+        if not val:
             raise ValueError(f"Missing environment variable {name}.")
         return val
 
-    if "OPENAI_API_KEY" in vals:
+    if vals.get("OPENAI_API_KEY"):
         api_key = required_var("OPENAI_API_KEY")
         model_name = model if model is not None else required_var("OPENAI_MODEL")
         endpoint = vals.get("OPENAI_ENDPOINT", None) or None
@@ -549,7 +550,7 @@ def create_language_model(
             api_key, model_name, endpoint, org, use_responses_api=use_responses_api, temperature=temperature,
         )
 
-    elif "AZURE_OPENAI_API_KEY" in vals:
+    elif vals.get("AZURE_OPENAI_API_KEY"):
         api_key=required_var("AZURE_OPENAI_API_KEY")
         endpoint=required_var("AZURE_OPENAI_ENDPOINT")
         return create_azure_openai_language_model(
