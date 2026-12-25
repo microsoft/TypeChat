@@ -600,7 +600,19 @@ function parseHttpDate(value: string): number | undefined {
         const candidate = new Date(0);
         candidate.setUTCFullYear(year, month, day);
         candidate.setUTCHours(hour, minute, Math.min(second, 59), 0);
-        if (candidate.getTime() + (second === 60 ? 1000 : 0) > limit.getTime()) year -= 100;
+        // At the lower boundary, the weekday can identify the next century.
+        if (year === currentYear - 50 && (candidate.getUTCFullYear() !== year ||
+            candidate.getUTCMonth() !== month || candidate.getUTCDate() !== day || candidate.getUTCDay() !== weekday)) {
+            year += 100;
+            candidate.setUTCFullYear(year, month, day);
+        }
+        if (candidate.getTime() + (second === 60 ? 1000 : 0) > limit.getTime()) {
+            year -= 100;
+        } else if (year === currentYear + 50 && (candidate.getUTCFullYear() !== year ||
+            candidate.getUTCMonth() !== month || candidate.getUTCDate() !== day || candidate.getUTCDay() !== weekday)) {
+            // At the upper boundary, the weekday can identify the previous century.
+            year -= 100;
+        }
     }
 
     if (second === 60) {

@@ -145,6 +145,7 @@ for (const useResponsesApi of [false, true]) {
         ["Sun Nov  6 08:49:37 1994", 0],
         ["Friday, 25-Dec-26 15:00:02 GMT", 2000],
         ["Friday, 25-Dec-76 15:00:00 GMT", 3000],
+        ["Saturday, 25-Dec-76 15:00:00 GMT", 0],
         ["Sunday, 26-Dec-76 15:00:00 GMT", 0],
         ["Monday, 26-Dec-77 15:00:00 GMT", 0],
         ["Sunday, 26-Dec-77 15:00:00 GMT", 1000],
@@ -254,6 +255,39 @@ for (const useResponsesApi of [false, true]) {
         assert.equal(calls, 2);
         assert.deepEqual(delays, [3000]);
     });
+
+    for (const [label, now, header, expected] of [
+        ["future within 50 years", "2150-12-25T15:00:00Z", "Wednesday, 01-Jan-00 00:00:00 GMT", 3000],
+        ["past at the lower boundary", "2150-12-25T15:00:00Z", "Friday, 01-Jan-00 00:00:00 GMT", 0],
+        ["exactly 50 years ahead", "2150-12-25T15:00:00Z", "Thursday, 25-Dec-00 15:00:00 GMT", 3000],
+        ["beyond 50 years", "2150-12-25T15:00:00Z", "Friday, 26-Dec-00 15:00:00 GMT", 1000],
+        ["leap day in the next century", "2350-12-25T15:00:00Z", "Tuesday, 29-Feb-00 00:00:00 GMT", 3000],
+        ["past leap day", "2050-12-25T15:00:00Z", "Tuesday, 29-Feb-00 00:00:00 GMT", 0],
+        ["invalid leap day weekday", "2050-12-25T15:00:00Z", "Wednesday, 29-Feb-00 00:00:00 GMT", 1000],
+    ] as const) {
+        test(`${api}: RFC850 ${label}`, async t => {
+            t.mock.method(Date, "now", () => Date.parse(now));
+            const delays: number[] = [];
+            let calls = 0;
+            t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms?: number) => {
+                delays.push(ms ?? 0);
+                queueMicrotask(callback);
+                return {} as NodeJS.Timeout;
+            }) as typeof setTimeout);
+            t.mock.method(globalThis, "fetch", async () => {
+                calls++;
+                return calls === 1
+                    ? Response.json({}, { status: 429, headers: { "Retry-After": header } })
+                    : Response.json(reply(useResponsesApi));
+            });
+
+            const model = createOpenAILanguageModel("key", "model", endpoint);
+            model.retryPauseMs = 1000;
+            assert.deepEqual(await model.complete("request"), success("reply"));
+            assert.equal(calls, 2);
+            assert.deepEqual(delays, [expected]);
+        });
+    }
 
     test(`${api}: unsupported temperature errors do not silently change the request`, async t => {
         let calls = 0;
