@@ -425,10 +425,9 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
 function completionResult(json: unknown, responsesApi: boolean, metadata: TypeChatResponseMetadata): Result<string> {
     let content: unknown;
     if (responsesApi) {
-        const output = record(json)?.output;
-        const message = Array.isArray(output) ? record(output.find(o => record(o)?.type === "message")) : undefined;
-        const parts = message?.content;
-        content = Array.isArray(parts) ? record(parts.find(c => record(c)?.type === "output_text"))?.text : undefined;
+        // A completed reply can split its text across several output_text parts or
+        // messages; keep every fragment, as the incomplete-output path already does.
+        content = responsesOutputText(record(json)?.output);
     } else {
         const choices = record(json)?.choices;
         const choice = record(Array.isArray(choices) ? choices[0] : undefined);
