@@ -592,14 +592,15 @@ function parseHttpDate(value: string): number | undefined {
 
     if (rfc850) {
         const now = new Date(Date.now());
+        const currentYear = now.getUTCFullYear();
+        year += Math.floor(currentYear / 100) * 100;
+        if (year < currentYear - 50) year += 100;
         const limit = new Date(now);
-        limit.setUTCFullYear(limit.getUTCFullYear() + 50);
-        year += Math.floor(now.getUTCFullYear() / 100) * 100;
-        if (year < now.getUTCFullYear() - 50) year += 100;
+        limit.setUTCFullYear(currentYear + 50);
         const candidate = new Date(0);
         candidate.setUTCFullYear(year, month, day);
         candidate.setUTCHours(hour, minute, Math.min(second, 59), 0);
-        if (candidate.getTime() > limit.getTime()) year -= 100;
+        if (candidate.getTime() + (second === 60 ? 1000 : 0) > limit.getTime()) year -= 100;
     }
 
     if (second === 60) {
