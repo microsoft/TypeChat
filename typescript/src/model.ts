@@ -551,7 +551,7 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 /**
  * Returns the number of milliseconds to wait before the next retry attempt.
  * When the response carries a `Retry-After` header (sent by servers on 429 Too Many Requests
- * and 503 Service Unavailable), its value (in seconds) is used as the delay, capped at
+ * and 503 Service Unavailable), its value (seconds or an HTTP-date) is used as the delay, capped at
  * `maxMs` to avoid waiting longer than the configured total retry budget.
  * For all other transient errors the default pause is returned.
  */
@@ -559,8 +559,17 @@ function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): 
     const retryAfter = response.headers.get("retry-after");
     if (retryAfter) {
         const seconds = parseInt(retryAfter, 10);
-        if (Number.isFinite(seconds) && seconds >= 0) {
-            return Math.min(seconds * 1000, maxMs);
+        if (Number.isFinite(seconds)) {
+            if (seconds >= 0) {
+                return Math.min(seconds * 1000, maxMs);
+            }
+            return defaultMs;
+        }
+
+        const retryAt = Date.parse(retryAfter);
+        if (Number.isFinite(retryAt)) {
+            const delayMs = Math.max(0, retryAt - Date.now());
+            return Math.min(delayMs, maxMs);
         }
     }
     return defaultMs;

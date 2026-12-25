@@ -106,6 +106,69 @@ for (const useResponsesApi of [false, true]) {
         assert.ok(requests.every(body => !("temperature" in JSON.parse(body))));
     });
 
+    test(`${api}: HTTP-date Retry-After header controls retry delay`, async t => {
+        const delays: number[] = [];
+        let calls = 0;
+
+        t.mock.method(globalThis, "setTimeout", ((callback: (...args: any[]) => void, ms?: number) => {
+            delays.push(ms ?? 0);
+            queueMicrotask(callback);
+            return {} as NodeJS.Timeout;
+        }) as typeof setTimeout);
+
+        t.mock.method(globalThis, "fetch", async () => {
+            calls++;
+            return calls === 1
+                ? Response.json({}, {
+                    status: 429,
+                    headers: {
+                        "Retry-After": new Date(Date.now() + 10_000).toUTCString()
+                    }
+                })
+                : Response.json(reply(useResponsesApi));
+        });
+
+        const model = createOpenAILanguageModel("key", "model", endpoint);
+        model.retryPauseMs = 1000;
+
+        assert.deepEqual(await model.complete("request"), success("reply"));
+        assert.equal(calls, 2);
+        assert.deepEqual(delays, [3000]);
+    });
+
+    for (const [header, expected] of [
+        ["Fri, 25 Dec 2026 14:59:59 GMT", 0],
+        ["Fri, 25 Dec 2026 15:00:00 GMT", 0],
+        ["Fri, 25 Dec 2026 15:00:02 GMT", 2000],
+        ["invalid", 1000],
+        ["-1", 1000],
+        ["0", 0],
+        ["2", 2000],
+        ["5", 3000],
+    ] as const) {
+        test(`${api}: Retry-After ${header}`, async t => {
+            const delays: number[] = [];
+            let calls = 0;
+            t.mock.method(Date, "now", () => Date.parse("Fri, 25 Dec 2026 15:00:00 GMT"));
+            t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms?: number) => {
+                delays.push(ms ?? 0);
+                queueMicrotask(callback);
+                return {} as NodeJS.Timeout;
+            }) as typeof setTimeout);
+            t.mock.method(globalThis, "fetch", async () => {
+                calls++;
+                return calls === 1
+                    ? Response.json({}, { status: 429, headers: { "Retry-After": header } })
+                    : Response.json(reply(useResponsesApi));
+            });
+            const model = createOpenAILanguageModel("key", "model", endpoint);
+            model.retryPauseMs = 1000;
+            assert.deepEqual(await model.complete("request"), success("reply"));
+            assert.equal(calls, 2);
+            assert.deepEqual(delays, [expected]);
+        });
+    }
+
     test(`${api}: unsupported temperature errors do not silently change the request`, async t => {
         let calls = 0;
         t.mock.method(globalThis, "fetch", async () => {
