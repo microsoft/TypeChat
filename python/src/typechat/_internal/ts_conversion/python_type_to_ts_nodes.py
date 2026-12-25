@@ -665,6 +665,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 return TypeReferenceNode(IdentifierNode("Record"), [key_type_arg, value_type_arg])
 
             if origin is tuple:
+                # A bare `typing.Tuple` has no type arguments either, but it means
+                # `tuple[Any, ...]`, not the empty tuple.
+                if py_type is typing.Tuple:
+                    return ArrayTypeNode(AnyTypeReferenceNode)
+
                 # Note that when the type is `tuple[()]`,
                 # `type_args` will be an empty tuple.
                 # Which is nice, because we don't have to special-case anything!
