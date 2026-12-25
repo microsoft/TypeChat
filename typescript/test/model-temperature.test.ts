@@ -137,7 +137,7 @@ for (const useResponsesApi of [false, true]) {
         assert.deepEqual(delays, [3000]);
     });
 
-    for (const [header, expected] of [
+    for (const [header, expected, maxAttempts = 3] of [
         ["Fri, 25 Dec 2026 14:59:59 GMT", 0],
         ["Fri, 25 Dec 2026 15:00:00 GMT", 0],
         ["Fri, 25 Dec 2026 15:00:02 GMT", 2000],
@@ -169,14 +169,22 @@ for (const useResponsesApi of [false, true]) {
         ["Fri, 25 Dec 2026 15:00:00 UTC", 1000],
         ["Tuesday, 31-Feb-26 15:00:00 GMT", 1000],
         ["Fri Apr 31 15:00:00 2026", 1000],
+        ["10", 10000, 12],
+        ["10.5", 10000, 12],
+        ["10abc", 10000, 12],
+        ["+10", 10000, 12],
+        ["0x10", 0],
+        [" 10 ", 10000, 12],
         ["1.5", 1000],
-        ["5oops", 1000],
+        ["5oops", 5000, 12],
+        ["9".repeat(40), 3000],
+        ["9".repeat(400), 1000],
         ["invalid", 1000],
         ["-1", 1000],
         ["0", 0],
         ["2", 2000],
         ["5", 3000],
-    ] as const) {
+    ] as ReadonlyArray<readonly [string, number, number?]>) {
         test(`${api}: Retry-After ${header}`, async t => {
             const delays: number[] = [];
             let calls = 0;
@@ -194,6 +202,7 @@ for (const useResponsesApi of [false, true]) {
             });
             const model = createOpenAILanguageModel("key", "model", endpoint);
             model.retryPauseMs = 1000;
+            model.retryMaxAttempts = maxAttempts;
             assert.deepEqual(await model.complete("request"), success("reply"));
             assert.equal(calls, 2);
             assert.deepEqual(delays, [expected]);

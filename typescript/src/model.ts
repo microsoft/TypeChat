@@ -558,9 +558,9 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): number {
     const retryAfter = response.headers.get("retry-after");
     if (retryAfter) {
-        if (/^\d+$/.test(retryAfter)) {
-            const seconds = Number(retryAfter);
-            return Number.isFinite(seconds) ? Math.min(seconds * 1000, maxMs) : defaultMs;
+        const seconds = parseInt(retryAfter, 10);
+        if (Number.isFinite(seconds) && seconds >= 0) {
+            return Math.min(seconds * 1000, maxMs);
         }
 
         const retryAt = parseHttpDate(retryAfter);
