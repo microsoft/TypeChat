@@ -1,8 +1,8 @@
 
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Tuple
 
-from typechat import python_type_to_typescript_schema
+from typechat import Success, TypeChatValidator, python_type_to_typescript_schema
 from .utilities import TypeScriptSchemaSnapshotExtension
 
 @dataclass
@@ -29,3 +29,23 @@ class TupleContainer:
 
 def test_tuples_1(snapshot: Any):
     assert python_type_to_typescript_schema(TupleContainer) == snapshot(extension_class=TypeScriptSchemaSnapshotExtension)
+
+
+@dataclass
+class BareTupleContainer:
+    # A bare `Tuple` means `tuple[Any, ...]`, not the empty tuple.
+    bare: Tuple # type: ignore
+    nested: list[Tuple] # type: ignore
+    empty: Tuple[()]
+
+def test_bare_typing_tuple_is_any_length():
+    result = python_type_to_typescript_schema(BareTupleContainer)
+
+    assert result.errors == []
+    assert "    bare: any[];\n" in result.typescript_schema_str
+    assert "    nested: any[][];\n" in result.typescript_schema_str
+    assert "    empty: [];\n" in result.typescript_schema_str
+
+    validated = TypeChatValidator(BareTupleContainer).validate_object({"bare": [1, "a"], "nested": [[2]], "empty": []})
+    assert isinstance(validated, Success)
+    assert validated.value == BareTupleContainer(bare=(1, "a"), nested=[(2,)], empty=())
