@@ -184,6 +184,26 @@ for (const [name, body] of [["parts", splitAcrossParts], ["messages", splitAcros
     });
 }
 
+// A completed reply keeps every output_text fragment too, not just the first part or message.
+for (const [name, body] of [["parts", splitAcrossParts], ["messages", splitAcrossMessages]] as const) {
+    const completed = { ...body, status: "completed", incomplete_details: null };
+    const expected = '{"name":"Al';
+
+    test(`HTTP Responses: completed output keeps text split across ${name}`, async t => {
+        const { model } = httpModel(t, [completed]);
+        const result = await model.complete("request");
+        assert.ok(result.success);
+        assert.equal(result.data, expected);
+    });
+
+    test(`client Responses: completed output keeps text split across ${name}`, async () => {
+        const { model } = clientModel([completed]);
+        const result = await model.complete("request");
+        assert.ok(result.success);
+        assert.equal(result.data, expected);
+    });
+}
+
 test("HTTP Responses: completed replies with null incomplete_details are unchanged", async t => {
     const { model } = httpModel(t, [responseBody(complete, { incomplete_details: null })]);
     const result = await model.complete("request");
