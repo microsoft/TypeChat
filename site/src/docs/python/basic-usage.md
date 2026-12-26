@@ -589,7 +589,8 @@ optional.
 
 The prompt uses a subclass's own annotations for inherited inputs. If you
 narrow a field, decorate the subclass with `@dataclass` too; otherwise
-Pydantic may still validate against the base field's type.
+Pydantic may still validate against the base field's type. If the new type cannot
+extend the inherited one, the schema removes the inherited property with `Omit`.
 
 Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
 `ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared

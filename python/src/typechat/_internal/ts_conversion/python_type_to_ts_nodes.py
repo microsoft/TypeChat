@@ -248,23 +248,35 @@ def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, obje
     return type_hint[tuple(type_arguments.get(type_param, type_param) for type_param in type_params)]
 
 
-def _allows_only_string_literals(type_hint: object, enclosing_aliases: tuple[object, ...] = ()) -> bool:
+def _allows_only_string_literals(type_hint: object) -> bool:
     """Whether every value of `type_hint` is a string `Literal`, looking through annotations, unions, aliases, and `NewType`s."""
-    if is_new_type(type_hint):
-        return _allows_only_string_literals(type_hint.__supertype__, enclosing_aliases)
-    origin = get_origin(type_hint)
-    if origin is Annotated:
-        return _allows_only_string_literals(get_args(type_hint)[0], enclosing_aliases)
-    if origin is Union or origin is UnionType:
-        return all(_allows_only_string_literals(member, enclosing_aliases) for member in get_args(type_hint))
-    if origin is Literal:
-        return all(isinstance(value, str) for value in get_args(type_hint))
-    alias = origin or type_hint
-    if is_type_alias_type(alias) and type_hint not in enclosing_aliases:
-        type_arguments: dict[object, object] = dict(zip(alias.__type_params__, get_args(type_hint)))
-        aliased_type = _substitute_type_arguments(alias.__value__, type_arguments)
-        return _allows_only_string_literals(aliased_type, (*enclosing_aliases, type_hint))
-    return False
+    # The answer for an alias depends only on the answers for its arguments. Looking each combination
+    # up once keeps shared aliases fast, and ends recursive ones even when their arguments keep growing.
+    answers: dict[object, bool] = {}
+
+    def visit(hint: object, parameters: dict[object, bool]) -> bool:
+        if isinstance(hint, TypeVar):
+            return parameters.get(hint, False)
+        if is_new_type(hint):
+            return visit(hint.__supertype__, parameters)
+        origin, arguments = get_origin(hint), get_args(hint)
+        if origin is Annotated:
+            return visit(arguments[0], parameters)
+        if origin is Union or origin is UnionType:
+            return all(visit(member, parameters) for member in arguments)
+        if origin is Literal:
+            return all(isinstance(value, str) for value in arguments)
+        alias = origin or hint
+        if not is_type_alias_type(alias):
+            return False
+        argument_answers = tuple(visit(argument, parameters) for argument in arguments)
+        application = (alias, argument_answers)
+        if application not in answers:
+            answers[application] = False  # What a recursive use of the alias finds.
+            answers[application] = visit(alias.__value__, dict(zip(alias.__type_params__, argument_answers)))
+        return answers[application]
+
+    return visit(type_hint, {})
 
 
 def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
@@ -432,6 +444,17 @@ def _order_independent_type_text(type_node: TypeNode) -> str:
         type_arguments = ", ".join(_order_independent_type_text(argument) for argument in type_node.type_arguments)
         return f"{ts_type_to_str(TypeReferenceNode(type_node.name))}<{type_arguments}>"
     return ts_type_to_str(type_node)
+
+
+def _record_arguments(type_node: TypeNode) -> list[TypeNode] | None:
+    """The key and value types of `Record<K, V>` or `globalThis.Partial<Record<K, V>>`."""
+    match type_node:
+        case TypeReferenceNode(IdentifierNode("globalThis.Partial"), [record]):
+            return _record_arguments(record)
+        case TypeReferenceNode(IdentifierNode("Record"), [key, value]):
+            return [key, value]
+        case _:
+            return None
 
 
 def _array_element_type(type_node: TypeNode) -> TypeNode | None:
@@ -768,10 +791,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     def unaliased_union_members(node: TypeNode) -> collections.abc.Iterator[TypeNode]:
         """Look through aliases and unions, but not into containers or recursive class fields."""
-        pending = _flattened_union_members(node)
+        # Each member comes with the aliases it was found in, and the length of their names.
+        pending: list[tuple[TypeNode, dict[object, int]]] = [(member, {}) for member in _flattened_union_members(node)]
         seen: set[str] = set()
         while pending:
-            member = pending.pop()
+            member, enclosing = pending.pop()
             if isinstance(member, TypeReferenceNode):
                 name = ts_type_to_str(member)
                 if name in seen:
@@ -779,10 +803,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 seen.add(name)
                 reference = referenced_types.get(name)
                 alias = get_origin(reference) or reference
-                if is_type_alias_type(alias):
+                # A recursive alias whose arguments keep growing never repeats a name, so leave it as it is.
+                if is_type_alias_type(alias) and len(name) <= enclosing.get(alias, len(name)):
                     arguments: dict[object, object] = dict(zip(alias.__type_params__, get_args(reference)))
                     hint = _substitute_type_arguments(alias.__value__, arguments)
-                    pending.extend(_flattened_union_members(convert_to_type_node(hint)))
+                    members = _flattened_union_members(convert_to_type_node(hint))
+                    pending.extend((nested, {**enclosing, alias: len(name)}) for nested in members)
                     continue
             yield member
 
@@ -843,11 +869,19 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             ):
                 # A string key can stand for a number, but not the other way around.
                 return (key == other_key or key == StringTypeReferenceNode) and is_assignable(value, other_value)
-            case TypeReferenceNode(
-                IdentifierNode("globalThis.Partial"), [TypeReferenceNode(_, [key, value])]
-            ), TypeReferenceNode(IdentifierNode("globalThis.Partial"), [TypeReferenceNode(_, [other_key, other_value])]):
-                # All of these keys are optional, so either side can have more of them.
-                return (is_assignable(key, other_key) or is_assignable(other_key, key)) and is_assignable(value, other_value)
+            case (TypeReferenceNode(IdentifierNode("globalThis.Partial"), [_]), _) | (
+                _, TypeReferenceNode(IdentifierNode("globalThis.Partial"), [_])
+            ):
+                record, other_record = _record_arguments(sources[0]), _record_arguments(targets[0])
+                if record is None or other_record is None:
+                    return False
+                # The keys are optional, so it is enough for the two to have one in common.
+                keys, other_keys = (
+                    {ts_type_to_str(member) for member in unaliased_union_members(key)}
+                    for key in (record[0], other_record[0])
+                )
+                has_common_key = bool(keys & other_keys or "string" in keys | other_keys)
+                return has_common_key and is_assignable(record[1], other_record[1])
             case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
                 cls, other_cls = referenced_types.get(name), referenced_types.get(other_name)
                 if not isinstance(cls, type) or not isinstance(other_cls, type):
@@ -1104,11 +1138,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
                             projected_fields[attr_name] = None
-                    if not is_init_var and owner is not py_type:
+                    if not is_init_var and not base_has_init_var:
                         # A field this class only inherits keeps the type of the winning field.
                         # With multiple inheritance, another base can declare the name with a
                         # field of its own, whose type the winning one need not satisfy, so
                         # that base's declaration is projected away unless it does.
+                        # The same goes for a field that this class declares again.
                         declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
                         for index, (base, base_hints) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)

@@ -1,16 +1,17 @@
 from collections.abc import Mapping, MutableMapping
-from dataclasses import dataclass
+from dataclasses import InitVar, dataclass, field, make_dataclass
 from enum import Enum
 from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Annotated, Any, Generic, Literal, NewType, TypeVar
+from typing import Annotated, Any, Generic, Literal, NewType, TypeVar, cast
 
 import pytest
-from typing_extensions import TypeAliasType, TypedDict
+from typing_extensions import TypeAliasType, TypedDict, get_origin
 
 from typechat import Failure, Success, TypeChatValidator, python_type_to_typescript_schema
+from typechat._internal.ts_conversion import python_type_to_ts_nodes
 
 T = TypeVar("T")
 
@@ -37,6 +38,10 @@ class AliasStock(TypedDict):
 
 class GenericAliasStock(TypedDict):
     counts: dict[Either[Literal["large"]], int]
+
+
+class NestedAliasStock(TypedDict):
+    counts: dict[Either[Either[Either[Literal["large"]]]], int]
 
 
 class UnionStock(TypedDict):
@@ -72,6 +77,7 @@ STOCKS: list[tuple[type[Any], str]] = [
     (Stock, 'globalThis.Partial<Record<"small" | "large", number>>'),
     (AliasStock, "globalThis.Partial<Record<Size, number>>"),
     (GenericAliasStock, 'globalThis.Partial<Record<Either<"large">, number>>'),
+    (NestedAliasStock, 'globalThis.Partial<Record<Either<Either<Either<"large">>>, number>>'),
     (UnionStock, 'globalThis.Partial<Record<"small" | "large", number>>'),
     (AnnotatedStock, 'globalThis.Partial<Record<"small" | "large", number>>'),
     (MutableStock, 'globalThis.Partial<Record<"small" | "large", number>>'),
@@ -123,16 +129,58 @@ def test_other_keys_are_unchanged() -> None:
     )
 
 
-def test_recursive_key_alias_keeps_text_keys() -> None:
+def recursive_alias(source: str) -> Any:
     if sys.version_info < (3, 12):
         pytest.skip("requires python 3.12 or higher")
 
     namespace: dict[str, Any] = {"Literal": Literal}
-    exec("type Loop = Literal['small'] | Loop", namespace)
-    target = TypedDict("target", {"counts": dict[namespace["Loop"], int]})  # type: ignore
+    exec(source, namespace)
+    return namespace["Loop"]
+
+
+@pytest.mark.parametrize(
+    ("source", "argument"),
+    [
+        ("type Loop = Literal['small'] | Loop", None),
+        ("type Loop[T] = Literal['small'] | Loop[list[T]]", str),
+    ],
+)
+def test_recursive_key_alias_keeps_text_keys(source: str, argument: Any) -> None:
+    alias = recursive_alias(source)
+    key: Any = alias[argument] if argument else alias
+    target = TypedDict("target", {"counts": dict[key, int]})  # type: ignore
     result = python_type_to_typescript_schema(target)
     assert result.errors == []
     assert "    counts: Record<string, number>;\n" in result.typescript_schema_str
+
+
+def test_comparing_a_growing_recursive_alias_ends() -> None:
+    alias = recursive_alias("type Loop[T] = Literal['small'] | Loop[list[T]]")
+    base = make_dataclass("Base", [("value", alias[str])])
+    result = python_type_to_typescript_schema(make_dataclass("Child", [("value", int)], bases=(base,)))
+    assert result.errors == []
+    assert 'interface Child extends Omit<Base, "value"> {\n' in result.typescript_schema_str
+
+
+def test_shared_key_aliases_are_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Each alias refers to both aliases of the layer below, so the number of paths doubles per layer.
+    make_alias = cast(Any, TypeAliasType)
+    first, second = make_alias("First0", Literal["small"]), make_alias("Second0", Literal["large"])
+    for layer in range(1, 13):
+        first, second = make_alias(f"First{layer}", first | second), make_alias(f"Second{layer}", first | second)
+    calls = 0
+
+    def counted_get_origin(type_hint: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        return get_origin(type_hint)
+
+    monkeypatch.setattr(python_type_to_ts_nodes, "get_origin", counted_get_origin)
+    target = TypedDict("target", {"counts": dict[first, int]})  # type: ignore
+    result = python_type_to_typescript_schema(target)
+    assert result.errors == []
+    assert "    counts: globalThis.Partial<Record<First12, number>>;\n" in result.typescript_schema_str
+    assert 0 < calls < 1000
 
 
 @dataclass
@@ -219,32 +267,39 @@ class DisjointWins(OtherKeysOnly, WideValues):  # type: ignore
     pass
 
 
-@pytest.mark.parametrize("target", [ReorderedWins, AliasWins, FewerWins, MoreWins])
-def test_inherited_literal_keys_that_overlap_are_not_projected(target: type[Any]) -> None:
-    result = python_type_to_typescript_schema(target)
-    assert result.errors == []
-    assert "Omit<" not in result.typescript_schema_str
+@dataclass
+class GenericAliasKeys:
+    counts: dict[Either[Either[Literal["large"]]], int]
 
 
-def test_inherited_literal_keys_without_overlap_are_projected() -> None:
-    result = python_type_to_typescript_schema(DisjointWins)
-    assert result.errors == []
-    assert 'extends OtherKeysOnly, Omit<WideValues, "counts"> {\n' in result.typescript_schema_str
+@dataclass
+class LargeKey:
+    counts: dict[Literal["large"], int]
 
 
-def test_inherited_literal_keys_are_projected_only_when_values_disagree() -> None:
-    narrow = python_type_to_typescript_schema(NarrowWins)
-    assert narrow.errors == []
-    assert "interface NarrowWins extends NarrowValues, WideValues {\n" in narrow.typescript_schema_str
-
-    wide = python_type_to_typescript_schema(WideWins)
-    assert wide.errors == []
-    assert 'interface WideWins extends WideValues, Omit<NarrowValues, "counts"> {\n' in wide.typescript_schema_str
+@dataclass
+class SomeOtherKeys:
+    counts: dict[Literal["small", "medium"], int]
 
 
 @dataclass
 class TextKeys:
     counts: dict[str, int]
+
+
+@dataclass
+class NumberKeys:
+    counts: dict[int, int]
+
+
+@dataclass
+class GenericAliasWins(GenericAliasKeys, LargeKey):  # type: ignore
+    pass
+
+
+@dataclass
+class SomeOtherWins(SomeOtherKeys, WideValues):  # type: ignore
+    pass
 
 
 @dataclass
@@ -257,6 +312,96 @@ class TextKeysWin(TextKeys, WideValues):  # type: ignore
     pass
 
 
+@dataclass
+class RedeclaredFewerKeys(WideValues):
+    counts: dict[Literal["small"], int]  # type: ignore
+
+
+COMPATIBLE: list[type[Any]] = [
+    NarrowWins,
+    ReorderedWins,
+    AliasWins,
+    FewerWins,
+    MoreWins,
+    GenericAliasWins,
+    SomeOtherWins,
+    LiteralKeysWin,
+    TextKeysWin,
+    RedeclaredFewerKeys,
+]
+
+
+@pytest.mark.parametrize("target", COMPATIBLE)
+def test_compatible_inherited_dictionaries_are_not_projected(target: type[Any]) -> None:
+    result = python_type_to_typescript_schema(target)
+    assert result.errors == []
+    assert "Omit<" not in result.typescript_schema_str
+
+
+@dataclass
+class RedeclaredOtherKeys(OtherKeysOnly):
+    counts: dict[Literal["small"], int]  # type: ignore
+
+
+@dataclass
+class NestedOtherKeys:
+    counts: list[dict[Literal["medium"], int]] | None
+
+
+@dataclass
+class RedeclaredNestedOtherKeys(NestedOtherKeys):
+    counts: list[dict[Literal["small"], int]] | None  # type: ignore
+
+
+@dataclass
+class RedeclaredOtherType(WideValues):
+    counts: str  # type: ignore
+
+
+@dataclass
+class RedeclaredWithDefault(WideValues):
+    counts: dict[Literal["small", "large"], int] = field(default_factory=dict)
+
+
+@dataclass
+class DigitKey:
+    counts: dict[Literal["1"], int]
+
+
+@dataclass
+class DigitKeyOverNumbers(DigitKey, NumberKeys):  # type: ignore
+    pass
+
+
+@dataclass
+class BareInitVariable:
+    counts: InitVar  # type: ignore
+
+
+@dataclass
+class RedeclaredInitVariable(BareInitVariable):
+    counts: int  # type: ignore
+
+
+INCOMPATIBLE: list[tuple[type[Any], str]] = [
+    (DigitKeyOverNumbers, 'DigitKeyOverNumbers extends DigitKey, Omit<NumberKeys, "counts">'),
+    (RedeclaredWithDefault, 'RedeclaredWithDefault extends Omit<WideValues, "counts">'),
+    (RedeclaredInitVariable, 'RedeclaredInitVariable extends Omit<BareInitVariable, "counts">'),
+    (WideWins, 'WideWins extends WideValues, Omit<NarrowValues, "counts">'),
+    (DisjointWins, 'DisjointWins extends OtherKeysOnly, Omit<WideValues, "counts">'),
+    (RedeclaredOtherKeys, 'RedeclaredOtherKeys extends Omit<OtherKeysOnly, "counts">'),
+    (RedeclaredNestedOtherKeys, 'RedeclaredNestedOtherKeys extends Omit<NestedOtherKeys, "counts">'),
+    (RedeclaredOtherType, 'RedeclaredOtherType extends Omit<WideValues, "counts">'),
+]
+
+
+@pytest.mark.parametrize(("target", "expected"), INCOMPATIBLE)
+def test_incompatible_inherited_dictionaries_are_projected(target: type[Any], expected: str) -> None:
+    result = python_type_to_typescript_schema(target)
+    assert result.errors == []
+    assert f"interface {expected} {{\n" in result.typescript_schema_str
+
+
 _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
 
 
@@ -266,15 +411,8 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
         *(target for target, _ in STOCKS),
         ClassNamedPartial,
         ParameterNamedPartial,
-        NarrowWins,
-        WideWins,
-        ReorderedWins,
-        AliasWins,
-        FewerWins,
-        MoreWins,
-        DisjointWins,
-        LiteralKeysWin,
-        TextKeysWin,
+        *COMPATIBLE,
+        *(target for target, _ in INCOMPATIBLE),
     ],
 )
 def test_literal_key_schema_compiles(target: type[Any], tmp_path: Path) -> None:

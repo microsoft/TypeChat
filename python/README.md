@@ -249,7 +249,8 @@ optional, and types used by inputs must still resolve and be supported.
 
 The prompt uses a subclass's own annotations for inherited inputs. If you
 narrow a field, decorate the subclass with `@dataclass` too; otherwise
-Pydantic may still validate against the base field's type.
+Pydantic may still validate against the base field's type. If the new type cannot
+extend the inherited one, the schema removes the inherited property with `Omit`.
 
 When multiple dataclass bases declare the same input, the schema follows the
 field selected by `@dataclass`. It uses `Omit` to remove incompatible inherited
