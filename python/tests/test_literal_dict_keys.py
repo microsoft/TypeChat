@@ -25,6 +25,8 @@ Size = TypeAliasType("Size", Literal["small", "large"])
 SizeId = NewType("SizeId", Literal["small", "large"])  # type: ignore
 SizeOverId = TypeAliasType("SizeOverId", SizeId)  # type: ignore
 IdOverSize = NewType("IdOverSize", Size)  # type: ignore
+Same = TypeAliasType("Same", T, type_params=(T,))
+Sizes = TypeAliasType("Sizes", Same[Literal["small", "large"]], type_params=(T,))
 Either = TypeAliasType("Either", Literal["small"] | T, type_params=(T,))
 
 
@@ -154,10 +156,18 @@ def test_recursive_key_alias_keeps_text_keys(source: str, argument: Any) -> None
     assert "    counts: Record<string, number>;\n" in result.typescript_schema_str
 
 
-def test_comparing_a_growing_recursive_alias_ends() -> None:
-    alias = recursive_alias("type Loop[T] = Literal['small'] | Loop[list[T]]")
+@pytest.mark.parametrize(
+    ("source", "new_type"),
+    [
+        ("type Loop[T] = Literal['small'] | Loop[list[T]]", int),
+        ("type Same[T] = T; type Loop[T] = Literal['small'] | Same[Loop[list[T]]]", int),
+        ("type Loop[T] = list[Loop[list[T]]]", list[list[list[int]]]),
+    ],
+)
+def test_comparing_a_growing_recursive_alias_ends(source: str, new_type: Any) -> None:
+    alias = recursive_alias(source)
     base = make_dataclass("Base", [("value", alias[str])])
-    result = python_type_to_typescript_schema(make_dataclass("Child", [("value", int)], bases=(base,)))
+    result = python_type_to_typescript_schema(make_dataclass("Child", [("value", new_type)], bases=(base,)))
     assert result.errors == []
     assert 'interface Child extends Omit<Base, "value"> {\n' in result.typescript_schema_str
 
@@ -278,6 +288,11 @@ class LargeKey:
 
 
 @dataclass
+class FiniteNestedAliasKeys:
+    counts: dict[Same[Sizes[int]], int]
+
+
+@dataclass
 class SomeOtherKeys:
     counts: dict[Literal["small", "medium"], int]
 
@@ -294,6 +309,11 @@ class NumberKeys:
 
 @dataclass
 class GenericAliasWins(GenericAliasKeys, LargeKey):  # type: ignore
+    pass
+
+
+@dataclass
+class FiniteNestedAliasWins(FiniteNestedAliasKeys, WideValues):
     pass
 
 
@@ -317,13 +337,39 @@ class RedeclaredFewerKeys(WideValues):
     counts: dict[Literal["small"], int]  # type: ignore
 
 
+Maybe = TypeAliasType("Maybe", T | None, type_params=(T,))
+
+
+@dataclass
+class OptionalValue:
+    value: int | None
+
+
+@dataclass
+class RedeclaredThroughAlias(OptionalValue):
+    value: Maybe[Same[int]]
+
+
+@dataclass
+class AliasedOptionalValue:
+    value: Maybe[int]
+
+
+@dataclass
+class RedeclaredWithoutAlias(AliasedOptionalValue):
+    value: int | None
+
+
 COMPATIBLE: list[type[Any]] = [
+    RedeclaredThroughAlias,
+    RedeclaredWithoutAlias,
     NarrowWins,
     ReorderedWins,
     AliasWins,
     FewerWins,
     MoreWins,
     GenericAliasWins,
+    FiniteNestedAliasWins,
     SomeOtherWins,
     LiteralKeysWin,
     TextKeysWin,

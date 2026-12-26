@@ -279,6 +279,22 @@ def _allows_only_string_literals(type_hint: object) -> bool:
     return visit(type_hint, {})
 
 
+def _is_recursive_alias(alias: TypeAliasType) -> bool:
+    """Whether the definition of `alias` refers to `alias` again, directly or through other aliases."""
+    pending: list[object] = [alias.__value__]
+    seen: set[object] = set()
+    while pending:
+        hint = pending.pop()
+        origin = get_origin(hint) or hint
+        if origin is alias:
+            return True
+        if is_type_alias_type(origin) and origin not in seen:
+            seen.add(origin)
+            pending.append(origin.__value__)
+        pending.extend(get_args(hint))
+    return False
+
+
 def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
     type_params = _type_parameters(origin)
     return dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
@@ -481,6 +497,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     omit_context: str | None = None
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
+    is_recursive_alias = cache(_is_recursive_alias)
 
     @cache
     def winning_hints(py_type: type) -> dict[str, Any]:
@@ -789,26 +806,28 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
+    def open_alias(node: TypeNode) -> TypeNode | None:
+        """What `node` stands for if it is an alias, unless that is a recursive one whose arguments could keep growing."""
+        reference = referenced_types.get(ts_type_to_str(node))
+        alias = get_origin(reference) or reference
+        arguments = get_args(reference)
+        if not is_type_alias_type(alias) or (arguments and is_recursive_alias(alias)):
+            return None
+        return convert_to_type_node(_substitute_type_arguments(alias.__value__, dict(zip(alias.__type_params__, arguments))))
+
     def unaliased_union_members(node: TypeNode) -> collections.abc.Iterator[TypeNode]:
         """Look through aliases and unions, but not into containers or recursive class fields."""
-        # Each member comes with the aliases it was found in, and the length of their names.
-        pending: list[tuple[TypeNode, dict[object, int]]] = [(member, {}) for member in _flattened_union_members(node)]
+        pending = _flattened_union_members(node)
         seen: set[str] = set()
         while pending:
-            member, enclosing = pending.pop()
+            member = pending.pop()
             if isinstance(member, TypeReferenceNode):
                 name = ts_type_to_str(member)
                 if name in seen:
                     continue
                 seen.add(name)
-                reference = referenced_types.get(name)
-                alias = get_origin(reference) or reference
-                # A recursive alias whose arguments keep growing never repeats a name, so leave it as it is.
-                if is_type_alias_type(alias) and len(name) <= enclosing.get(alias, len(name)):
-                    arguments: dict[object, object] = dict(zip(alias.__type_params__, get_args(reference)))
-                    hint = _substitute_type_arguments(alias.__value__, arguments)
-                    members = _flattened_union_members(convert_to_type_node(hint))
-                    pending.extend((nested, {**enclosing, alias: len(name)}) for nested in members)
+                if (opened := open_alias(member)) is not None:
+                    pending.extend(_flattened_union_members(opened))
                     continue
             yield member
 
@@ -853,12 +872,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             return True
 
         match sources[0], targets[0]:
-            case TypeReferenceNode(IdentifierNode(name), None), _ if is_type_alias_type(alias := referenced_types.get(name)):
-                return is_assignable(convert_to_type_node(alias.__value__), target)
+            case TypeReferenceNode(), _ if (opened := open_alias(sources[0])) is not None:
+                return is_assignable(opened, target)
             case _ if len(targets) > 1:
                 return False
-            case _, TypeReferenceNode(IdentifierNode(name), None) if is_type_alias_type(alias := referenced_types.get(name)):
-                return is_assignable(source, convert_to_type_node(alias.__value__))
+            case _, TypeReferenceNode() if (opened := open_alias(targets[0])) is not None:
+                return is_assignable(source, opened)
             case LiteralTypeNode(value), _:
                 kind = "string" if isinstance(value, str) else "boolean" if isinstance(value, bool) else "number"
                 return targets[0] == TypeReferenceNode(IdentifierNode(kind))
