@@ -577,6 +577,10 @@ a concrete type, redeclare the key on the child, for example `value: ReadOnly[in
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
+A dictionary whose keys are string literals lists those keys in the schema:
+`dict[Literal["small", "large"], int]` becomes `globalThis.Partial<Record<"small" | "large", number>>`.
+`Partial` is there because validation accepts a dictionary that leaves some of the keys out.
+
 TypeChat omits dataclass fields declared with `field(init=False)` and no default or
 default factory, including inherited fields. Their annotations and generic arguments
 used only by those fields need no TypeScript representation, even when passed

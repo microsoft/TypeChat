@@ -248,6 +248,25 @@ def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, obje
     return type_hint[tuple(type_arguments.get(type_param, type_param) for type_param in type_params)]
 
 
+def _allows_only_string_literals(type_hint: object, enclosing_aliases: tuple[object, ...] = ()) -> bool:
+    """Whether every value of `type_hint` is a string `Literal`, looking through annotations, unions, aliases, and `NewType`s."""
+    if is_new_type(type_hint):
+        return _allows_only_string_literals(type_hint.__supertype__, enclosing_aliases)
+    origin = get_origin(type_hint)
+    if origin is Annotated:
+        return _allows_only_string_literals(get_args(type_hint)[0], enclosing_aliases)
+    if origin is Union or origin is UnionType:
+        return all(_allows_only_string_literals(member, enclosing_aliases) for member in get_args(type_hint))
+    if origin is Literal:
+        return all(isinstance(value, str) for value in get_args(type_hint))
+    alias = origin or type_hint
+    if is_type_alias_type(alias) and type_hint not in enclosing_aliases:
+        type_arguments: dict[object, object] = dict(zip(alias.__type_params__, get_args(type_hint)))
+        aliased_type = _substitute_type_arguments(alias.__value__, type_arguments)
+        return _allows_only_string_literals(aliased_type, (*enclosing_aliases, type_hint))
+    return False
+
+
 def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
     type_params = _type_parameters(origin)
     return dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
@@ -658,8 +677,15 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             if origin in _DICT_TYPES:
                 # TODO
                 # Currently, we naively assume all dicts are string-keyed
-                # unless they're annotated with `int` or `float` (note: not `int | float`).
+                # unless they're annotated with `int` or `float` (note: not `int | float`)
+                # or with string literals.
                 key_type_arg, value_type_arg = get_type_argument_nodes(py_type, 2, AnyTypeReferenceNode)
+                key_type = next(iter(get_args(py_type)), None)
+                if _allows_only_string_literals(key_type):
+                    # A dict does not have to contain every key that its type allows.
+                    # `globalThis` is needed when the schema has its own type named `Partial`.
+                    record = TypeReferenceNode(IdentifierNode("Record"), [key_type_arg, value_type_arg])
+                    return TypeReferenceNode(IdentifierNode("globalThis.Partial"), [record])
                 if key_type_arg is not NumberTypeReferenceNode:
                     key_type_arg = StringTypeReferenceNode
                 return TypeReferenceNode(IdentifierNode("Record"), [key_type_arg, value_type_arg])
@@ -817,6 +843,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             ):
                 # A string key can stand for a number, but not the other way around.
                 return (key == other_key or key == StringTypeReferenceNode) and is_assignable(value, other_value)
+            case TypeReferenceNode(
+                IdentifierNode("globalThis.Partial"), [TypeReferenceNode(_, [key, value])]
+            ), TypeReferenceNode(IdentifierNode("globalThis.Partial"), [TypeReferenceNode(_, [other_key, other_value])]):
+                # All of these keys are optional, so either side can have more of them.
+                return (is_assignable(key, other_key) or is_assignable(other_key, key)) and is_assignable(value, other_value)
             case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
                 cls, other_cls = referenced_types.get(name), referenced_types.get(other_name)
                 if not isinstance(cls, type) or not isinstance(other_cls, type):
