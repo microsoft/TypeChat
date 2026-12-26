@@ -77,3 +77,37 @@ def test_reads_cp1252_representable_input_file_without_corrupting_it(tmp_path: P
     requests = _collect(input_file_name)
 
     assert [line.rstrip("\n") for line in requests] == ["one café please"]
+
+
+def test_skips_bare_comment_marker_and_passes_lines_without_line_endings(tmp_path: Path):
+    # Matches the TypeScript processRequests: a bare "#" is a comment line, and each
+    # request is the line's text without its line ending.
+    path = tmp_path / "input.txt"
+    path.write_text("#\n# Conversations\n\none latte please\n#latte is a request\n", encoding="utf-8")
+
+    requests = _collect(str(path))
+
+    assert requests == ["one latte please", "#latte is a request"]
+
+
+def test_prints_each_request_once_without_a_blank_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    path = tmp_path / "input.txt"
+    path.write_text("one latte please\ntwo mochas\n", encoding="utf-8")
+
+    _collect(str(path))
+
+    assert capsys.readouterr().out == "> one latte please\n> two mochas\n"
+
+
+def test_interactive_input_skips_empty_lines(monkeypatch: pytest.MonkeyPatch):
+    # Pressing Enter on an empty prompt shouldn't send an empty request, as in TypeScript.
+    answers = iter(["", "   ", "one latte please", "quit"])
+    monkeypatch.setattr(builtins, "input", lambda _prompt: next(answers))
+    seen: list[str] = []
+
+    async def handler(request: str) -> None:
+        seen.append(request)
+
+    asyncio.run(process_requests("> ", None, handler))
+
+    assert seen == ["one latte please"]

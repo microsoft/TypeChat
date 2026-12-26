@@ -137,9 +137,9 @@ def test_router_combines_schema_and_current_registry_in_one_system_message():
 
 def test_drawing_demo_keeps_only_prior_requests_in_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     model = FixedModel(['{"type":"Drawing","items":[]}'] * 2)
-    first, second = "Draw a box.\n", "Make it blue.\n"
+    first, second = "Draw a box.", "Make it blue."
     commands = tmp_path / "drawing.txt"
-    commands.write_text(first + second, encoding="utf-8")
+    commands.write_text(f"{first}\n{second}\n", encoding="utf-8")
     demo = Path(drawing_schema.__file__).with_name("demo.py")
     monkeypatch.setattr(sys, "argv", [str(demo), str(commands)])
     monkeypatch.setattr("dotenv.dotenv_values", dict)
