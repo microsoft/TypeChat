@@ -152,7 +152,23 @@ function isValidPropertyName(name: string): boolean {
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
 // The marker alone does not prove omission succeeds: a later pipe stage or a
 // nonoptional wrapper can still reject the undefined an optional stage forwards.
-// appendObjectType therefore also checks missingValue(type) !== "rejected".
+// appendObjectType therefore also checks missingValue(type) !== "rejected",
+// with one exception: exactOptional accepts an absent property while rejecting
+// an explicit undefined, so the explicit-undefined analysis in missingValue
+// (which enumerated record values rely on) must not make it required.
+function isExactOptionalInput(type: z.ZodType): boolean {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "optional":
+            return type._zod.traits.has("$ZodExactOptional");
+        case "nullable":
+        case "readonly":
+            return isExactOptionalInput(def.innerType as z.ZodType);
+        default:
+            return false;
+    }
+}
+
 function findOptionalInput(type: z.ZodType): z.ZodType | undefined {
     const def = getTypeDef(type);
     switch (def.type) {
@@ -344,7 +360,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         for (let [name, type] of Object.entries((objectType._zod.def as z.core.$ZodObjectDef).shape) as [string, z.ZodType][]) {
             const propertyName = isValidPropertyName(name) ? name : JSON.stringify(name);
             const optionalMarker = findOptionalInput(type);
-            const optionalInput = optionalMarker && missingValue(type) !== "rejected" ? optionalMarker : undefined;
+            const optionalInput = optionalMarker && (missingValue(type) !== "rejected" || isExactOptionalInput(type)) ? optionalMarker : undefined;
             let inlineComment: string | undefined;
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;

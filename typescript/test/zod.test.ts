@@ -913,10 +913,44 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.ok(!Order.safeParse({}).success);
             assert.ok(Order.safeParse({ coupon: null, count: null, total: null, when: null, nested: null, gift: null }).success);
             assert.ok(Order.safeParse({ coupon: "SAVE", count: "42", total: "42", when: "2026-12-26", nested: "SAVE", gift: "SAVE" }).success);
+            // A default inside nonoptional supplies a value for an explicit
+            // undefined, but the property itself still cannot be omitted.
+            assert.ok(!Order.safeParse({ coupon: null, count: null, total: null, when: null, nested: null }).success);
+            assert.ok(Order.safeParse({ coupon: null, count: null, total: null, when: null, nested: null, gift: undefined }).success);
             generatedSchemas.push(`${out}
                 const requiredNulls: Order = { coupon: null, count: null, total: null, when: null, nested: null, gift: null };
                 // @ts-expect-error coupon cannot be omitted: nonoptional rejects the forwarded undefined
                 const omitted: Order = { count: null, total: null, when: null, nested: null, gift: null };
+                // @ts-expect-error gift cannot be omitted: nonoptional makes the property required
+                const omittedGift: Order = { coupon: null, count: null, total: null, when: null, nested: null };
+            `);
+        });
+
+        it("allows exactOptional properties to be omitted, but not set to undefined", () => {
+            const Order = z.object({
+                coupon: z.string().exactOptional(),
+                note: z.string().nullable().exactOptional(),
+                tag: z.string().exactOptional().nullable(),
+                name: z.string().nullable(),
+            });
+            const out = getZodSchemaAsTypeScript({ Order });
+            assert.match(out, /coupon\?: string;/);
+            assert.match(out, /note\?: string \| null;/);
+            assert.match(out, /tag\?: string \| undefined \| null;/);
+            assert.match(out, /name: string \| null;/);
+            assert.ok(Order.safeParse({ name: null }).success);
+            assert.ok(Order.safeParse({ coupon: "SAVE", note: null, tag: null, name: "example" }).success);
+            assert.ok(!Order.safeParse({ coupon: undefined, name: null }).success);
+            assert.ok(!Order.safeParse({ note: undefined, name: null }).success);
+            assert.ok(!Order.safeParse({ tag: undefined, name: null }).success);
+            assert.ok(!Order.safeParse({}).success);
+            generatedSchemas.push(`${out}
+                const omitted: Order = { name: null };
+                const full: Order = { coupon: "SAVE", note: null, tag: null, name: "example" };
+                // @ts-expect-error name cannot be omitted: nullable alone is not optional
+                const missing: Order = {};
+                // @ts-expect-error coupon must be a string when present
+                const invalid: Order = { coupon: 42, name: null };
             `);
         });
 
