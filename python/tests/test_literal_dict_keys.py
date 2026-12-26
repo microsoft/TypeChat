@@ -8,7 +8,7 @@ import sys
 from typing import Annotated, Any, Generic, Literal, NewType, TypeVar, cast
 
 import pytest
-from typing_extensions import TypeAliasType, TypedDict, get_origin
+from typing_extensions import NotRequired, ReadOnly, TypeAliasType, TypedDict, get_origin
 
 from typechat import Failure, Success, TypeChatValidator, python_type_to_typescript_schema
 from typechat._internal.ts_conversion import python_type_to_ts_nodes
@@ -161,15 +161,42 @@ def test_recursive_key_alias_keeps_text_keys(source: str, argument: Any) -> None
     [
         ("type Loop[T] = Literal['small'] | Loop[list[T]]", int),
         ("type Same[T] = T; type Loop[T] = Literal['small'] | Same[Loop[list[T]]]", int),
-        ("type Loop[T] = list[Loop[list[T]]]", list[list[list[int]]]),
+        # Both sides keep growing here.
+        ("type Loop[T] = list[Loop[list[T]]]", None),
     ],
 )
 def test_comparing_a_growing_recursive_alias_ends(source: str, new_type: Any) -> None:
     alias = recursive_alias(source)
     base = make_dataclass("Base", [("value", alias[str])])
-    result = python_type_to_typescript_schema(make_dataclass("Child", [("value", new_type)], bases=(base,)))
+    result = python_type_to_typescript_schema(make_dataclass("Child", [("value", new_type or alias[int])], bases=(base,)))
     assert result.errors == []
     assert 'interface Child extends Omit<Base, "value"> {\n' in result.typescript_schema_str
+
+
+@dataclass
+class ComputedValue(Generic[T]):
+    value: int
+    computed: T = field(init=False)
+
+
+@pytest.mark.parametrize(
+    "definition",
+    [
+        "Annotated[T, Unused]",
+        # The schema has no use for the type of a computed field either.
+        "ComputedValue[Unused]",
+    ],
+)
+def test_comparing_an_alias_ignores_what_the_schema_ignores(definition: str) -> None:
+    if sys.version_info < (3, 12):
+        pytest.skip("requires python 3.12 or higher")
+
+    namespace: dict[str, Any] = {"Annotated": Annotated, "ComputedValue": ComputedValue}
+    exec(f"type Unused = MissingType; type Wrapped[T] = {definition}", namespace)
+    base = make_dataclass("Base", [("value", namespace["Wrapped"][int])])
+    result = python_type_to_typescript_schema(make_dataclass("Child", [("value", int)], bases=(base,)))
+    assert result.errors == []
+    assert "    value: number;\n" in result.typescript_schema_str
 
 
 def test_shared_key_aliases_are_resolved_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -360,7 +387,16 @@ class RedeclaredWithoutAlias(AliasedOptionalValue):
     value: int | None
 
 
+class OptionalStock(TypedDict):
+    counts: NotRequired[dict[Literal["small", "large"], int]]
+
+
+class OptionalFewerKeysStock(OptionalStock):
+    counts: NotRequired[dict[Literal["small"], int]]  # type: ignore
+
+
 COMPATIBLE: list[type[Any]] = [
+    OptionalFewerKeysStock,
     RedeclaredThroughAlias,
     RedeclaredWithoutAlias,
     NarrowWins,
@@ -429,7 +465,31 @@ class RedeclaredInitVariable(BareInitVariable):
     counts: int  # type: ignore
 
 
+class OtherStock(TypedDict):
+    counts: dict[Literal["medium"], int]
+
+
+class RedeclaredStock(Stock):
+    counts: dict[Literal["medium"], int]  # type: ignore
+
+
+class OtherStockWins(Stock, OtherStock):  # type: ignore
+    pass
+
+
+class RedeclaredReadOnlyStock(Stock):
+    counts: ReadOnly[dict[Literal["medium"], int]]  # type: ignore
+
+
+class RedeclaredOptionalStock(Stock):
+    counts: NotRequired[dict[Literal["small", "large"], int]]  # type: ignore
+
+
 INCOMPATIBLE: list[tuple[type[Any], str]] = [
+    (RedeclaredStock, 'RedeclaredStock extends Omit<Stock, "counts">'),
+    (OtherStockWins, 'OtherStockWins extends Omit<Stock, "counts">, OtherStock'),
+    (RedeclaredReadOnlyStock, 'RedeclaredReadOnlyStock extends Omit<Stock, "counts">'),
+    (RedeclaredOptionalStock, 'RedeclaredOptionalStock extends Omit<Stock, "counts">'),
     (DigitKeyOverNumbers, 'DigitKeyOverNumbers extends DigitKey, Omit<NumberKeys, "counts">'),
     (RedeclaredWithDefault, 'RedeclaredWithDefault extends Omit<WideValues, "counts">'),
     (RedeclaredInitVariable, 'RedeclaredInitVariable extends Omit<BareInitVariable, "counts">'),

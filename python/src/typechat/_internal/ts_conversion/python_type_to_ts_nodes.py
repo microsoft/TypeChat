@@ -279,20 +279,11 @@ def _allows_only_string_literals(type_hint: object) -> bool:
     return visit(type_hint, {})
 
 
-def _is_recursive_alias(alias: TypeAliasType) -> bool:
-    """Whether the definition of `alias` refers to `alias` again, directly or through other aliases."""
-    pending: list[object] = [alias.__value__]
-    seen: set[object] = set()
-    while pending:
-        hint = pending.pop()
-        origin = get_origin(hint) or hint
-        if origin is alias:
-            return True
-        if is_type_alias_type(origin) and origin not in seen:
-            seen.add(origin)
-            pending.append(origin.__value__)
-        pending.extend(get_args(hint))
-    return False
+def _item_type(type_hint: Any) -> Any:
+    """The type of a `TypedDict` item, without `Required`, `NotRequired`, `ReadOnly`, or annotations."""
+    while get_origin(type_hint) in (Annotated, Required, NotRequired, ReadOnly):
+        type_hint = get_args(type_hint)[0]
+    return type_hint
 
 
 def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[object, object]:
@@ -497,7 +488,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     omit_context: str | None = None
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
-    is_recursive_alias = cache(_is_recursive_alias)
 
     @cache
     def winning_hints(py_type: type) -> dict[str, Any]:
@@ -806,6 +796,34 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
+    @cache
+    def is_recursive_alias(alias: TypeAliasType) -> bool:
+        """
+        Whether the definition of `alias` refers to `alias` again, directly or through other aliases.
+
+        This follows the converted types, so that it only evaluates what the schema needs anyway.
+        """
+        pending = [convert_to_type_node(alias.__value__)]
+        seen: set[object] = set()
+        while pending:
+            match pending.pop():
+                case UnionTypeNode(nodes) | TupleTypeNode(nodes):
+                    pending.extend(nodes)
+                case ArrayTypeNode(element_type):
+                    pending.append(element_type)
+                case TypeReferenceNode(_, arguments) as node:
+                    pending.extend(arguments or [])
+                    reference = referenced_types.get(ts_type_to_str(node))
+                    origin = get_origin(reference) or reference
+                    if origin is alias:
+                        return True
+                    if is_type_alias_type(origin) and origin not in seen:
+                        seen.add(origin)
+                        pending.append(convert_to_type_node(origin.__value__))
+                case _:
+                    pass
+        return False
+
     def open_alias(node: TypeNode) -> TypeNode | None:
         """What `node` stands for if it is an alias, unless that is a recursive one whose arguments could keep growing."""
         reference = referenced_types.get(ts_type_to_str(node))
@@ -1103,6 +1121,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         get_origin(skip_annotations(hint)) is ReadOnly for _, hint in base_items
                     ):
                         projected_fields[attr_name] = None
+                    # The same check as for dataclasses below, for each base that has this key.
+                    for index, (base, base_hints) in enumerate(base_type_hints):
+                        if attr_name in base_hints and (
+                            (prop.is_optional and attr_name in cast(TypeOfTypedDict, base).__required_keys__)
+                            or not satisfies(py_type, _item_type(type_hint), _item_type(base_hints[attr_name]))
+                        ):
+                            projected_fields_by_base[index][attr_name] = None
                     properties.append(prop)
             else:
                 inherited_type_arguments = _inherited_type_arguments(py_type)
