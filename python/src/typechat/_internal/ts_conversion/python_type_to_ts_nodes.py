@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import collections.abc
 from collections import OrderedDict
+from copy import copy
 import inspect
 import io
 import re
@@ -13,6 +14,7 @@ import typing_extensions
 from dataclasses import MISSING, Field, InitVar, dataclass
 from functools import cache
 from types import NoneType, UnionType
+from pydantic.fields import FieldInfo
 from typing_extensions import (
     Annotated,
     Any,
@@ -321,6 +323,24 @@ def _is_computed(field: Field[Any]) -> bool:
     return not field.init and field.default is MISSING and field.default_factory is MISSING
 
 
+def _has_default(field: Field[Any], type_hint: Any) -> bool:
+    """
+    Whether validation accepts an object without this field.
+
+    Pydantic's `Field(description=...)` is stored as the field's default, whether or not it
+    provides one, and is combined with any `Field` inside `Annotated`, so let Pydantic decide.
+    """
+    if not isinstance(field.default, FieldInfo):
+        return field.default is not MISSING or field.default_factory is not MISSING
+    if field.default.init_var:
+        return True
+    # Older Pydantic versions add the metadata of `type_hint` to the object they are given, so give them a copy.
+    assigned = copy(field.default)
+    assigned.metadata = list(assigned.metadata)
+    info = FieldInfo.from_annotated_attribute(type_hint, assigned)
+    return info.init is False or not info.is_required()
+
+
 def _dataclass_fields(py_type: type) -> dict[str, Field[Any]]:
     return getattr(py_type, "__dataclass_fields__", {})
 
@@ -372,6 +392,7 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
         # A ClassVar is not a property of the base interface at all.
         if base_hint is ClassVar or get_origin(base_hint) is ClassVar:
             continue
+        # A required Pydantic `Field(...)` counts as a default here, so that it is projected away, not an error.
         has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
         is_init_var = base_hint is InitVar or isinstance(base_hint, InitVar)
         result.append((not has_default, is_init_var))
@@ -736,7 +757,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             elif isinstance(hint, InitVar):
                 hint = init_var_type(cls, name)
             hint = _substitute_type_arguments(hint, type_arguments.get(field_owners(cls)[name][0], {}))
-            optional = not(field.default is MISSING and field.default_factory is MISSING)
+            optional = _has_default(field, hint)
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
@@ -1050,12 +1071,23 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         if base_has_init_var:
                             errors.append(f"'{py_type.__name__}.{attr_name}' is a class variable, but a base class accepts it, which cannot be represented.")
                         continue
-                    optional = not(field.default is MISSING and field.default_factory is MISSING)
+                    optional = _has_default(field, type_hint)
                     # An InitVar is not stored on the instance, but it is a constructor
                     # argument, so the JSON object has to provide it like any other field.
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
                     redeclared = attr_name in own_annotations
                     bases_disagree = len({required for required, _ in base_properties}) > 1
+                    if optional and owner is py_type:
+                        # An optional property cannot extend one that a base requires through `Field(...)`.
+                        for index, (base, base_hints) in enumerate(base_type_hints):
+                            base_field = _dataclass_fields(base).get(attr_name)
+                            if (
+                                base_field is not None
+                                and isinstance(base_field.default, FieldInfo)
+                                and get_origin(base_hints[attr_name]) is not ClassVar
+                                and not _has_default(base_field, base_hints[attr_name])
+                            ):
+                                projected_fields_by_base[index][attr_name] = None
                     if base_properties and (is_init_var or base_has_init_var):
                         inheritance_error: str | None = None
                         if is_init_var and not redeclared:
@@ -1092,7 +1124,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             ):
                                 continue
                             base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
-                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
+                            base_optional = _has_default(base_field, base_hint)
                             if (base_optional or not optional) and satisfies(py_type, declared_type, base_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None
