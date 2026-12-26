@@ -892,6 +892,34 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("tracks undefined through pipe stages without executing callbacks", () => {
+            const Order = z.object({
+                coupon: z.string().optional().pipe(z.string().optional().nonoptional()).nullable(),
+                count: z.string().optional().pipe(z.coerce.number()).nullable(),
+                total: z.string().optional().pipe(z.coerce.bigint()).nullable(),
+                when: z.string().optional().pipe(z.coerce.date()).nullable(),
+                nested: z.string().optional().pipe(z.string().optional().readonly().pipe(z.string())).nullable(),
+                transformed: z.string().optional().transform(v => v ?? "SAVE").pipe(z.string()).nullable(),
+                gift: z.string().default("SAVE").nonoptional().nullable(),
+            });
+            const out = getZodSchemaAsTypeScript({ Order });
+            assert.match(out, /coupon: string \| undefined \| null;/);
+            assert.match(out, /count: string \| undefined \| null;/);
+            assert.match(out, /total: string \| undefined \| null;/);
+            assert.match(out, /when: string \| undefined \| null;/);
+            assert.match(out, /nested: string \| undefined \| null;/);
+            assert.match(out, /transformed\?: string \| undefined \| null;/);
+            assert.match(out, /gift: any \| null;/);
+            assert.ok(!Order.safeParse({}).success);
+            assert.ok(Order.safeParse({ coupon: null, count: null, total: null, when: null, nested: null, gift: null }).success);
+            assert.ok(Order.safeParse({ coupon: "SAVE", count: "42", total: "42", when: "2026-12-26", nested: "SAVE", gift: "SAVE" }).success);
+            generatedSchemas.push(`${out}
+                const requiredNulls: Order = { coupon: null, count: null, total: null, when: null, nested: null, gift: null };
+                // @ts-expect-error coupon cannot be omitted: nonoptional rejects the forwarded undefined
+                const omitted: Order = { count: null, total: null, when: null, nested: null, gift: null };
+            `);
+        });
+
         it("parenthesizes a nullable element type", () => {
             assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
         });

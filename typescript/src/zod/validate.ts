@@ -150,76 +150,21 @@ function isValidPropertyName(name: string): boolean {
 }
 
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
-// True only when the schema statically rejects `undefined`, without running any
-// user callback. Unknown cases (transforms, custom schemas, lazy schemas, and
-// defaults that supply a replacement value) return false so existing behaviour
-// for those pipelines is preserved.
-function rejectsUndefined(type: z.ZodType): boolean {
+// The marker alone does not prove omission succeeds: a later pipe stage or a
+// nonoptional wrapper can still reject the undefined an optional stage forwards.
+// appendObjectType therefore also checks missingValue(type) !== "rejected".
+function findOptionalInput(type: z.ZodType): z.ZodType | undefined {
     const def = getTypeDef(type);
     switch (def.type) {
         case "optional":
         case "default":
-        case "prefault":
-        case "catch":
-        case "transform":
-        case "custom":
-        case "lazy":
-        case "unknown":
-        case "any":
-        case "undefined":
-        case "void":
-            return false;
-        case "nullable":
-        case "readonly":
-        case "nonoptional":
-            return rejectsUndefined(def.innerType as z.ZodType);
-        case "literal":
-            return !def.values.includes(undefined);
-        case "union":
-            return def.options.every(option => rejectsUndefined(option as z.ZodType));
-        case "intersection":
-            return rejectsUndefined(def.left as z.ZodType) || rejectsUndefined(def.right as z.ZodType);
-        case "pipe": {
-            if (rejectsUndefined(def.in as z.ZodType)) {
-                return true;
-            }
-            // An optional first stage passes `undefined` through to the next
-            // stage; a default or transform supplies some other value.
-            return getTypeKind(def.in as z.ZodType) === "optional" && rejectsUndefined(def.out as z.ZodType);
-        }
-        case "string":
-        case "number":
-        case "boolean":
-        case "bigint":
-        case "date":
-            // Coercion accepts `undefined` (it produces "undefined", NaN, false, ...).
-            return !def.coerce;
-        default:
-            return true;
-    }
-}
-
-function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
-    switch (getTypeKind(type)) {
-        case "optional":
-        case "default":
             return type;
         case "readonly":
-            return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
         case "nullable":
-            return getOptionalInput((type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType);
-        case "pipe": {
-            const def = type._zod.def as z.core.$ZodPipeDef;
-            const optionalInput = getOptionalInput(def.in as z.ZodType);
-            if (!optionalInput || getTypeKind(optionalInput) !== "optional") {
-                // A default supplies a value to the next stage, so omission
-                // does not reach it as `undefined`.
-                return optionalInput;
-            }
-            // The first stage accepts omission but passes `undefined` on; if
-            // the next stage statically rejects it, the property is required.
-            return rejectsUndefined(def.out as z.ZodType) ? undefined : optionalInput;
-        }
+        case "nonoptional":
+            return findOptionalInput(def.innerType as z.ZodType);
+        case "pipe":
+            return findOptionalInput(def.in as z.ZodType);
     }
 }
 
@@ -398,7 +343,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         indent++;
         for (let [name, type] of Object.entries((objectType._zod.def as z.core.$ZodObjectDef).shape) as [string, z.ZodType][]) {
             const propertyName = isValidPropertyName(name) ? name : JSON.stringify(name);
-            const optionalInput = getOptionalInput(type);
+            const optionalMarker = findOptionalInput(type);
+            const optionalInput = optionalMarker && missingValue(type) !== "rejected" ? optionalMarker : undefined;
             let inlineComment: string | undefined;
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;
@@ -483,6 +429,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 if (!def.coerce) return "rejected";
                 return isUnconstrainedPrimitive(type) ? "handled" : "unknown";
             case "nullable": case "readonly": return missingValue(def.innerType);
+            case "nonoptional":
+                // Omission reaches nonoptional as undefined before the inner
+                // schema (even a default) can supply a value.
+                return "rejected";
             case "literal": return def.values.includes(undefined) ? "undefined" : "rejected";
             case "pipe": {
                 // Follow undefined into the next stage, but never evaluate a factory or transform.
