@@ -347,6 +347,17 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
         return Failure("REST API completion returned non-text content.")
     return Success(content)
 
+def _retry_delay_seconds(response: httpx.Response, default: float, maximum: float) -> float:
+    """
+    Returns the pause before retrying a transient error response. A `Retry-After` header with a
+    number of seconds (sent with 429 and 503 responses) is used, capped at `maximum`; otherwise
+    `default` is returned.
+    """
+    retry_after = response.headers.get("retry-after", "").strip()
+    if re.fullmatch(r"[0-9]+", retry_after):
+        return min(float(retry_after), maximum)
+    return default
+
 class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
     url: str
     headers: dict[str, str]
@@ -452,6 +463,9 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                         if self._use_responses_api:
                             return Failure(f"Responses API request failed with HTTP status {response.status_code}.")
                         return Failure(f"REST API error {response.status_code}: {response.reason_phrase}")
+                    retry_delay = _retry_delay_seconds(
+                        response, self.retry_pause_seconds, self.retry_pause_seconds * self.max_retry_attempts
+                    )
             except _ResponseTooLargeError as e:
                 return Failure(str(e))
             except Exception as e:
@@ -459,8 +473,9 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                     if self._use_responses_api:
                         return Failure("Responses API request failed.")
                     return Failure(str(e) or f"{repr(e)} raised from within internal TypeChat language model.")
+                retry_delay = self.retry_pause_seconds
 
-            await asyncio.sleep(self.retry_pause_seconds)
+            await asyncio.sleep(retry_delay)
             retry_count += 1
 
     async def _read_capped(self, response: httpx.Response) -> bytes:

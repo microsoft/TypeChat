@@ -8,6 +8,7 @@ import asyncio
 from collections.abc import Callable
 
 import httpx
+import pytest
 import typechat
 from typechat._internal.model import HttpxLanguageModel
 
@@ -81,3 +82,44 @@ def test_size_limit_disabled_allows_large_response():
     result = asyncio.run(model.complete("hi"))
     assert isinstance(result, typechat.Success)
     assert result.value == big_content
+
+
+def _retry_then_succeed(retry_after: str | None) -> Callable[[httpx.Request], httpx.Response]:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            headers = {} if retry_after is None else {"Retry-After": retry_after}
+            return httpx.Response(429, headers=headers)
+        return httpx.Response(200, json=_completion_payload("Hello!"))
+
+    return handler
+
+
+def _complete_recording_sleeps(monkeypatch: pytest.MonkeyPatch, retry_after: str | None) -> list[float]:
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+
+    monkeypatch.setattr("typechat._internal.model.asyncio.sleep", fake_sleep)
+    model = _make_model(_retry_then_succeed(retry_after))
+    result = asyncio.run(model.complete("hi"))
+    assert isinstance(result, typechat.Success)
+    return sleeps
+
+
+def test_waits_for_retry_after_seconds_on_transient_error(monkeypatch: pytest.MonkeyPatch):
+    assert _complete_recording_sleeps(monkeypatch, "2") == [2.0]
+
+
+def test_caps_retry_after_at_total_retry_budget(monkeypatch: pytest.MonkeyPatch):
+    # Same cap as TypeScript: retry pause times the number of retry attempts.
+    assert _complete_recording_sleeps(monkeypatch, "120") == [3.0]
+
+
+@pytest.mark.parametrize("retry_after", [None, "-1", "soon", ""])
+def test_uses_retry_pause_without_a_usable_retry_after(monkeypatch: pytest.MonkeyPatch, retry_after: str | None):
+    assert _complete_recording_sleeps(monkeypatch, retry_after) == [1.0]
