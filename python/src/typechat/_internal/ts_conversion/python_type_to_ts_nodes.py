@@ -484,6 +484,18 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             cached_errors.add(error)
             return Any
 
+    @cache
+    def has_default(py_type: type, attr_name: str) -> bool:
+        field = _dataclass_fields(py_type)[attr_name]
+        # A subclass without `@dataclass` can annotate the name again, but validation keeps using
+        # the annotation of the class that created the field. Pydantic's `@dataclass` copies the
+        # fields it inherits, so compare what they hold.
+        for base in reversed(py_type.__mro__):
+            created: Field[Any] | None = vars(base).get("__dataclass_fields__", {}).get(attr_name)
+            if created is not None and created.default is field.default and created.type is field.type:
+                return _has_default(field, unspecialized_hints(base)[attr_name])
+        return _has_default(field, winning_hints(py_type)[attr_name])
+
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
         origin = get_origin(hint)
         if not isinstance(origin, type) or not _dataclass_fields(origin):
@@ -757,7 +769,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             elif isinstance(hint, InitVar):
                 hint = init_var_type(cls, name)
             hint = _substitute_type_arguments(hint, type_arguments.get(field_owners(cls)[name][0], {}))
-            optional = _has_default(field, hint)
+            optional = has_default(cls, name)
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
@@ -1071,7 +1083,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         if base_has_init_var:
                             errors.append(f"'{py_type.__name__}.{attr_name}' is a class variable, but a base class accepts it, which cannot be represented.")
                         continue
-                    optional = _has_default(field, type_hint)
+                    optional = has_default(py_type, attr_name)
                     # An InitVar is not stored on the instance, but it is a constructor
                     # argument, so the JSON object has to provide it like any other field.
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
@@ -1081,11 +1093,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         # An optional property cannot extend one that a base requires through `Field(...)`.
                         for index, (base, base_hints) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)
+                            base_hint = base_hints.get(attr_name)
                             if (
                                 base_field is not None
                                 and isinstance(base_field.default, FieldInfo)
-                                and get_origin(base_hints[attr_name]) is not ClassVar
-                                and not _has_default(base_field, base_hints[attr_name])
+                                and base_hint is not ClassVar
+                                and get_origin(base_hint) is not ClassVar
+                                and not has_default(base, attr_name)
                             ):
                                 projected_fields_by_base[index][attr_name] = None
                     if base_properties and (is_init_var or base_has_init_var):
@@ -1124,7 +1138,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             ):
                                 continue
                             base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
-                            base_optional = _has_default(base_field, base_hint)
+                            base_optional = has_default(base, attr_name)
                             if (base_optional or not optional) and satisfies(py_type, declared_type, base_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None

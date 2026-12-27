@@ -130,6 +130,16 @@ class DefaultOverClassVariable(ClassVariable):
 
 
 @dataclass
+class BareClassVariable:
+    value: ClassVar = Field(description="The value")
+
+
+@dataclass
+class DefaultOverBareClassVariable(BareClassVariable):
+    value: int = 1
+
+
+@dataclass
 class DescribedDefault:
     value: int = Field(default=2, description="The value")
 
@@ -142,6 +152,29 @@ class DefaultRedeclaredAgain(DescribedDefault):
 # Without `@dataclass`, validation keeps using the field of the base.
 class UndecoratedDefault(Plain):
     value: Annotated[int, Field(default=1)]
+
+
+class UndecoratedDefaultOverDescribed(Described):
+    value: Annotated[int, Field(default=1)]
+
+
+@dataclass
+class DecoratedAgain(UndecoratedDefaultOverDescribed):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class DecoratedAgainByPydantic(UndecoratedDefaultOverDescribed):
+    pass
+
+
+@dataclass
+class AnnotatedDefault:
+    value: Annotated[int, Field(default=1)] = Field(description="The value")
+
+
+class UndecoratedOverAnnotatedDefault(AnnotatedDefault):
+    value: int
 
 
 @dataclass
@@ -189,6 +222,21 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
         True,
     ),
     (DescriptionRedeclared, "interface DescriptionRedeclared extends Defaulted {\n    value: number;\n", False),
+    (
+        UndecoratedDefaultOverDescribed,
+        "interface UndecoratedDefaultOverDescribed extends Described {\n    value: number;\n",
+        False,
+    ),
+    (
+        DecoratedAgain,
+        "interface DecoratedAgain extends UndecoratedDefaultOverDescribed {\n    value: number;\n",
+        False,
+    ),
+    (
+        DecoratedAgainByPydantic,
+        "interface DecoratedAgainByPydantic extends UndecoratedDefaultOverDescribed {\n    value: number;\n",
+        False,
+    ),
     (NestedDescribed, "interface NestedDescribed extends DescribedItem, PlainItem {\n    item: Described;\n", False),
     (
         DefaultedInitVariable,
@@ -219,6 +267,16 @@ def test_inherited_optionality_matches_the_validator(target: type[Any], expected
         (
             DefaultOverClassVariable,
             "interface DefaultOverClassVariable extends ClassVariable {\n    value?: number;\n",
+            True,
+        ),
+        (
+            DefaultOverBareClassVariable,
+            "interface DefaultOverBareClassVariable extends BareClassVariable {\n    value?: number;\n",
+            True,
+        ),
+        (
+            UndecoratedOverAnnotatedDefault,
+            "interface UndecoratedOverAnnotatedDefault extends AnnotatedDefault {\n    value?: number;\n",
             True,
         ),
         (UndecoratedDefault, "interface UndecoratedDefault extends Plain {\n    value: number;\n", False),
