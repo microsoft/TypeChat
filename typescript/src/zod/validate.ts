@@ -195,6 +195,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    const generatedAliases = new Set<string>();
     const keyAliases = new Map<string, KeyExpression>();
     let mixedRecordAlias: string | undefined;
     let coercedNumberRecordAlias: string | undefined;
@@ -564,9 +565,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias || alias === mixedRecordAlias) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || generatedAliases.has(alias)) {
             alias = `${base}${nextAlias++}`;
         }
+        generatedAliases.add(alias);
         return alias;
     }
 
