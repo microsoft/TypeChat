@@ -241,6 +241,21 @@ class DefaultedInitVariable(InitVariable):
     value: InitVar[int] = 1
 
 
+@dataclass
+class OptionalInitVariable:
+    value: InitVar[int] = 1
+
+
+@dataclass
+class RequiredInitVariableFirst(InitVariable, OptionalInitVariable):
+    pass
+
+
+@dataclass
+class OptionalInitVariableFirst(OptionalInitVariable, InitVariable):
+    pass
+
+
 INHERITED: list[tuple[type[Any], str, bool]] = [
     (Inherited, "interface Inherited extends Described {\n    value: number;\n", False),
     (IntBox, "interface IntBox extends Box<number> {\n    value: number;\n", False),
@@ -277,6 +292,16 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
         False,
     ),
     (NestedDescribed, "interface NestedDescribed extends DescribedItem, PlainItem {\n    item: Described;\n", False),
+    (
+        RequiredInitVariableFirst,
+        'extends Omit<InitVariable, "value">, Omit<OptionalInitVariable, "value"> {\n    value: number;\n',
+        False,
+    ),
+    (
+        OptionalInitVariableFirst,
+        'extends Omit<OptionalInitVariable, "value">, Omit<InitVariable, "value"> {\n    value?: number;\n',
+        True,
+    ),
     (
         DefaultedInitVariable,
         'interface DefaultedInitVariable extends Omit<InitVariable, "value"> {\n    value?: number;\n',
@@ -344,7 +369,17 @@ def test_unchanged_schemas_match_the_validator(target: type[Any], expected: str,
     assert isinstance(TypeChatValidator(target).validate_object({}), Success if optional else Failure)
 
 
-@pytest.mark.parametrize("target", [target for target, _, _ in INHERITED])
+@dataclass
+class QuotedAliasInherited(QuotedAlias):
+    pass
+
+
+@dataclass
+class QuotedAliasDiamond(QuotedAliasInherited, QuotedAliasRedeclared):
+    pass
+
+
+@pytest.mark.parametrize("target", [*(target for target, _, _ in INHERITED), QuotedAliasDiamond])
 def test_inherited_schema_compiles(target: type[Any], tmp_path: Path) -> None:
     node = shutil.which("node")
     if node is None or not _TSC.exists():

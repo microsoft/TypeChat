@@ -490,17 +490,17 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         field = _dataclass_fields(py_type)[attr_name]
         if isinstance(field.default, FieldInfo):
             # A subclass without `@dataclass` can annotate the name again, but validation keeps using
-            # the annotation of the class that created the field. Pydantic's `@dataclass` copies the
-            # fields it inherits, so compare what they hold.
-            for base in py_type.__mro__:
-                created: Field[Any] | None = vars(base).get("__dataclass_fields__", {}).get(attr_name)
-                if (
-                    created is not None
-                    and created.default is field.default
-                    and created.type is field.type
-                    and attr_name in _declared_names(base)
-                ):
-                    return _has_default(field, unspecialized_hints(base)[attr_name])
+            # the annotation of the class that created the field.
+            declared: list[tuple[type, Field[Any]]] = [
+                (base, vars(base)["__dataclass_fields__"][attr_name]) for base in py_type.__mro__
+                if attr_name in vars(base).get("__dataclass_fields__", {}) and attr_name in _declared_names(base)
+            ]
+            creators = [base for base, created in declared if created is field] or [
+                # Pydantic's `@dataclass` copies the fields it inherits, so compare what they hold.
+                base for base, created in declared if created.default is field.default and created.type is field.type
+            ]
+            if creators:
+                return _has_default(field, unspecialized_hints(creators[0])[attr_name])
         return _has_default(field, winning_hints(py_type)[attr_name])
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
