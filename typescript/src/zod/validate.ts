@@ -712,9 +712,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const optionalKeys = !key.enumerated || isPartialRecord(def);
         const optionalValues = key.hasLiterals && permitsMissingValue(def, optionalKeys);
         const optionalLiterals = optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal");
-        // Intersections can eliminate every literal but leave an index. Keep
-        // the index strict without expanding the key or value a second time.
-        const mixed = optionalLiterals && !optionalValues && (key.stringKeys === "index" || key.numberKeys === "index");
+        // An intersection can remove the number index but retain numeric strings.
+        // Let TypeScript extract the surviving indexes from the final key type.
+        const mixed = optionalLiterals && !optionalValues &&
+            (key.stringKeys === "index" || key.numberKeys === "index" || key.mayBeEmpty);
         const partial = !mixed && (optionalValues || optionalLiterals);
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces

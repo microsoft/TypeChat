@@ -753,18 +753,25 @@ describe("getZodSchemaAsTypeScript", () => {
         });
 
         it("keeps numeric strings strict alongside optional literal keys", () => {
-            const key = z.literal("other").or(z.coerce.number());
+            const key = z.literal("other").or(z.coerce.number<string>());
             const Mixed = z.record(key, z.number());
             const Defaulted = z.record(key, z.number().default(0));
             assert.ok(Mixed.safeParse({ "01": 1 }).success);
             assert.ok(!Mixed.safeParse({ "01": undefined }).success);
             assert.ok(Defaulted.safeParse({ "01": undefined }).success);
-            const source = getZodSchemaAsTypeScript({ Mixed, Defaulted }) + `
+            // The string input removes the number index but keeps numeric strings.
+            const Intersected = z.record(key.and(z.string().pipe(key)), z.number());
+            assert.ok(Intersected.safeParse({ "01": 1 }).success);
+            assert.ok(!Intersected.safeParse({ "01": undefined }).success);
+            const source = getZodSchemaAsTypeScript({ Mixed, Defaulted, Intersected }) + `
                 const empty: Mixed = {};
                 const present: Mixed = { "01": 1, other: 2 };
                 // @ts-expect-error This key belongs to the numeric string pattern.
                 const invalid: Mixed = { "01": undefined };
                 const defaulted: Defaulted = { "01": undefined };
+                const numericString: Intersected = { "01": 1 };
+                // @ts-expect-error A present numeric string still requires a number.
+                const missingValue: Intersected = { "01": undefined };
             `;
             generatedSchemas.push(source);
             assertSchemasCompile([source], true);
