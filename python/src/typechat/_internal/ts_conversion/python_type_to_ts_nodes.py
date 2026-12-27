@@ -332,7 +332,8 @@ def _has_default(field: Field[Any], type_hint: Any) -> bool:
     """
     if not isinstance(field.default, FieldInfo):
         return field.default is not MISSING or field.default_factory is not MISSING
-    if field.default.init_var:
+    # Validation never asks for a ClassVar.
+    if field.default.init_var or not field.default.is_required() or type_hint is ClassVar or get_origin(type_hint) is ClassVar:
         return True
     # Older Pydantic versions add the metadata of `type_hint` to the object they are given, so give them a copy.
     assigned = copy(field.default)
@@ -487,13 +488,19 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     @cache
     def has_default(py_type: type, attr_name: str) -> bool:
         field = _dataclass_fields(py_type)[attr_name]
-        # A subclass without `@dataclass` can annotate the name again, but validation keeps using
-        # the annotation of the class that created the field. Pydantic's `@dataclass` copies the
-        # fields it inherits, so compare what they hold.
-        for base in reversed(py_type.__mro__):
-            created: Field[Any] | None = vars(base).get("__dataclass_fields__", {}).get(attr_name)
-            if created is not None and created.default is field.default and created.type is field.type:
-                return _has_default(field, unspecialized_hints(base)[attr_name])
+        if isinstance(field.default, FieldInfo):
+            # A subclass without `@dataclass` can annotate the name again, but validation keeps using
+            # the annotation of the class that created the field. Pydantic's `@dataclass` copies the
+            # fields it inherits, so compare what they hold.
+            for base in py_type.__mro__:
+                created: Field[Any] | None = vars(base).get("__dataclass_fields__", {}).get(attr_name)
+                if (
+                    created is not None
+                    and created.default is field.default
+                    and created.type is field.type
+                    and attr_name in _declared_names(base)
+                ):
+                    return _has_default(field, unspecialized_hints(base)[attr_name])
         return _has_default(field, winning_hints(py_type)[attr_name])
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
@@ -1091,14 +1098,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     bases_disagree = len({required for required, _ in base_properties}) > 1
                     if optional and owner is py_type:
                         # An optional property cannot extend one that a base requires through `Field(...)`.
-                        for index, (base, base_hints) in enumerate(base_type_hints):
+                        for index, (base, _) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)
-                            base_hint = base_hints.get(attr_name)
                             if (
                                 base_field is not None
                                 and isinstance(base_field.default, FieldInfo)
-                                and base_hint is not ClassVar
-                                and get_origin(base_hint) is not ClassVar
                                 and not has_default(base, attr_name)
                             ):
                                 projected_fields_by_base[index][attr_name] = None

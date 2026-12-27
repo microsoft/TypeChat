@@ -169,6 +169,45 @@ class DecoratedAgainByPydantic(UndecoratedDefaultOverDescribed):
 
 
 @dataclass
+class Computed:
+    value: int = field(init=False)
+
+
+@dataclass
+class InputOverComputed(Computed):
+    value: int
+
+
+_shared: Any = Field(description="The value")
+
+
+@dataclass
+class QuotedAlias:
+    Value = int
+    value: "Value" = _shared
+
+
+@dataclass
+class QuotedAliasRedeclared(QuotedAlias):
+    Value = Annotated[int, Field(default=1)]
+    value: "Value" = _shared
+
+
+class UndecoratedOverClassVariable(ClassVariable):
+    value: int  # type: ignore
+
+
+@dataclass
+class DefaultAndFactory:
+    value: Annotated[int, Field(default=1)] = Field(default_factory=int)
+
+
+@dataclass
+class RequiredOverDefaultAndFactory(DefaultAndFactory):
+    value: int = Field(description="The value")
+
+
+@dataclass
 class AnnotatedDefault:
     value: Annotated[int, Field(default=1)] = Field(description="The value")
 
@@ -278,6 +317,22 @@ def test_inherited_optionality_matches_the_validator(target: type[Any], expected
             UndecoratedOverAnnotatedDefault,
             "interface UndecoratedOverAnnotatedDefault extends AnnotatedDefault {\n    value?: number;\n",
             True,
+        ),
+        (InputOverComputed, "interface InputOverComputed extends Computed {\n    value: number;\n", False),
+        (
+            QuotedAliasRedeclared,
+            'interface QuotedAliasRedeclared extends Omit<QuotedAlias, "value"> {\n    value?: number;\n',
+            True,
+        ),
+        (
+            UndecoratedOverClassVariable,
+            "interface UndecoratedOverClassVariable extends ClassVariable {\n    value?: number;\n",
+            True,
+        ),
+        (
+            RequiredOverDefaultAndFactory,
+            "interface RequiredOverDefaultAndFactory extends DefaultAndFactory {\n    value: number;\n",
+            False,
         ),
         (UndecoratedDefault, "interface UndecoratedDefault extends Plain {\n    value: number;\n", False),
     ],
