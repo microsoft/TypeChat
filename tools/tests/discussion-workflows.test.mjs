@@ -20,6 +20,7 @@ const source = markdown("discussion-draft.md");
 const shared = markdown("shared/read-only-analysis.md");
 const compiled = parse(fs.readFileSync(new URL("discussion-draft.lock.yml", directory), "utf8"));
 const publisher = parse(fs.readFileSync(new URL("publish-discussion-draft.yml", directory), "utf8"));
+const notifier = parse(fs.readFileSync(new URL("discussion-notify.yml", directory), "utf8"));
 const checks = parse(fs.readFileSync(new URL("agent-workflow-check.yml", directory), "utf8"));
 const agent = compiled.jobs.agent;
 const agentCommand = agent.steps.find(step => step.name === "Execute GitHub Copilot CLI");
@@ -478,7 +479,7 @@ test("only owner commands share the per-thread drafting and publishing queue", (
 });
 
 test("trusted scripts, actions, checkouts, and artifact uploads retain their safety settings", () => {
-    for (const workflow of [compiled, publisher]) {
+    for (const workflow of [compiled, publisher, notifier]) {
         for (const job of Object.values(workflow.jobs)) {
             for (const step of job.steps ?? []) {
                 if (step.uses) assert.match(step.uses, /^[\w.-]+\/[\w./-]+@[a-f0-9]{40}$/);
@@ -494,7 +495,8 @@ test("trusted scripts, actions, checkouts, and artifact uploads retain their saf
                         assert.equal(step.with["persist-credentials"], false);
                     }
                 }
-                if (step.uses?.startsWith("actions/github-script@") && step.with?.script?.includes("discussion-draft.mjs")) {
+                if (step.uses?.startsWith("actions/github-script@") &&
+                    (workflow === notifier || step.with?.script?.includes("discussion-draft.mjs"))) {
                     assert.equal(step.with.retries, 0);
                     assert.equal(step.with["github-token"], "${{ github.token }}");
                     assert.ok(!step.with.script.includes("${{"), "Do not interpolate event data into executable JavaScript");
@@ -671,6 +673,46 @@ test("automatic triage has bounded inference, no repository writes, and requires
     const downloads = report.steps.filter(step => step.uses?.startsWith("actions/download-artifact@"));
     assert.deepEqual(uploads.map(step => step.with.name), downloads.map(step => step.with.name));
     assert.deepEqual(uploads.map(step => step.with.path), ["discussion-triage.json", "${{ runner.temp }}/typechat-triage-scan/scan.json"]);
+});
+
+test("only a separately enabled completion writer may mention the owner after checked Discussion support", () => {
+    assert.deepEqual(notifier.on, { workflow_run: { workflows: [support.name], types: ["completed"] } });
+    assert.deepEqual(notifier.permissions, {});
+    const { verify, notify } = notifier.jobs;
+    const enabled = { TYPECHAT_DISCUSSION_TRIAGE_ENABLED: "true", TYPECHAT_DISCUSSION_MENTIONS_ENABLED: "true" };
+    const github = {
+        repository: "microsoft/TypeChat", repository_id: "655948482", run_attempt: 1,
+        event: { repository: { default_branch: "main" }, workflow_run: {
+            head_repository: { id: 655948482 }, head_branch: "main", path: ".github/workflows/discussion-triage.lock.yml",
+            actor: { type: "User" }, conclusion: "success", event: "discussion_comment",
+        } },
+    };
+    assert.equal(evaluateGuard(verify.if, github, enabled), true);
+    for (const key of Object.keys(enabled)) {
+        assert.equal(evaluateGuard(verify.if, github, { ...enabled, [key]: undefined }), false);
+    }
+    for (const [key, value] of Object.entries({
+        head_repository: { id: 1 }, head_branch: "feature", actor: { type: "Bot" },
+        conclusion: "cancelled", event: "issues", path: ".github/workflows/issue-triage.lock.yml",
+    })) {
+        const other = structuredClone(github);
+        other.event.workflow_run[key] = value;
+        assert.equal(evaluateGuard(verify.if, other, enabled), false);
+    }
+    const exported = support.jobs.report.steps.find(step => step.name === "Export checked support notification");
+    assert.match(exported.if, /steps\.checked\.outputs\.notify == 'true'/);
+    assert.equal(exported.with.overwrite, false);
+    assert.deepEqual(verify.permissions, { contents: "read", actions: "read" });
+    const download = verify.steps.find(step => step.uses.startsWith("actions/download-artifact@"));
+    assert.equal(download.with["artifact-ids"], "${{ steps.source.outputs.artifact }}");
+    assert.equal(notify.needs, "verify");
+    assert.deepEqual(notify.permissions, { contents: "read", actions: "read", discussions: "write" });
+    assert.equal(notify.concurrency["cancel-in-progress"], false);
+    assert.ok(notify.concurrency.group.includes("needs.verify.outputs.discussion"));
+    const intent = notify.steps.findIndex(step => step.id === "intent");
+    assert.ok(intent > notify.steps.findIndex(step => step.id === "check"));
+    assert.equal(notify.steps[intent].with.overwrite, false);
+    assert.equal(notify.steps.at(-1).env.TYPECHAT_SUPPORT_INTENT_ID, "${{ steps.intent.outputs.artifact-id }}");
 });
 
 test("CI covers helper changes and compiles the agent workflows with the pinned runtime", () => {
