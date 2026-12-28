@@ -474,6 +474,108 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /kind: "dog"/);
         });
 
+        it("requires a tag that Zod needs to select a branch", () => {
+            const Add = z.object({ kind: z.literal("add").prefault("add"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove").default("remove"), id: z.string() });
+            const Action = z.discriminatedUnion("kind", [Add, Remove]);
+            for (const input of [{ amount: 5 }, { id: "x" }]) {
+                assert.ok(!Action.safeParse(input).success);
+                assert.ok(z.union([Add, Remove]).safeParse(input).success);
+            }
+            assert.deepEqual(Action.parse({ kind: "add", amount: 5 }), { kind: "add", amount: 5 });
+            const assignments = `
+                const add: Action = { kind: "add", amount: 5 };
+                const remove: Action = { kind: "remove", id: "x" };
+                // @ts-expect-error no branch is selected without the tag
+                const untaggedAdd: Action = { amount: 5 };
+                // @ts-expect-error no branch is selected without the tag
+                const untaggedRemove: Action = { id: "x" };
+            `;
+            const inline = getZodSchemaAsTypeScript({ Action });
+            assert.match(inline, /kind: "add";\s+amount: number;/);
+            assert.match(inline, /kind: "remove";\s+id: string;/);
+            generatedSchemas.push(inline + assignments);
+
+            // The same objects accept a missing tag on their own and in a regular union.
+            const named = getZodSchemaAsTypeScript({ Add, Remove, Action, Either: z.union([Add, Remove]) });
+            assert.match(named, /type Action = Add & \{ kind: "add"; \} \| Remove & \{ kind: "remove"; \};/);
+            assert.match(named, /type Either = Add \| Remove;/);
+            generatedSchemas.push(`${named}${assignments}
+                const alone: Add = { amount: 5 };
+                const either: Either[] = [{ amount: 5 }, { id: "x" }];
+            `);
+
+            // A missing tag can still select the one branch that accepts it.
+            const Selectable = z.discriminatedUnion("kind", [
+                z.object({ kind: z.literal("add").optional(), amount: z.number() }),
+                z.object({ kind: z.literal("remove"), id: z.string() }),
+            ]);
+            assert.deepEqual(Selectable.parse({ amount: 5 }), { amount: 5 });
+            assert.ok(!Selectable.safeParse({ id: "x" }).success);
+            generatedSchemas.push(`${getZodSchemaAsTypeScript({ Action: Selectable })}
+                const untaggedAdd: Action = { amount: 5 };
+                // @ts-expect-error a missing tag selects the other branch
+                const untaggedRemove: Action = { id: "x" };
+            `);
+
+            // Zod versions differ on a prefault in only one branch, so follow the installed version.
+            const Lone = z.discriminatedUnion("kind", [Add, z.object({ kind: z.literal("remove"), id: z.string() })]);
+            const selectsAdd = Lone.safeParse({ amount: 5 }).success;
+            assert.match(schemaOf("Lone", Lone), selectsAdd ? /kind\?: "add";/ : /kind: "add";/);
+
+            // With a fallback, Zod tries the branches when the tag selects none.
+            const Fallback = z.discriminatedUnion("kind", [Add, Remove], { unionFallback: true });
+            assert.ok(Fallback.safeParse({ amount: 5 }).success);
+            assert.match(getZodSchemaAsTypeScript({ Add, Remove, Fallback }), /type Fallback = Add \| Remove;/);
+        });
+
+        it("requires the tags of a nested discriminated union", () => {
+            const Circle = z.object({ kind: z.literal("shape").prefault("shape"), type: z.literal("circle").prefault("circle"), r: z.number() });
+            const Square = z.object({ kind: z.literal("shape").prefault("shape"), type: z.literal("square").prefault("square"), side: z.number() });
+            const Shape = z.discriminatedUnion("type", [Circle, Square]);
+            const Text = z.object({ kind: z.literal("text").prefault("text"), text: z.string() });
+            const Item = z.discriminatedUnion("kind", [Shape, Text.readonly()]);
+            assert.ok(Shape.safeParse({ type: "circle", r: 1 }).success);
+            assert.ok(Item.safeParse({ kind: "shape", type: "circle", r: 1 }).success);
+            assert.ok(!Item.safeParse({ type: "circle", r: 1 }).success);
+            assert.ok(!Item.safeParse({ kind: "shape", r: 1 }).success);
+            assert.ok(!Item.safeParse({ text: "x" }).success);
+            const inline = getZodSchemaAsTypeScript({ Item });
+            assert.match(inline, /type Item = \{\s+kind: "shape";\s+type: "circle";/);
+            const named = getZodSchemaAsTypeScript({ Circle, Square, Shape, Text, Item });
+            assert.match(named, /type Item = Shape & \{ kind: "shape"; \} \| Readonly<Text & \{ kind: "text"; \}>;/);
+            generatedSchemas.push(`${named}
+                const shape: Shape = { type: "circle", r: 1 };
+            `);
+            for (const out of [inline, named]) {
+                generatedSchemas.push(`${out}
+                    const items: Item[] = [{ kind: "shape", type: "circle", r: 1 }, { kind: "text", text: "x" }];
+                    // @ts-expect-error the outer tag is missing
+                    const noKind: Item = { type: "circle", r: 1 };
+                    // @ts-expect-error the inner tag is missing
+                    const noType: Item = { kind: "shape", r: 1 };
+                    // @ts-expect-error the tag of a readonly branch is missing
+                    const noText: Item = { text: "x" };
+                `);
+            }
+        });
+
+        it("requires a nested tag that has no literal values of its own", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Square = z.object({ kind: z.string().optional(), type: z.literal("square"), side: z.number() });
+            const Text = z.object({ kind: z.literal("text"), text: z.string() });
+            const Item = z.discriminatedUnion("kind", [z.discriminatedUnion("type", [Circle, Square]), Text]);
+            assert.ok(Item.safeParse({ kind: "shape", type: "square", side: 1 }).success);
+            assert.ok(!Item.safeParse({ type: "square", side: 1 }).success);
+            const out = getZodSchemaAsTypeScript({ Square, Item });
+            assert.match(out, /Square & \{ kind: "shape"; \}/);
+            generatedSchemas.push(`${out}
+                const square: Item = { kind: "shape", type: "square", side: 1 };
+                // @ts-expect-error the outer tag is missing
+                const noKind: Item = { type: "square", side: 1 };
+            `);
+        });
+
     });
 
     // -----------------------------------------------------------------------
@@ -533,6 +635,39 @@ describe("getZodSchemaAsTypeScript", () => {
         it("parenthesizes a multi-value literal optional element", () => {
             const out = schemaOf("T", z.tuple([z.string(), z.literal(["a", "b"]).optional()]));
             assert.match(out, /\[string, \("a" \| "b"\)\?\]/);
+        });
+
+        it("lets the input leave out trailing slots that Zod fills in", () => {
+            const Settings = z.object({
+                range: z.tuple([z.number().optional(), z.number().prefault(10)]).prefault([0, 10]),
+                size: z.tuple([z.number(), z.number().default(2).readonly(), z.string().prefault("3").transform(Number)]).optional(),
+            });
+            assert.deepEqual(Settings.parse({ range: [5], size: [1] }), { range: [5, 10], size: [1, 2, 3] });
+            assert.ok(!Settings.safeParse({ size: [] }).success);
+            const out = getZodSchemaAsTypeScript({ Settings });
+            assert.match(out, /range\?: \[number\?, number\?\];/);
+            generatedSchemas.push(`${out}
+                const short: Settings = { range: [5], size: [1] };
+                const full: Settings = { range: [5, 6], size: [1, 2, "3"] };
+                // @ts-expect-error the first slot has no default
+                const empty: Settings = { size: [] };
+            `);
+        });
+
+        it("requires a slot before a required slot", () => {
+            const Row = z.tuple([z.number().optional(), z.number().prefault(1), z.string(), z.number().prefault(2)]).rest(z.boolean());
+            assert.deepEqual(Row.parse([5, 6, "a"]), [5, 6, "a", 2]);
+            assert.ok(!Row.safeParse([5]).success);
+            assert.ok(!Row.safeParse(["a"]).success);
+            const out = getZodSchemaAsTypeScript({ Row });
+            assert.match(out, /type Row = \[number \| undefined, number, string, number\?, \.\.\.boolean\[\]\];/);
+            generatedSchemas.push(`${out}
+                const rows: Row[] = [[5, 6, "a"], [5, 6, "a", 7, true]];
+                // @ts-expect-error the string slot is missing
+                const short: Row = [5];
+                // @ts-expect-error a slot with a prefault cannot be skipped
+                const skipped: Row = ["a"];
+            `);
         });
 
     });

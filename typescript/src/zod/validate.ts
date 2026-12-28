@@ -56,6 +56,12 @@ function getTypeIdentity(type: z.core.$ZodType): object {
     return type;
 }
 
+type UnionDef = z.core.$ZodUnionDef | z.core.$ZodDiscriminatedUnionDef;
+
+// The tags that the enclosing discriminated unions need in the input, with the values that lead to this branch.
+type RequiredTags = ReadonlyMap<string, readonly z.core.util.Primitive[]>;
+const noRequiredTags: RequiredTags = new Map();
+
 function isKeyLiteral(value: z.core.util.Literal): value is string | number {
     return typeof value === "string" || typeof value === "number";
 }
@@ -150,6 +156,14 @@ function isValidPropertyName(name: string): boolean {
     return /^[a-zA-Z_$][0-9a-zA-Z_$]*$/.test(name);
 }
 
+function getPropertyName(name: string): string {
+    return isValidPropertyName(name) ? name : JSON.stringify(name);
+}
+
+function getLiteralText(values: Iterable<z.core.util.Primitive>): string {
+    return Array.from(values, v => v === undefined ? "undefined" : typeof v === "bigint" ? `${v}n` : JSON.stringify(v)).join(" | ");
+}
+
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
 function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     switch (getTypeKind(type)) {
@@ -162,6 +176,50 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
         case "pipe":
             return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
     }
+}
+
+// Zod looks up the tag of a discriminated union in a table, where a missing tag is `undefined`. Which wrappers claim
+// that entry differs between Zod versions, so read the values Zod reports. Unless exactly one branch claims it, a
+// missing tag selects nothing, and only `unionFallback` makes Zod try the branches in turn.
+function getTagRequirement(def: UnionDef): (option: z.core.$ZodType) => boolean {
+    if (!("discriminator" in def)) return () => false;
+    const claims = def.options.filter(option => option._zod.propValues?.[def.discriminator]?.has(undefined));
+    return claims.length === 1 ? option => option !== claims[0] : () => !def.unionFallback;
+}
+
+// Whether the text emitted for a branch of a discriminated union lets the input leave out the given tag.
+function canOmitTag(type: z.core.$ZodType, tag: string): boolean {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "object":
+            return tag in def.shape && !!getOptionalInput(def.shape[tag] as z.ZodType);
+        case "readonly":
+            return canOmitTag(def.innerType, tag);
+        case "pipe":
+            return canOmitTag(def.in, tag);
+        case "union": {
+            const needsTag = getTagRequirement(def);
+            return def.options.some(option => canOmitTag(option, tag) &&
+                !("discriminator" in def && def.discriminator === tag && needsTag(option)));
+        }
+    }
+    return false;
+}
+
+// Zod reports no values for a tag like z.string(). A branch of a nested union can have one, and then only the values
+// that lead to the nested union apply.
+function getBranchTags(option: z.core.$ZodType, requiredTags: RequiredTags, ownTag?: string): RequiredTags {
+    const tags = ownTag === undefined ? requiredTags : new Map(requiredTags).set(ownTag, []);
+    return new Map(Array.from(tags, ([tag, inherited]) => {
+        const values = Array.from(option._zod.propValues?.[tag] ?? []).filter(value => value !== undefined);
+        return [tag, values.length ? values : inherited];
+    }));
+}
+
+function getRequiredInput(type: z.ZodType): z.ZodType {
+    const optionalInput = getOptionalInput(type);
+    if (!optionalInput) return type;
+    return getRequiredInput((optionalInput._zod.def as z.core.$ZodOptionalDef | z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
 }
 
 // Every line terminator TypeScript recognizes, so no part of a description escapes its `//` comment
@@ -243,11 +301,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         startOfLine = true;
     }
 
-    function appendType(type: z.ZodType, minPrecedence = 0) {
+    function appendType(type: z.ZodType, minPrecedence = 0, requiredTags = noRequiredTags) {
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
             append(name);
+            // The declaration can also be used outside the union, so require the tag only here.
+            const tags = Array.from(requiredTags).filter(([tag]) => canOmitTag(type, tag));
+            if (tags.length) {
+                append(` & { ${tags.map(([tag, values]) => `${getPropertyName(tag)}: ${getLiteralText(values) || "never"};`).join(" ")} }`);
+            }
             return;
         }
         if (expandingTypes.has(identity)) {
@@ -257,7 +320,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         try {
             const parenthesize = getTypePrecedence(type) < minPrecedence;
             if (parenthesize) append("(");
-            appendTypeDefinition(type);
+            appendTypeDefinition(type, requiredTags);
             if (parenthesize) append(")");
         }
         finally {
@@ -265,7 +328,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
     }
 
-    function appendTypeDefinition(type: z.ZodType) {
+    function appendTypeDefinition(type: z.ZodType, requiredTags = noRequiredTags) {
         switch (getTypeKind(type)) {
             case "string":
                 return append("string");
@@ -289,10 +352,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "map":
                 return appendMapType(type);
             case "object":
-                return appendObjectType(type);
+                return appendObjectType(type, requiredTags);
             case "union": { // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3); both have an `options` array
-                const unionDef = type._zod.def as z.core.$ZodDiscriminatedUnionDef | z.core.$ZodUnionDef;
-                return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union);
+                const unionDef = type._zod.def as UnionDef;
+                const needsTag = getTagRequirement(unionDef);
+                return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union,
+                    option => getBranchTags(option, requiredTags, "discriminator" in unionDef && needsTag(option) ? unionDef.discriminator : undefined));
             }
             case "intersection": {
                 const intersectionDef = type._zod.def as z.core.$ZodIntersectionDef;
@@ -302,10 +367,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendTupleType(type);
             case "record":
                 return appendRecordType(type);
-            case "literal": {
-                const litValues = (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values;
-                return append(litValues.map(v => v === undefined ? "undefined" : typeof v === "bigint" ? `${v}n` : JSON.stringify(v)).join(" | "));
-            }
+            case "literal":
+                return append(getLiteralText((type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values));
             case "enum":
                 // A numeric TypeScript enum's entries also hold reverse mappings, and `options` still includes them before
                 // Zod 4.6. `_zod.values` leaves them out, but Zod 4.4 clears it on the key schema of a partial record.
@@ -315,9 +378,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "nullable":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
             case "readonly":
-                return appendReadonlyType(type);
+                return appendReadonlyType(type, requiredTags);
             case "pipe":
-                return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+                return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, 0, requiredTags);
             case "default":
             case "prefault":
                 return appendType((type._zod.def as z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
@@ -345,12 +408,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(">");
     }
 
-    function appendObjectType(objectType: z.ZodType) {
+    function appendObjectType(objectType: z.ZodType, requiredTags = noRequiredTags) {
         append("{");
         appendNewLine();
         indent++;
         for (let [name, type] of Object.entries((objectType._zod.def as z.core.$ZodObjectDef).shape) as [string, z.ZodType][]) {
-            const propertyName = isValidPropertyName(name) ? name : JSON.stringify(name);
+            const propertyName = getPropertyName(name);
             const optionalInput = getOptionalInput(type);
             let inlineComment: string | undefined;
             if (optionalInput) {
@@ -362,9 +425,14 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     }
                 }
                 append(propertyName);
-                append("?");
-                if (getTypeKind(type) === "optional") {
-                    type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
+                if (requiredTags.has(name)) {
+                    type = getRequiredInput(type);
+                }
+                else {
+                    append("?");
+                    if (getTypeKind(type) === "optional") {
+                        type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
+                    }
                 }
             } else {
                 const lines = type.description?.split(lineTerminator);
@@ -390,11 +458,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("}");
     }
 
-    function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence) {
+    function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence, getRequiredTags?: (type: z.ZodType) => RequiredTags) {
         let first = true;
         for (const type of types) {
             if (!first) append(minPrecedence === TypePrecedence.Intersection ? " & " : " | ");
-            appendType(type, minPrecedence);
+            appendType(type, minPrecedence, getRequiredTags?.(type));
             first = false;
         }
     }
@@ -403,10 +471,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("[");
         let first = true;
         const tupleDef = tupleType._zod.def as z.core.$ZodTupleDef;
-        for (let type of tupleDef.items as z.ZodType[]) {
+        const items = tupleDef.items as z.ZodType[];
+        // An input can only leave out slots at the end, so a slot before a required one is required too.
+        let omittable = items.length;
+        while (omittable > 0 && getOptionalInput(items[omittable - 1])) omittable--;
+        for (let [index, type] of items.entries()) {
             if (!first) append(", ");
-            if (getTypeKind(type) === "optional") {
-                appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, TypePrecedence.Object);
+            if (index >= omittable) {
+                if (getTypeKind(type) === "optional") {
+                    type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
+                }
+                appendType(type, TypePrecedence.Object);
                 append("?");
             }
             else {
@@ -643,9 +718,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (key.mayBeEmpty) append(")");
     }
 
-    function appendReadonlyType(readonlyType: z.ZodType) {
+    function appendReadonlyType(readonlyType: z.ZodType, requiredTags: RequiredTags) {
         append("Readonly<");
-        appendType((readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
+        appendType((readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, 0, requiredTags);
         append(">");
     }
 }

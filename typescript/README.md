@@ -135,8 +135,10 @@ The generated TypeScript schema describes the JSON input, before Zod applies
 defaults and transforms. For example, `count: z.number().default(1)` becomes
 `count?: number`, and so does `z.number().prefault(1)`. An optional input remains
 omittable through `.readonly()` and `.transform()`, while a required input stays
-required. Generating the schema does not run default factories or transforms;
-validation still uses Zod's output.
+required. Two inputs stay required even when they are optional or have a default:
+a tuple slot before a required slot, and the tag of a discriminated union when
+Zod cannot select a branch without it. Generating the schema does not run default
+factories or transforms; validation still uses Zod's output.
 
 ### Running the tests
 
