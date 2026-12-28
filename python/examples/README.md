@@ -95,10 +95,6 @@ To use an Azure OpenAI endpoint, include the following environment variables:
 | `AZURE_OPENAI_ENDPOINT` | The full URL of the Azure OpenAI REST API (e.g. `https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_NAME/chat/completions?api-version=2023-05-15`) |
 | `AZURE_OPENAI_API_KEY` | Your Azure OpenAI API key |
 
-For Azure, remove `OPENAI_API_KEY` from `.env` and unset it in your shell.
-Even an empty `OPENAI_API_KEY=` can select OpenAI in versions that check for
-the key's presence.
-
 ## Step 3: Run the examples
 
 Examples can be found in the `examples` directory.

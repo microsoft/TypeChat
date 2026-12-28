@@ -219,8 +219,7 @@ To learn more about TypeChat, visit the [documentation](https://microsoft.github
 `createLanguageModel` selects a provider using API keys from the supplied environment.
 For keyless authentication, call `createAzureOpenAILanguageModel` or
 `createOpenAILanguageModel` directly with `undefined` for the API key and a
-synchronous or asynchronous `tokenProvider` in the options. An empty key does
-not enable managed identity.
+synchronous or asynchronous `tokenProvider` in the options.
 
 For an already configured OpenAI/AzureOpenAI or compatible client, use
 `createOpenAILanguageModelFromClient`, optionally with `{ useResponsesApi: true }`.

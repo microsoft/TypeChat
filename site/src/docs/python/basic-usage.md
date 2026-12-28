@@ -116,8 +116,7 @@ configure one provider:
 - **Azure OpenAI:** Set `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` to your
   Azure key and full deployment URL.
 
-OpenAI takes precedence. For Azure, omit `OPENAI_API_KEY` entirely. In versions that
-check for the key's presence, even an empty `OPENAI_API_KEY=` line selects OpenAI.
+If both providers are configured, OpenAI takes precedence.
 The [Responses API](#using-the-responses-api) requires an explicit endpoint and model or deployment name.
 
 <h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
@@ -174,8 +173,7 @@ acquisition. Do not offload providers that create loop-bound futures or otherwis
 require the running event loop: pass those directly and return their awaitable.
 TypeChat does not automatically move synchronous providers to a worker thread.
 
-Neither an empty key nor `AZURE_OPENAI_API_KEY=identity` activates a token provider.
-The latter passes the literal string `identity` as the API key.
+`AZURE_OPENAI_API_KEY=identity` passes the literal string `identity` as the API key.
 
 <h4 id="reusing-an-already-configured-client">Reusing an already configured client</h4>
 

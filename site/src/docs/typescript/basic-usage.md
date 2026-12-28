@@ -179,8 +179,7 @@ const model = createOpenAILanguageModel(undefined, deployment, responsesEndpoint
 
 The HTTP factories retain their proxy, timeout, response-size, and retry controls.
 The HTTP request timeout does not bound credential acquisition inside your provider.
-Neither an empty key nor `AZURE_OPENAI_API_KEY=identity` activates a token provider.
-The latter passes the literal string `identity` as the API key.
+`AZURE_OPENAI_API_KEY=identity` passes the literal string `identity` as the API key.
 
 <h4 id="reusing-a-configured-client">Reusing a configured client</h4>
 
