@@ -546,6 +546,41 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("preserves empty numeric input keys through readonly and default wrappers", () => {
+            const key = z.coerce.number();
+            const ReadonlyKey = z.record(key.readonly(), z.number());
+            const DefaultKey = z.record(key.default(() => { throw new Error("unexpected default"); }), z.number());
+            const Nested = z.record(key.default(0).readonly(), z.number());
+            const Plain = z.record(z.number().readonly(), z.number());
+            const Positive = z.record(key.positive().default(1), z.number());
+            for (const schema of [ReadonlyKey, DefaultKey, Nested]) {
+                for (const name of ["", "2", "01", "1e2"]) {
+                    assert.deepEqual(schema.parse({ [name]: 7 }), { [Number(name)]: 7 });
+                }
+                assert.ok(schema.safeParse({}).success);
+                assert.ok(!schema.safeParse({ nope: 7 }).success);
+                assert.ok(!schema.safeParse({ "": "seven" }).success);
+            }
+            assert.ok(!Plain.safeParse({ "": 7 }).success);
+            assert.ok(!Positive.safeParse({ "": 7 }).success);
+            generatedSchemas.push(getZodSchemaAsTypeScript({ ReadonlyKey, DefaultKey, Nested, Plain, Positive }) + `
+                const readonlyKeys: ReadonlyKey = { "": 7, "2": 7, "01": 7, "1e2": 7 };
+                const defaultKeys: DefaultKey = readonlyKeys;
+                const nested: Nested = { "": 7 };
+                const none: ReadonlyKey & DefaultKey = {};
+                const numeric: number = defaultKeys[2];
+                const empty: DefaultKey = { "": 7 };
+                // @ts-expect-error Reject nonnumeric names.
+                const invalid: ReadonlyKey | DefaultKey = { nope: 7 };
+                // @ts-expect-error The empty key still requires a number.
+                const wrong: ReadonlyKey | DefaultKey = { "": "seven" };
+                // @ts-expect-error Plain numbers do not coerce empty strings.
+                const plain: Plain = { "": 7 };
+                // @ts-expect-error Zero is not positive.
+                const positive: Positive = { "": 7 };
+            `);
+        });
+
         it("prints nested coerced record values once and avoids helper-name collisions", () => {
             const Nested = z.array(z.record(z.coerce.number(), z.record(z.coerce.number(), z.object({
                 uniqueLeaf: z.number(),
