@@ -140,7 +140,8 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
         case "pipe":
             return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
         case "default":
-            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
+        case "prefault":
+            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
     }
     return TypePrecedence.Object;
 }
@@ -154,6 +155,7 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     switch (getTypeKind(type)) {
         case "optional":
         case "default":
+        case "prefault":
             return type;
         case "readonly":
             return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
@@ -317,7 +319,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "pipe":
                 return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
             case "default":
-                return appendType((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
+            case "prefault":
+                return appendType((type._zod.def as z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
         }
         append("any");
     }

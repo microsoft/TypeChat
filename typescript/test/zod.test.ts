@@ -343,6 +343,37 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("describes a prefaulted input the same way as a defaulted input", () => {
+            let calls = 0;
+            const Label = z.object({ text: z.string() });
+            const Size = z.enum(["small", "large"]);
+            const Order = z.object({
+                id: z.string(),
+                count: z.number().prefault(() => { calls++; return 1; }).describe("Items to send"),
+                label: Label.prefault({ text: "none" }).readonly(),
+                note: z.string().prefault(" none ").transform(value => { calls++; return value.trim(); }),
+                sizes: z.array(Size.prefault("small")),
+            });
+            const out = getZodSchemaAsTypeScript({ Label, Order });
+            assert.equal(calls, 0, "schema emission must not evaluate prefaults or transforms");
+            assert.match(out, /\/\/ Items to send\s+count\?: number;/);
+            assert.match(out, /label\?: Readonly<Label>;/);
+            assert.match(out, /note\?: string;/);
+            assert.match(out, /sizes: \("small" \| "large"\)\[\];/);
+            const input = { id: "example", sizes: ["large"] };
+            assert.deepEqual(Order.parse(input), { ...input, count: 1, label: { text: "none" }, note: "none" });
+            assert.ok(!Order.safeParse({ ...input, count: true }).success);
+            assert.ok(!Order.safeParse({ ...input, sizes: ["medium"] }).success);
+            generatedSchemas.push(`${out}
+                const minimal: Order = { id: "example", sizes: ["large"] };
+                const full: Order = { ...minimal, count: 2, label: { text: "yes" }, note: "ok" };
+                // @ts-expect-error prefaulted inputs still have a type
+                const invalid: Order = { ...minimal, count: true };
+                // @ts-expect-error array elements keep the prefaulted input type
+                const invalidSize: Order = { ...minimal, sizes: ["medium"] };
+            `);
+        });
+
         it("keeps named references and defaulted input precedence without evaluating the output side", () => {
             const Choice = z.union([z.string(), z.number()]).default("fallback");
             const Fields = z.object({

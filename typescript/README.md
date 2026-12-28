@@ -133,9 +133,10 @@ temperature with a different value. See the
 
 The generated TypeScript schema describes the JSON input, before Zod applies
 defaults and transforms. For example, `count: z.number().default(1)` becomes
-`count?: number`. An optional input remains omittable through `.readonly()` and
-`.transform()`, while a required input stays required. Generating the schema
-does not run default factories or transforms; validation still uses Zod's output.
+`count?: number`, and so does `z.number().prefault(1)`. An optional input remains
+omittable through `.readonly()` and `.transform()`, while a required input stays
+required. Generating the schema does not run default factories or transforms;
+validation still uses Zod's output.
 
 ### Running the tests
 
