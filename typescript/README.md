@@ -162,8 +162,9 @@ unless `TYPECHAT_LIVE_TESTS` is exactly `1`, even when credentials are available
 Live requests may incur provider charges; do not enable them in ordinary CI.
 
 Configure either `OPENAI_API_KEY` and `OPENAI_MODEL`, or `AZURE_OPENAI_API_KEY`
-and `AZURE_OPENAI_ENDPOINT`. OpenAI configuration takes precedence if both keys
-are set. `OPENAI_ENDPOINT` is optional and supports OpenAI-compatible servers;
+and `AZURE_OPENAI_ENDPOINT`. Empty or whitespace-only provider settings count as
+unset. OpenAI takes precedence if both keys are set.
+`OPENAI_ENDPOINT` is optional and supports OpenAI-compatible servers;
 an endpoint whose path ends in `/responses` selects the Responses API.
 Tests read the process environment directly and do not load `.env` files.
 

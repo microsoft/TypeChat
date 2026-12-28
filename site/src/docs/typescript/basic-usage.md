@@ -88,8 +88,12 @@ export function createLanguageModel(
 ): TypeChatLanguageModel
 ```
 
-With `createLanguageModel`, you can populate your environment variables and pass them in.
-Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get a model of the appropriate type.
+`createLanguageModel(process.env)` treats empty or whitespace-only provider settings as unset.
+It passes nonblank values through without trimming them.
+
+- If `OPENAI_API_KEY` is set, it takes precedence. `OPENAI_MODEL` is required, and
+  `OPENAI_ENDPOINT` defaults to the OpenAI Chat Completions URL.
+- Otherwise, `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` are required.
 
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
