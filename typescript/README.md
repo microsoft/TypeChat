@@ -214,14 +214,19 @@ To learn more about TypeChat, visit the [documentation](https://microsoft.github
 
 ## Reusing model authentication
 
-The HTTP model factories accept a synchronous or asynchronous `tokenProvider` option
-with `undefined` for the API key. Existing string-key and environment-based calls are
-unchanged. For an already configured OpenAI/AzureOpenAI or compatible client, use
+`createLanguageModel` checks `OPENAI_API_KEY` first. If it is missing, empty,
+or contains only whitespace, TypeChat uses Azure OpenAI when configured.
+
+For keyless authentication, call `createAzureOpenAILanguageModel` or
+`createOpenAILanguageModel` directly with `undefined` for the API key and a
+synchronous or asynchronous `tokenProvider` in the options.
+
+For an already configured OpenAI/AzureOpenAI or compatible client, use
 `createOpenAILanguageModelFromClient`, optionally with `{ useResponsesApi: true }`.
 
 These paths add no SDK dependency to TypeChat. See the
-[token-provider example](../site/src/docs/typescript/basic-usage.md#using-a-bearer-token-provider)
-and [configured-client example](../site/src/docs/typescript/basic-usage.md#reusing-a-configured-client)
+[token-provider example](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#using-a-bearer-token-provider)
+and [configured-client example](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#reusing-a-configured-client)
 for multimodal prompts, network-control ownership, and error behavior.
 
 ## Accessing failed output

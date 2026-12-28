@@ -75,14 +75,15 @@ and [health-data](https://github.com/microsoft/TypeChat/blob/main/python/example
 
 ## Reusing model authentication
 
-For keyless Azure OpenAI requests, pass a synchronous or asynchronous bearer-token
-provider to `create_azure_openai_language_model` with `api_key=None`. If your app
-already has a configured asynchronous OpenAI or Azure OpenAI client, use
-`create_openai_language_model_from_client` instead.
+`create_language_model` checks `OPENAI_API_KEY` before `AZURE_OPENAI_API_KEY`.
 
-Both paths reuse authentication supplied by your application without adding SDK
-dependencies to TypeChat or requiring TypeChat-specific environment-variable names.
-Existing API-key and environment-based calls are unchanged. See the
+For keyless Azure OpenAI requests, call `create_azure_openai_language_model`
+directly with `api_key=None` and a synchronous or asynchronous `token_provider`.
+If your app already has a configured asynchronous OpenAI or Azure OpenAI client,
+use `create_openai_language_model_from_client` instead.
+
+Both paths reuse your application's authentication without adding SDK
+dependencies to TypeChat or requiring new environment variables. See the
 [token-provider example](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#using-a-bearer-token-provider)
 and [configured-client example](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#reusing-an-already-configured-client)
 for ownership, retry, and error behavior.

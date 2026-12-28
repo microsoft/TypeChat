@@ -107,24 +107,37 @@ def create_language_model(
 ) -> TypeChatLanguageModel: ...
 ```
 
-With `create_language_model`, you can populate your environment variables and
-pass them in.
-Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get
-a model of the appropriate type.
+`create_language_model` uses the API keys in the settings you pass it. For Chat Completions,
+configure one provider:
+
+- **OpenAI:** Set `OPENAI_API_KEY` and `OPENAI_MODEL`. The `model` keyword argument
+  overrides `OPENAI_MODEL`. If `OPENAI_ENDPOINT` is missing or empty,
+  requests go to `https://api.openai.com/v1/chat/completions`.
+- **Azure OpenAI:** Set `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` to your
+  Azure key and full deployment URL.
+
+If both providers are configured, OpenAI takes precedence.
+The [Responses API](#using-the-responses-api) requires an explicit endpoint and model or deployment name.
 
 <h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
 
-For keyless Azure OpenAI authentication, pass `api_key=None` and an existing
-token provider directly. `TokenProvider` is a callable returning either a token
-string or an awaitable token string, so both synchronous and asynchronous
-providers work:
+For keyless Azure OpenAI access, call `create_azure_openai_language_model` directly.
+You can read the endpoint from the environment, but pass your application's
+`token_provider` in code and use `api_key=None`. The provider can return a token
+string or an awaitable that resolves to one:
 
 ```py
+import os
+
 from typechat import create_azure_openai_language_model
+
+endpoint = os.environ.get("AZURE_OPENAI_ENDPOINT")
+if not endpoint:
+    raise ValueError("Missing environment variable AZURE_OPENAI_ENDPOINT.")
 
 model = create_azure_openai_language_model(
     api_key=None,
-    endpoint=chat_completions_endpoint,
+    endpoint=endpoint,
     token_provider=token_provider,
 )
 ```
@@ -160,9 +173,7 @@ acquisition. Do not offload providers that create loop-bound futures or otherwis
 require the running event loop: pass those directly and return their awaitable.
 TypeChat does not automatically move synchronous providers to a worker thread.
 
-Existing API-key calls, positional arguments, environment-variable handling,
-and legacy headers are unchanged. In particular, setting
-`AZURE_OPENAI_API_KEY=identity` does not activate a credential provider.
+`AZURE_OPENAI_API_KEY=identity` passes the literal string `identity` as the API key.
 
 <h4 id="reusing-an-already-configured-client">Reusing an already configured client</h4>
 

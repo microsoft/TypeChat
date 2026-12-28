@@ -114,8 +114,11 @@ interface InternalModelOptions extends LanguageModelOptions {
  * To use the OpenAI Responses API, set `OPENAI_ENDPOINT` to a URL whose path ends with `/responses`
  * (e.g. `https://api.openai.com/v1/responses`); otherwise the Chat Completions API is used.
  *
- * Otherwise, `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` are required.
+ * If `OPENAI_API_KEY` is unset, `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` are required.
  * Missing required settings cause an exception.
+ *
+ * For bearer-token authentication, pass `undefined` for the API key and supply a
+ * `tokenProvider` directly to {@link createOpenAILanguageModel} or {@link createAzureOpenAILanguageModel}.
  * @returns An instance of `TypeChatLanguageModel`.
  */
 export function createLanguageModel(env: Record<string, string | undefined>, options?: Pick<LanguageModelOptions, "temperature">): TypeChatLanguageModel {
