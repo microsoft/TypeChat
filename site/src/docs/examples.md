@@ -67,13 +67,17 @@ npm run build-all
 
 ## Step 3: Configure environment variables
 
-Currently, the examples are running on OpenAI or Azure OpenAI endpoints.
+Choose **one** provider. Copy its section from
+[`.env.example`](https://github.com/microsoft/TypeChat/blob/main/.env.example)
+into `.env` in the repository root and fill in both values. Do not commit `.env`.
+
 To use an OpenAI endpoint, include the following environment variables:
 
 | Variable | Value |
 |----------|-------|
 | `OPENAI_MODEL`| The OpenAI model name (e.g. `gpt-3.5-turbo` or `gpt-4`) |
 | `OPENAI_API_KEY` | Your OpenAI API key |
+| `OPENAI_ENDPOINT` | Optional. If missing or empty, defaults to `https://api.openai.com/v1/chat/completions`. |
 
 To use an Azure OpenAI endpoint, include the following environment variables:
 
@@ -82,17 +86,8 @@ To use an Azure OpenAI endpoint, include the following environment variables:
 | `AZURE_OPENAI_ENDPOINT` | The full URL of the Azure OpenAI REST API (e.g. `https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_NAME/chat/completions?api-version=2023-05-15`) |
 | `AZURE_OPENAI_API_KEY` | Your Azure OpenAI API key |
 
-We recommend setting environment variables by creating a `.env` file in the root directory of the project that looks like the following:
-
-```
-# For OpenAI
-OPENAI_MODEL=...
-OPENAI_API_KEY=...
-
-# For Azure OpenAI
-AZURE_OPENAI_ENDPOINT=...
-AZURE_OPENAI_API_KEY=...
-```
+For Azure, remove any `OPENAI_API_KEY` from your shell as well as `.env`.
+The TypeScript examples select OpenAI whenever that key is nonempty.
 
 The examples also work against any OpenAI-compatible gateway. Set
 `OPENAI_ENDPOINT` to the gateway's Chat Completions URL and use the gateway's API

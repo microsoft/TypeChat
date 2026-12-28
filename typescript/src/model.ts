@@ -106,20 +106,19 @@ interface InternalModelOptions extends LanguageModelOptions {
 }
 
 /**
- * Creates a language model encapsulation of an OpenAI or Azure OpenAI REST API endpoint
- * chosen by environment variables.
+ * Creates an OpenAI or Azure OpenAI language model using API keys from `env`.
  *
- * If an `OPENAI_API_KEY` environment variable exists, the `createOpenAILanguageModel` function
- * is used to create the instance. The `OPENAI_ENDPOINT` and `OPENAI_MODEL` environment variables
- * must also be defined or an exception will be thrown.
- * To use the OpenAI Responses API, set `OPENAI_ENDPOINT` to a URL whose path ends with `/responses`
- * (e.g. `https://api.openai.com/v1/responses`); otherwise the Chat Completions API is used.
+ * A nonempty `OPENAI_API_KEY` selects OpenAI, even when Azure is also configured.
+ * `OPENAI_MODEL` is required. If `OPENAI_ENDPOINT` is missing or empty, it defaults to
+ * `https://api.openai.com/v1/chat/completions`. To use the OpenAI Responses API,
+ * set `OPENAI_ENDPOINT` to a URL whose path ends with `/responses`.
  *
- * If an `AZURE_OPENAI_API_KEY` environment variable exists, the `createAzureOpenAILanguageModel` function
- * is used to create the instance. The `AZURE_OPENAI_ENDPOINT` environment variable must also be defined
- * or an exception will be thrown.
+ * Otherwise, a nonempty `AZURE_OPENAI_API_KEY` selects Azure OpenAI and requires
+ * `AZURE_OPENAI_ENDPOINT`. The factory throws if neither key has a value or a
+ * required setting is missing or empty.
  *
- * If none of these key variables are defined, an exception is thrown.
+ * For bearer-token authentication, pass `undefined` for the API key and supply a
+ * `tokenProvider` directly to {@link createOpenAILanguageModel} or {@link createAzureOpenAILanguageModel}.
  * @returns An instance of `TypeChatLanguageModel`.
  */
 export function createLanguageModel(env: Record<string, string | undefined>, options?: Pick<LanguageModelOptions, "temperature">): TypeChatLanguageModel {
