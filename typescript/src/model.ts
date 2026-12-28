@@ -571,7 +571,7 @@ function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): 
     return defaultMs;
 }
 
-// HTTP-date accepts IMF-fixdate and the two obsolete formats in RFC 9110 §5.6.7.
+// HTTP-date accepts IMF-fixdate and the two obsolete formats in RFC 9110 section 5.6.7.
 function parseHttpDate(value: string): number | undefined {
     const imf = /^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(value);
     const rfc850 = /^(\w+), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(value);
