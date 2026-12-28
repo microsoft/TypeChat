@@ -808,6 +808,24 @@ describe("createLanguageModel environment variable routing", () => {
         assert.equal(capturedRequests[0].url, "https://api.openai.com/v1/chat/completions");
     });
 
+    test("blank OPENAI_MODEL is reported as missing", () => {
+        setupFetch([makeChatCompletionsResponse("OK")]);
+        assert.throws(
+            () => createLanguageModel({ OPENAI_API_KEY: "sk-test", OPENAI_MODEL: "" }),
+            /Missing environment variable: OPENAI_MODEL/
+        );
+        assert.equal(capturedRequests.length, 0);
+    });
+
+    test("blank AZURE_OPENAI_ENDPOINT is reported as missing", () => {
+        setupFetch([makeChatCompletionsResponse("OK")]);
+        assert.throws(
+            () => createLanguageModel({ AZURE_OPENAI_API_KEY: "test", AZURE_OPENAI_ENDPOINT: "" }),
+            /Missing environment variable: AZURE_OPENAI_ENDPOINT/
+        );
+        assert.equal(capturedRequests.length, 0);
+    });
+
     test("OPENAI_ENDPOINT pointing to custom /responses URL uses Responses API", async () => {
         setupFetch([makeResponsesAPIResponse("OK")]);
         const customUrl = "https://proxy.example.com/v1/responses";
