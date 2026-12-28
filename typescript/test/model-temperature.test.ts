@@ -137,7 +137,96 @@ for (const useResponsesApi of [false, true]) {
         assert.deepEqual(delays, [3000]);
     });
 
+    for (const pause of [Infinity, NaN, -1, -Infinity]) {
+        test(`${api}: preserves native timer input ${pause}`, async t => {
+            const delays: number[] = [];
+            let calls = 0;
+            t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms?: number) => {
+                delays.push(ms!);
+                queueMicrotask(callback);
+                return {} as NodeJS.Timeout;
+            }) as typeof setTimeout);
+            t.mock.method(globalThis, "fetch", async () => {
+                if (++calls === 1) throw new Error("temporary failure");
+                return Response.json(reply(useResponsesApi));
+            });
+            const model = createOpenAILanguageModel("key", "model", endpoint);
+            model.retryPauseMs = pause;
+            model.timeoutMs = 0;
+            assert.deepEqual(await model.complete("request"), success("reply"));
+            assert.deepEqual(delays, [pause]);
+        });
+    }
+
+    test(`${api}: splits extremely large finite pauses`, async t => {
+        const delays: number[] = [];
+        const stop = new Error("stop mocked timers");
+        t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms?: number) => {
+            delays.push(ms!);
+            if (delays.length === 2) throw stop;
+            queueMicrotask(callback);
+            return {} as NodeJS.Timeout;
+        }) as typeof setTimeout);
+        t.mock.method(globalThis, "fetch", async () => { throw new Error("temporary failure"); });
+        const model = createOpenAILanguageModel("key", "model", endpoint);
+        model.retryPauseMs = 1e100;
+        model.timeoutMs = 0;
+        await assert.rejects(model.complete("request"), stop);
+        assert.deepEqual(delays, [2_147_483_647, 2_147_483_647]);
+    });
+
+    test(`${api}: long Retry-After waits in safe timer intervals`, async t => {
+        const delays: number[] = [];
+        const callbacks: Array<() => void> = [];
+        let firstTimerScheduled!: () => void;
+        const scheduled = new Promise<void>(resolve => { firstTimerScheduled = resolve; });
+        let calls = 0;
+        let completed = false;
+        const now = Date.parse("Fri, 25 Dec 2026 15:00:00 GMT");
+        t.mock.method(Date, "now", () => now);
+        t.mock.method(globalThis, "setTimeout", ((callback: () => void, ms?: number) => {
+            delays.push(ms ?? 0);
+            callbacks.push(callback);
+            firstTimerScheduled();
+            return {} as NodeJS.Timeout;
+        }) as typeof setTimeout);
+        t.mock.method(globalThis, "fetch", async () => {
+            calls++;
+            return calls === 1
+                ? Response.json({}, {
+                    status: 429,
+                    headers: { "Retry-After": new Date(now + 2_592_000_000).toUTCString() }
+                })
+                : Response.json(reply(useResponsesApi));
+        });
+
+        const model = createOpenAILanguageModel("key", "model", endpoint);
+        model.retryPauseMs = 86_400_000;
+        model.retryMaxAttempts = 30;
+        model.timeoutMs = 0;
+        const result = model.complete("request").then(value => { completed = true; return value; });
+        await scheduled;
+        assert.deepEqual(delays, [2_147_483_647]);
+        assert.equal(calls, 1);
+        assert.equal(completed, false);
+
+        callbacks.shift()!();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        assert.deepEqual(delays, [2_147_483_647, 444_516_353]);
+        assert.ok(delays.every(delay => delay <= 2_147_483_647));
+        assert.equal(delays.reduce((sum, delay) => sum + delay, 0), 2_592_000_000);
+        assert.equal(calls, 1);
+        assert.equal(completed, false);
+
+        callbacks.shift()!();
+        assert.deepEqual(await result, success("reply"));
+        assert.equal(calls, 2);
+    });
+
     for (const [header, expected, maxAttempts = 3] of [
+        ["Mon, 01 Jan 0001 00:00:00 GMT", 1000],
+        ["Mon Jan  1 00:00:00 0001", 1000],
+        ["Mon, 01 Jan 1900 00:00:00 GMT", 0],
         ["Fri, 25 Dec 2026 14:59:59 GMT", 0],
         ["Fri, 25 Dec 2026 15:00:00 GMT", 0],
         ["Fri, 25 Dec 2026 15:00:02 GMT", 2000],

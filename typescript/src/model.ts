@@ -615,6 +615,8 @@ function parseHttpDate(value: string): number | undefined {
         }
     }
 
+    if (year < 1900) return undefined;
+
     if (second === 60) {
         // Positive leap seconds recorded by NIST. Update when a new one is announced.
         // https://www.nist.gov/pml/time-and-frequency-division/time-realization/leap-seconds
@@ -719,8 +721,20 @@ function getErrorMessage(e: unknown): string {
 /**
  * Sleeps for the given number of milliseconds.
  */
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+async function sleep(ms: number): Promise<void> {
+    const maxTimerMs = 2_147_483_647;
+    if (Number.isFinite(ms) && ms > maxTimerMs) {
+        // Integer arithmetic avoids rounding away intervals for very large delays.
+        let remaining = BigInt(Math.floor(ms));
+        const fraction = ms % 1;
+        const maxInterval = BigInt(maxTimerMs);
+        while (remaining > maxInterval || (remaining === maxInterval && fraction > 0)) {
+            await new Promise<void>(resolve => setTimeout(resolve, maxTimerMs));
+            remaining -= maxInterval;
+        }
+        ms = Number(remaining) + fraction;
+    }
+    await new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
 /**
