@@ -106,16 +106,16 @@ interface InternalModelOptions extends LanguageModelOptions {
 }
 
 /**
- * Creates an OpenAI or Azure OpenAI language model using API keys from `env`.
+ * Creates an OpenAI or Azure OpenAI language model from environment variables.
+ * Empty or whitespace-only provider settings are treated as unset. Other values are passed through unchanged.
  *
- * A nonempty `OPENAI_API_KEY` selects OpenAI, even when Azure is also configured.
- * `OPENAI_MODEL` is required. If `OPENAI_ENDPOINT` is missing or empty, it defaults to
- * `https://api.openai.com/v1/chat/completions`. To use the OpenAI Responses API,
- * set `OPENAI_ENDPOINT` to a URL whose path ends with `/responses`.
+ * `OPENAI_API_KEY` takes precedence and requires `OPENAI_MODEL`. `OPENAI_ENDPOINT` defaults
+ * to the OpenAI Chat Completions endpoint.
+ * To use the OpenAI Responses API, set `OPENAI_ENDPOINT` to a URL whose path ends with `/responses`
+ * (e.g. `https://api.openai.com/v1/responses`); otherwise the Chat Completions API is used.
  *
- * Otherwise, a nonempty `AZURE_OPENAI_API_KEY` selects Azure OpenAI and requires
- * `AZURE_OPENAI_ENDPOINT`. The factory throws if neither key has a value or a
- * required setting is missing or empty.
+ * If `OPENAI_API_KEY` is unset, `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` are required.
+ * Missing required settings cause an exception.
  *
  * For bearer-token authentication, pass `undefined` for the API key and supply a
  * `tokenProvider` directly to {@link createOpenAILanguageModel} or {@link createAzureOpenAILanguageModel}.
@@ -124,17 +124,17 @@ interface InternalModelOptions extends LanguageModelOptions {
 export function createLanguageModel(env: Record<string, string | undefined>, options?: Pick<LanguageModelOptions, "temperature">): TypeChatLanguageModel {
     const proxy = proxySettingsFromEnv(env);
     const modelOptions: InternalModelOptions = { ...options, ...(proxy ? { proxy } : {}) };
-    if (env.OPENAI_API_KEY) {
-        const apiKey = env.OPENAI_API_KEY ?? missingEnvironmentVariable("OPENAI_API_KEY");
-        const model = env.OPENAI_MODEL || missingEnvironmentVariable("OPENAI_MODEL");
-        const org = env.OPENAI_ORGANIZATION ?? "";
-        const endPoint = env.OPENAI_ENDPOINT || "https://api.openai.com/v1/chat/completions";
-        return createOpenAILanguageModel(apiKey, model, endPoint, org, modelOptions);
+    const openAIKey = nonBlank(env.OPENAI_API_KEY);
+    if (openAIKey) {
+        const model = nonBlank(env.OPENAI_MODEL) ?? missingEnvironmentVariable("OPENAI_MODEL");
+        const org = nonBlank(env.OPENAI_ORGANIZATION);
+        const endPoint = nonBlank(env.OPENAI_ENDPOINT);
+        return createOpenAILanguageModel(openAIKey, model, endPoint, org, modelOptions);
     }
-    if (env.AZURE_OPENAI_API_KEY) {
-        const apiKey = env.AZURE_OPENAI_API_KEY ?? missingEnvironmentVariable("AZURE_OPENAI_API_KEY");
-        const endPoint = env.AZURE_OPENAI_ENDPOINT || missingEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
-        return createAzureOpenAILanguageModel(apiKey, endPoint, modelOptions);
+    const azureKey = nonBlank(env.AZURE_OPENAI_API_KEY);
+    if (azureKey) {
+        const endPoint = nonBlank(env.AZURE_OPENAI_ENDPOINT) ?? missingEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
+        return createAzureOpenAILanguageModel(azureKey, endPoint, modelOptions);
     }
     missingEnvironmentVariable("OPENAI_API_KEY or AZURE_OPENAI_API_KEY");
 }
@@ -730,6 +730,10 @@ async function resolveProxyDispatcher(proxy: ProxySettings | undefined): Promise
         ...(proxy.noProxy ? { noProxy: proxy.noProxy } : {})
     };
     return new EnvHttpProxyAgent(envOptions) as unknown as RequestInit["dispatcher"];
+}
+
+function nonBlank(value: string | undefined): string | undefined {
+    return value?.trim() ? value : undefined;
 }
 
 /**

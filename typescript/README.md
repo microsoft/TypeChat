@@ -162,12 +162,10 @@ unless `TYPECHAT_LIVE_TESTS` is exactly `1`, even when credentials are available
 Live requests may incur provider charges; do not enable them in ordinary CI.
 
 Configure either `OPENAI_API_KEY` and `OPENAI_MODEL`, or `AZURE_OPENAI_API_KEY`
-and `AZURE_OPENAI_ENDPOINT`. A nonempty OpenAI key takes precedence. If it is
-missing or empty, TypeChat checks for an Azure key. Both settings for the
-selected provider must be nonempty. For OpenAI, leaving `OPENAI_ENDPOINT`
-unset or empty uses the default Chat Completions endpoint. You can supply the
-URL of an OpenAI-compatible server. A URL whose path ends in `/responses`
-selects the Responses API.
+and `AZURE_OPENAI_ENDPOINT`. Empty or whitespace-only provider settings count as
+unset. OpenAI takes precedence if both keys are set.
+`OPENAI_ENDPOINT` is optional and supports OpenAI-compatible servers;
+an endpoint whose path ends in `/responses` selects the Responses API.
 Tests read the process environment directly and do not load `.env` files.
 
 With the desired credentials already configured, enable the live test:
@@ -216,7 +214,9 @@ To learn more about TypeChat, visit the [documentation](https://microsoft.github
 
 ## Reusing model authentication
 
-`createLanguageModel` selects a provider using API keys from the supplied environment.
+`createLanguageModel` checks `OPENAI_API_KEY` first. If it is missing, empty,
+or contains only whitespace, TypeChat uses Azure OpenAI when configured.
+
 For keyless authentication, call `createAzureOpenAILanguageModel` or
 `createOpenAILanguageModel` directly with `undefined` for the API key and a
 synchronous or asynchronous `tokenProvider` in the options.

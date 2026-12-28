@@ -82,8 +82,8 @@ To use an Azure OpenAI endpoint, include the following environment variables:
 | `AZURE_OPENAI_ENDPOINT` | The full URL of the Azure OpenAI REST API (e.g. `https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_NAME/chat/completions?api-version=2023-05-15`) |
 | `AZURE_OPENAI_API_KEY` | Your Azure OpenAI API key |
 
-A nonempty `OPENAI_API_KEY` takes precedence, including one set in your shell.
-If it is missing or empty, TypeChat checks `AZURE_OPENAI_API_KEY`.
+A nonblank `OPENAI_API_KEY` takes precedence, including one set in your shell.
+If it is missing, empty, or whitespace-only, TypeChat checks `AZURE_OPENAI_API_KEY`.
 
 Examples that search for `.env` look in the current working directory and its parent directories. If no file is found, they print a setup message and exit with status `1`, without an assertion stack trace.
 

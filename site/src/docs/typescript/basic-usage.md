@@ -88,17 +88,17 @@ export function createLanguageModel(
 ): TypeChatLanguageModel
 ```
 
-`createLanguageModel(process.env)` checks the API keys in this order:
+`createLanguageModel(process.env)` treats empty or whitespace-only provider settings as unset.
+It passes nonblank values through without trimming them.
 
-1. **OpenAI:** A nonempty `OPENAI_API_KEY` selects OpenAI and requires a nonempty `OPENAI_MODEL`.
-   If `OPENAI_ENDPOINT` is missing or empty, requests go to `https://api.openai.com/v1/chat/completions`.
-   Set it to a URL whose path ends in `/responses` to use the Responses API.
-2. **Azure OpenAI:** If `OPENAI_API_KEY` is missing or empty, set `AZURE_OPENAI_API_KEY`
-   and `AZURE_OPENAI_ENDPOINT` to your Azure key and full deployment URL.
+- **OpenAI:** If `OPENAI_API_KEY` is set, it takes precedence and `OPENAI_MODEL` is required.
+  `OPENAI_ENDPOINT` defaults to `https://api.openai.com/v1/chat/completions`.
+  Set it to a URL whose path ends in `/responses` to use the Responses API.
+- **Azure OpenAI:** If `OPENAI_API_KEY` is missing or blank, TypeChat checks
+  `AZURE_OPENAI_API_KEY` instead. Supply the full deployment URL in `AZURE_OPENAI_ENDPOINT`.
 
-The factory throws before sending a request if neither key has a value or a required
-setting is missing or empty. It does not switch to Azure if an OpenAI key is supplied
-without a model. For keyless authentication, use a [bearer-token provider](#using-a-bearer-token-provider).
+The factory throws before sending a request if neither key is set or a required setting
+is missing. For keyless authentication, use a [bearer-token provider](#using-a-bearer-token-provider).
 
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
