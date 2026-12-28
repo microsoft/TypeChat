@@ -184,11 +184,12 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
 
 // Zod looks up the tag of a discriminated union in a table, where a missing tag is `undefined`. Which wrappers claim
 // that entry differs between Zod versions, so read the values Zod reports. Unless exactly one branch claims it, a
-// missing tag selects nothing, and only `unionFallback` makes Zod try the branches in turn.
+// missing tag selects nothing. With `unionFallback`, Zod tries the branches in turn when the tag selects none, so any
+// tag can be valid.
 function getTagRequirement(def: UnionDef): (option: z.core.$ZodType) => boolean {
-    if (!("discriminator" in def)) return () => false;
+    if (!("discriminator" in def) || def.unionFallback) return () => false;
     const claims = def.options.filter(option => option._zod.propValues?.[def.discriminator]?.has(undefined));
-    return claims.length === 1 ? option => option !== claims[0] : () => !def.unionFallback;
+    return claims.length === 1 ? option => option !== claims[0] : () => true;
 }
 
 // Zod reports no values for a tag that is not declared, or that is a type like z.string().

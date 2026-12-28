@@ -612,6 +612,28 @@ describe("getZodSchemaAsTypeScript", () => {
             }
         });
 
+        it("does not limit the tag of a union with a fallback", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const side = { type: z.literal("square"), side: z.number() };
+            for (const Square of [z.object({ kind: z.string(), ...side }), z.object(side)]) {
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                // Only Text accepts a missing tag, but Zod tries every branch for an unknown one.
+                const Item = z.discriminatedUnion("kind", [Shape, Text], { unionFallback: true });
+                assert.ok(Item.safeParse({ kind: "other", type: "square", side: 1 }).success);
+                assert.ok(Item.safeParse({ text: "x" }).success);
+                const inline = getZodSchemaAsTypeScript({ Item });
+                const named = getZodSchemaAsTypeScript({ Square, Item });
+                assert.match(named, /\| Square \|/);
+                for (const out of [inline, named]) {
+                    generatedSchemas.push(`${out}
+                        const unknownTag = { kind: "other", type: "square" as const, side: 1 };
+                        const items: Item[] = [unknownTag, { kind: "shape", type: "square", side: 1 }, { text: "x" }];
+                    `);
+                }
+            }
+        });
+
         it("keeps the reference to a named tag type", () => {
             const Kind = z.enum(["circle", "square"]);
             const Item = z.discriminatedUnion("kind", [z.object({ kind: Kind }), z.object({ kind: z.literal("text") })]);
