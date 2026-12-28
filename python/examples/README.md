@@ -79,6 +79,11 @@ For more information, see the [GitHub Codespaces Overview](https://docs.github.c
 Choose **one** provider. Copy its section from [`.env.example`](../../.env.example)
 into `.env` in the repository root and fill in both values. Do not commit `.env`.
 
+The non-interactive sentiment example and the Responses demo also read your
+shell environment. Shell variables override matching entries in `.env`.
+To use only the settings in `.env`, run these examples in a shell with no
+provider variables set.
+
 To use an OpenAI endpoint, include the following environment variables:
 
 | Variable | Value |
