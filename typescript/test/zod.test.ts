@@ -576,6 +576,48 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("limits an outer tag that a nested branch leaves open", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text"), text: z.string() });
+            const side = { type: z.literal("square"), side: z.number() };
+            const squares = [
+                z.object(side), // no outer tag at all
+                z.object({ kind: z.string(), ...side }),
+                z.object({ kind: z.string().optional(), ...side }),
+                z.object(side).readonly(),
+            ];
+            for (const Square of squares) {
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                const Item = z.discriminatedUnion("kind", [Shape, Text]);
+                assert.ok(Item.safeParse({ kind: "shape", type: "square", side: 1 }).success);
+                assert.ok(!Item.safeParse({ type: "square", side: 1 }).success);
+                assert.ok(!Item.safeParse({ kind: "other", type: "square", side: 1 }).success);
+                const inline = getZodSchemaAsTypeScript({ Item });
+                assert.match(inline, /kind: "shape";\s+type: "square";/);
+                const named = getZodSchemaAsTypeScript({ Square, Item });
+                assert.match(named, /\| Square & \{ kind: "shape"; \} \|/);
+                const all = getZodSchemaAsTypeScript({ Circle, Square, Shape, Text, Item });
+                assert.match(all, /type Item = Shape & \{ kind: "shape"; \} \| Text;/);
+                for (const out of [inline, named, all]) {
+                    generatedSchemas.push(`${out}
+                        const items: Item[] = [{ kind: "shape", type: "square", side: 1 }, { kind: "shape", type: "circle", r: 1 }];
+                        const untagged = { type: "square" as const, side: 1 };
+                        // @ts-expect-error the outer tag is missing
+                        const noKind: Item = untagged;
+                        const unknownTag = { kind: "other", type: "square" as const, side: 1 };
+                        // @ts-expect-error no outer branch has this tag
+                        const otherKind: Item = unknownTag;
+                    `);
+                }
+            }
+        });
+
+        it("keeps the reference to a named tag type", () => {
+            const Kind = z.enum(["circle", "square"]);
+            const Item = z.discriminatedUnion("kind", [z.object({ kind: Kind }), z.object({ kind: z.literal("text") })]);
+            assert.match(schemasOf({ Kind, Item }), /kind: Kind;/);
+        });
+
     });
 
     // -----------------------------------------------------------------------

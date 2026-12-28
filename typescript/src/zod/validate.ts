@@ -164,6 +164,10 @@ function getLiteralText(values: Iterable<z.core.util.Primitive>): string {
     return Array.from(values, v => v === undefined ? "undefined" : typeof v === "bigint" ? `${v}n` : JSON.stringify(v)).join(" | ");
 }
 
+function getTagText(values: readonly z.core.util.Primitive[]): string {
+    return getLiteralText(values) || "never";
+}
+
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
 function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     switch (getTypeKind(type)) {
@@ -187,27 +191,32 @@ function getTagRequirement(def: UnionDef): (option: z.core.$ZodType) => boolean 
     return claims.length === 1 ? option => option !== claims[0] : () => !def.unionFallback;
 }
 
-// Whether the text emitted for a branch of a discriminated union lets the input leave out the given tag.
-function canOmitTag(type: z.core.$ZodType, tag: string): boolean {
+// Zod reports no values for a tag that is not declared, or that is a type like z.string().
+function reportsTag(type: z.core.$ZodType, tag: string): boolean {
+    return !!type._zod.propValues?.[tag];
+}
+
+// Whether the text emitted for a branch of a discriminated union accepts a missing tag, or a tag with any value.
+function hasOpenTag(type: z.core.$ZodType, tag: string): boolean {
     const def = getTypeDef(type);
     switch (def.type) {
         case "object":
-            return tag in def.shape && !!getOptionalInput(def.shape[tag] as z.ZodType);
+            return !reportsTag(type, tag) || !!getOptionalInput(def.shape[tag] as z.ZodType);
         case "readonly":
-            return canOmitTag(def.innerType, tag);
+            return hasOpenTag(def.innerType, tag);
         case "pipe":
-            return canOmitTag(def.in, tag);
+            return hasOpenTag(def.in, tag);
         case "union": {
             const needsTag = getTagRequirement(def);
-            return def.options.some(option => canOmitTag(option, tag) &&
+            return def.options.some(option => hasOpenTag(option, tag) &&
                 !("discriminator" in def && def.discriminator === tag && needsTag(option)));
         }
     }
     return false;
 }
 
-// Zod reports no values for a tag like z.string(). A branch of a nested union can have one, and then only the values
-// that lead to the nested union apply.
+// A branch of a nested union can have an outer tag without values of its own, and then only the values that lead to
+// the nested union apply.
 function getBranchTags(option: z.core.$ZodType, requiredTags: RequiredTags, ownTag?: string): RequiredTags {
     const tags = ownTag === undefined ? requiredTags : new Map(requiredTags).set(ownTag, []);
     return new Map(Array.from(tags, ([tag, inherited]) => {
@@ -307,9 +316,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (name) {
             append(name);
             // The declaration can also be used outside the union, so require the tag only here.
-            const tags = Array.from(requiredTags).filter(([tag]) => canOmitTag(type, tag));
+            const tags = Array.from(requiredTags).filter(([tag]) => hasOpenTag(type, tag));
             if (tags.length) {
-                append(` & { ${tags.map(([tag, values]) => `${getPropertyName(tag)}: ${getLiteralText(values) || "never"};`).join(" ")} }`);
+                append(` & { ${tags.map(([tag, values]) => `${getPropertyName(tag)}: ${getTagText(values)};`).join(" ")} }`);
             }
             return;
         }
@@ -412,7 +421,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("{");
         appendNewLine();
         indent++;
-        for (let [name, type] of Object.entries((objectType._zod.def as z.core.$ZodObjectDef).shape) as [string, z.ZodType][]) {
+        const shape = (objectType._zod.def as z.core.$ZodObjectDef).shape;
+        for (const [tag, values] of requiredTags) {
+            if (tag in shape) continue;
+            append(`${getPropertyName(tag)}: ${getTagText(values)};`);
+            appendNewLine();
+        }
+        for (let [name, type] of Object.entries(shape) as [string, z.ZodType][]) {
             const propertyName = getPropertyName(name);
             const optionalInput = getOptionalInput(type);
             let inlineComment: string | undefined;
@@ -449,7 +464,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append(propertyName);
             }
             append(": ");
-            appendType(type);
+            const tagValues = requiredTags.get(name);
+            if (tagValues && !reportsTag(objectType, name)) {
+                append(getTagText(tagValues));
+            }
+            else {
+                appendType(type);
+            }
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
             appendNewLine();
