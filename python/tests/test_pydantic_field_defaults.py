@@ -358,7 +358,7 @@ class PlainInitVariable:
 
 
 class UndecoratedFieldOverInitVariable(PlainInitVariable):
-    value: int  # type: ignore
+    value: int
 
 
 class UndecoratedClassVariableOverInitVariable(UndecoratedFieldOverInitVariable):
@@ -370,7 +370,7 @@ class UndecoratedInitVariableOverClassVariable(ClassVariableWithoutValue):
 
 
 class UndecoratedFieldAgain(UndecoratedInitVariableOverClassVariable):
-    value: int  # type: ignore
+    value: int
 
 
 INHERITED: list[tuple[type[Any], str, bool]] = [
