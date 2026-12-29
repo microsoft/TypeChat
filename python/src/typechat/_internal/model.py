@@ -515,14 +515,15 @@ def create_language_model(
     Creates a language model encapsulation of an OpenAI or Azure OpenAI REST API endpoint
     chosen by a dictionary of variables (typically just `os.environ`).
 
-    If an `OPENAI_API_KEY` environment variable exists, an OpenAI model is constructed.
+    If `OPENAI_API_KEY` is set to a nonempty value, an OpenAI model is constructed.
     OPENAI_MODEL is required unless model is supplied explicitly. OPENAI_ENDPOINT defaults to
     the Chat Completions endpoint, but must be supplied in Responses mode.
 
-    If an `AZURE_OPENAI_API_KEY` environment variable exists, an Azure OpenAI model is constructed.
+    Otherwise, if `AZURE_OPENAI_API_KEY` is set to a nonempty value, an Azure OpenAI model is constructed.
     AZURE_OPENAI_ENDPOINT is required. Responses mode also requires an explicit model/deployment name.
 
-    If none of these key variables are defined, an exception is thrown.
+    If neither key variable is set, an exception is thrown. A blank or whitespace-only value, such as
+    `NAME=` in a `.env` file, is treated as unset for every variable. Other values are used as given.
     @returns An instance of `TypeChatLanguageModel`.
 
     Args:
@@ -534,22 +535,27 @@ def create_language_model(
             A finite number is sent with either API; None omits the parameter.
     """
     
-    def required_var(name: str) -> str:
+    def optional_var(name: str) -> str | None:
         val = vals.get(name, None)
+        # Spaces or tabs alone are as unset as an empty or missing value.
+        return None if not val or val.isspace() else val
+
+    def required_var(name: str) -> str:
+        val = optional_var(name)
         if val is None:
             raise ValueError(f"Missing environment variable {name}.")
         return val
 
-    if "OPENAI_API_KEY" in vals:
+    if optional_var("OPENAI_API_KEY") is not None:
         api_key = required_var("OPENAI_API_KEY")
         model_name = model if model is not None else required_var("OPENAI_MODEL")
-        endpoint = vals.get("OPENAI_ENDPOINT", None) or None
-        org = vals.get("OPENAI_ORGANIZATION", None) or vals.get("OPENAI_ORG", None) or ""
+        endpoint = optional_var("OPENAI_ENDPOINT")
+        org = optional_var("OPENAI_ORGANIZATION") or optional_var("OPENAI_ORG") or ""
         return create_openai_language_model(
             api_key, model_name, endpoint, org, use_responses_api=use_responses_api, temperature=temperature,
         )
 
-    elif "AZURE_OPENAI_API_KEY" in vals:
+    elif optional_var("AZURE_OPENAI_API_KEY") is not None:
         api_key=required_var("AZURE_OPENAI_API_KEY")
         endpoint=required_var("AZURE_OPENAI_ENDPOINT")
         return create_azure_openai_language_model(
