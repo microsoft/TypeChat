@@ -51,12 +51,26 @@ function getTypeIdentity(type: z.core.$ZodType): object {
         case "enum":
             return def.entries;
         case "union":
-            return def.options;
+            return getUnionIdentity(def);
     }
     return type;
 }
 
 type UnionDef = z.core.$ZodUnionDef | z.core.$ZodDiscriminatedUnionDef;
+
+const discriminatedUnionIdentities = new WeakMap<UnionDef["options"], Map<string, object>>();
+
+// Clones of a union share its options, but so can a regular union and discriminated unions. Those accept different
+// inputs, so the discriminator and the fallback are part of the identity.
+function getUnionIdentity(def: UnionDef): object {
+    if (!("discriminator" in def)) return def.options;
+    let identities = discriminatedUnionIdentities.get(def.options);
+    if (!identities) discriminatedUnionIdentities.set(def.options, identities = new Map());
+    const key = JSON.stringify([def.discriminator, !!def.unionFallback]);
+    let identity = identities.get(key);
+    if (!identity) identities.set(key, identity = {});
+    return identity;
+}
 
 // The tags that the enclosing discriminated unions need in the input, with the values that lead to this branch.
 type RequiredTags = ReadonlyMap<string, readonly z.core.util.Primitive[]>;

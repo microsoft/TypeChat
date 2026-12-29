@@ -634,6 +634,49 @@ describe("getZodSchemaAsTypeScript", () => {
             }
         });
 
+        it("does not mix up unions that share their options", () => {
+            const Add = z.object({ kind: z.literal("add").default("add"), type: z.literal("a").default("a"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove").default("remove"), type: z.literal("r").default("r"), id: z.string() });
+            const Action = z.discriminatedUnion("kind", [Add, Remove]);
+            const Typed = z.discriminatedUnion("type", Action.options);
+            const Either = z.union(Action.options);
+            const Fallback = z.discriminatedUnion("kind", Action.options, { unionFallback: true });
+            const noKind = { type: "a", amount: 5 };
+            const noType = { kind: "add", amount: 5 };
+            assert.ok(!Action.safeParse(noKind).success && Action.safeParse(noType).success);
+            assert.ok(Typed.safeParse(noKind).success && !Typed.safeParse(noType).success);
+            assert.ok(Either.safeParse({ amount: 5 }).success && Fallback.safeParse({ amount: 5 }).success);
+
+            const Envelope = z.object({
+                action: Action,
+                // Clones and equal unions still use the name.
+                clones: z.tuple([Action.describe("clone"), Action.meta({ id: "clone" }), z.discriminatedUnion("kind", Action.options)]),
+                typed: Typed,
+                either: Either,
+                fallback: Fallback,
+            });
+            const unions = Object.entries({ Action, Typed, Either, Fallback });
+            // The last entry used to give its name to all of them, so put each one last.
+            for (const last of unions) {
+                const out = getZodSchemaAsTypeScript(Object.fromEntries([...unions.filter(entry => entry !== last), last, ["Envelope", Envelope]]));
+                assert.match(out, /action: Action;\s+clones: \[Action, Action, Action\];\s+typed: Typed;\s+either: Either;\s+fallback: Fallback;/);
+            }
+
+            // A union without a name is emitted inline, not as the named union with the same options.
+            for (const [name, union] of unions) {
+                generatedSchemas.push(`${getZodSchemaAsTypeScript({ [name]: union, Envelope })}
+                    const action: Envelope["action"] = { kind: "add", amount: 5 };
+                    // @ts-expect-error the discriminator is missing
+                    const noKind: Envelope["action"] = { type: "a", amount: 5 };
+                    const typed: Envelope["typed"] = { type: "a", amount: 5 };
+                    // @ts-expect-error the discriminator is missing
+                    const noType: Envelope["typed"] = { kind: "add", amount: 5 };
+                    const either: Envelope["either"] = { amount: 5 };
+                    const fallback: Envelope["fallback"] = { amount: 5 };
+                `);
+            }
+        });
+
         it("keeps the reference to a named tag type", () => {
             const Kind = z.enum(["circle", "square"]);
             const Item = z.discriminatedUnion("kind", [z.object({ kind: Kind }), z.object({ kind: z.literal("text") })]);
