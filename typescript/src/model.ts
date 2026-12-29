@@ -550,10 +550,10 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 
 /**
  * Returns the number of milliseconds to wait before the next retry attempt.
- * When the response carries a `Retry-After` header (sent by servers on 429 Too Many Requests
- * and 503 Service Unavailable), its value (seconds or an HTTP-date) is used as the delay, capped at
- * `maxMs` to avoid waiting longer than the configured total retry budget.
- * For all other transient errors the default pause is returned.
+ * A `Retry-After` header (seconds or an HTTP-date) overrides the default pause.
+ * `maxMs` (`retryPauseMs * retryMaxAttempts`) caps each such delay independently,
+ * not the total time spent waiting across retries. Missing or unrecognized values
+ * use the default pause.
  */
 function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): number {
     const retryAfter = response.headers.get("retry-after");
@@ -595,18 +595,19 @@ function parseHttpDate(value: string): number | undefined {
         const currentYear = now.getUTCFullYear();
         year += Math.floor(currentYear / 100) * 100;
         if (year < currentYear - 50) year += 100;
-        const limit = new Date(now);
-        limit.setUTCFullYear(currentYear + 50);
         const candidate = new Date(0);
         candidate.setUTCFullYear(year, month, day);
-        candidate.setUTCHours(hour, minute, Math.min(second, 59), 0);
         // At the lower boundary, the weekday can identify the next century.
         if (year === currentYear - 50 && (candidate.getUTCFullYear() !== year ||
             candidate.getUTCMonth() !== month || candidate.getUTCDate() !== day || candidate.getUTCDay() !== weekday)) {
             year += 100;
             candidate.setUTCFullYear(year, month, day);
         }
-        if (candidate.getTime() + (second === 60 ? 1000 : 0) > limit.getTime()) {
+        // Compare UTC fields in order: adding 50 years to February 29 would roll the cutoff into March.
+        const cutoffComparison = year - (currentYear + 50) ||
+            month - now.getUTCMonth() || day - now.getUTCDate() ||
+            hour - now.getUTCHours() || minute - now.getUTCMinutes() || second - now.getUTCSeconds();
+        if (cutoffComparison > 0) {
             year -= 100;
         } else if (year === currentYear + 50 && (candidate.getUTCFullYear() !== year ||
             candidate.getUTCMonth() !== month || candidate.getUTCDate() !== day || candidate.getUTCDay() !== weekday)) {
