@@ -424,10 +424,13 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
 
 function completionResult(json: unknown, responsesApi: boolean, metadata: TypeChatResponseMetadata): Result<string> {
     let content: unknown;
+    let malformedOutputText = false;
     if (responsesApi) {
         // A completed reply can split its text across several output_text parts or
         // messages; keep every fragment, as the incomplete-output path already does.
-        content = responsesOutputText(record(json)?.output);
+        const outputText = responsesOutputText(record(json)?.output);
+        content = outputText.text;
+        malformedOutputText = outputText.malformed;
     } else {
         const choices = record(json)?.choices;
         const choice = record(Array.isArray(choices) ? choices[0] : undefined);
@@ -446,26 +449,45 @@ function completionResult(json: unknown, responsesApi: boolean, metadata: TypeCh
         if ((status != null && status !== "completed") || details != null) {
             const detailsReason = record(details)?.reason;
             const reason = typeof detailsReason === "string" ? detailsReason : typeof status === "string" ? status : "unknown";
-            const partialText = responsesOutputText(record(json)?.output);
+            // Best-effort diagnostics for an incomplete reply: keep the valid
+            // fragments even if another output_text part is malformed.
+            const partialText = responsesOutputText(record(json)?.output).text;
             return error(`REST API response was not completed: ${reason}`,
                 partialText !== undefined ? { responseText: partialText } : undefined);
+        }
+        // A completed reply with a malformed output_text part (missing or
+        // non-string text) must not silently drop that part and succeed on
+        // the remaining fragments.
+        if (malformedOutputText) {
+            return error(`REST API unexpected response format: ${JSON.stringify(json)}`);
         }
     }
     return typeof content === "string" ? success(content) : error(`REST API unexpected response format: ${JSON.stringify(json)}`);
 }
 
-/** Joins every output_text fragment of every output message, in order, or returns undefined if there is none. */
-function responsesOutputText(output: unknown): string | undefined {
+/**
+ * Joins every valid output_text fragment of every output message, in order.
+ * `text` is undefined if there is no valid fragment; `malformed` reports
+ * whether any output_text part had missing or non-string text.
+ */
+function responsesOutputText(output: unknown): { text: string | undefined, malformed: boolean } {
     const fragments: string[] = [];
+    let malformed = false;
     for (const item of Array.isArray(output) ? output : []) {
         const message = record(item);
         if (message?.type !== "message" || !Array.isArray(message.content)) continue;
         for (const part of message.content) {
             const value = record(part);
-            if (value?.type === "output_text" && typeof value.text === "string") fragments.push(value.text);
+            if (value?.type !== "output_text") continue;
+            if (typeof value.text === "string") {
+                fragments.push(value.text);
+            }
+            else {
+                malformed = true;
+            }
         }
     }
-    return fragments.length ? fragments.join("") : undefined;
+    return { text: fragments.length ? fragments.join("") : undefined, malformed };
 }
 
 function record(value: unknown): Record<string, unknown> | undefined {
