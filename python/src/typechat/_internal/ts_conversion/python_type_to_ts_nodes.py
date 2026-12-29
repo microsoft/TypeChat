@@ -326,8 +326,6 @@ def _can_refer_to_aliases(type_hint: object, type_parameter_names: set[str]) -> 
 
 
 def _mentions_self(type_hint: object) -> bool:
-    if isinstance(type_hint, InitVar):
-        return _mentions_self(cast(Any, type_hint).type)
     return type_hint is Self or any(_mentions_self(argument) for argument in get_args(type_hint))
 
 
@@ -1165,8 +1163,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             properties: list[PropertyDeclarationNode | IndexSignatureDeclarationNode] = []
             projected_fields: dict[str, None] = {}
             projected_fields_by_base: list[dict[str, None]] = [{} for _ in raw_but_filtered_bases]
-            # The properties with `Self` that are left to the base interfaces.
-            inherited_self_types: dict[str, tuple[Any, bool]] = {}
+            # The properties that are left to the base interfaces, and whether they are optional.
+            left_to_bases: dict[str, bool] = {}
             if is_typeddict(py_type):
                 required_keys = cast(TypeOfTypedDict, py_type).__required_keys__
                 for attr_name, type_hint in annotated_members.items():
@@ -1177,8 +1175,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         required == (attr_name in cast(TypeOfTypedDict, base).__required_keys__)
                         for base, _ in base_items
                     ):
-                        if _mentions_self(type_hint):
-                            inherited_self_types[attr_name] = (type_hint, not required)
+                        left_to_bases[attr_name] = not required
                         continue
 
                     prop = declare_property(
@@ -1290,11 +1287,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             and attr_name not in projected_fields
                             and (optional or not bases_disagree)
                         ):
-                            if _mentions_self(cast(object, type_hint)):
-                                type_hint = _substitute_type_arguments(
-                                    init_var_type(py_type, attr_name), inherited_type_arguments.get(owner, {})
-                                )
-                                inherited_self_types[attr_name] = (type_hint, optional)
+                            left_to_bases[attr_name] = optional
                             continue
                     if type_hint is InitVar:
                         type_hint = cast(Any, Any)
@@ -1311,14 +1304,21 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
             # `Omit<Base, ...>` ties each `Self` in it to `Base`, so declare those properties again.
             if projected_fields or any(projected_fields_by_base):
-                for attr_name, (type_hint, optional) in inherited_self_types.items():
+                self_types: set[str] = set()
+                for attr_name in [*left_to_bases, *(p.name for p in properties if isinstance(p, PropertyDeclarationNode))]:
+                    type_hint = annotated_members[attr_name]
                     error_count = len(errors)
-                    properties.append(declare_property(
-                        attr_name, type_hint, is_typeddict_attribute=is_typeddict(py_type), optionality_default=optional
-                    ))
-                    del errors[error_count:]  # The base interface reports them.
-                self_types = {prop.name for prop in properties if isinstance(prop, PropertyDeclarationNode)
-                              and _mentions_self(annotated_members[prop.name])}
+                    if isinstance(type_hint, InitVar):
+                        # `Self` can be quoted inside `InitVar[...]`.
+                        type_hint = init_var_type(py_type, attr_name)
+                    if _mentions_self(type_hint):
+                        self_types.add(attr_name)
+                        if attr_name in left_to_bases:
+                            properties.append(declare_property(
+                                attr_name, type_hint, is_typeddict_attribute=is_typeddict(py_type),
+                                optionality_default=left_to_bases[attr_name],
+                            ))
+                    del errors[error_count:]  # They are reported where the property is declared.
                 for projected, (_, base_hints) in zip(projected_fields_by_base, base_type_hints):
                     if projected or projected_fields:
                         projected.update((name, None) for name in annotated_members if name in self_types and name in base_hints)

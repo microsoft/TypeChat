@@ -6,7 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from typing import Annotated, Any, Generic, Literal, NewType, TypeVar, cast
+from typing import Annotated, Any, Generic, Literal, NewType, Optional, TypeVar, cast
 
 import pytest
 from typing_extensions import NotRequired, ReadOnly, Self, TypeAliasType, TypedDict, get_origin
@@ -593,6 +593,45 @@ class SelfInitVariableChild(SelfInitVariable):
     counts: dict[Literal["b"], int]  # type: ignore
 
 
+@dataclass
+class QuotedSelfInitVariable:
+    counts: dict[Literal["a"], int]
+    child: InitVar["Self | None"] = None
+
+
+@dataclass
+class QuotedSelfInitVariableChild(QuotedSelfInitVariable):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+@dataclass
+class PartlyQuotedSelfInitVariable:
+    counts: dict[Literal["a"], int]
+    child: InitVar[Optional["Self"]] = None
+
+
+@dataclass
+class PartlyQuotedSelfInitVariableChild(PartlyQuotedSelfInitVariable):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+@dataclass
+class RedeclaredQuotedSelfInitVariable(QuotedSelfInitVariable):
+    counts: dict[Literal["b"], int]  # type: ignore
+    child: InitVar["Self | None"] = None
+
+
+@dataclass
+class QuotedSelfField:
+    counts: dict[Literal["a"], int]
+    child: "Self | None" = None
+
+
+@dataclass
+class QuotedSelfFieldChild(QuotedSelfField):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
 class SelfTypedDict(TypedDict):
     counts: dict[Literal["a"], int]
     child: NotRequired[Annotated[Self | None, "The next one"]]
@@ -621,6 +660,10 @@ class SelfTwoTypedDicts(SelfTypedDict, SelfOtherTypedDict):  # type: ignore
         (SelfChild, 'extends Omit<SelfBase, "counts" | "child" | "children"> {'),
         (SelfGrandchild, "interface SelfGrandchild extends SelfChild {"),
         (SelfInitVariableChild, 'extends Omit<SelfInitVariable, "counts" | "child"> {'),
+        (QuotedSelfInitVariableChild, 'extends Omit<QuotedSelfInitVariable, "counts" | "child"> {'),
+        (PartlyQuotedSelfInitVariableChild, 'extends Omit<PartlyQuotedSelfInitVariable, "counts" | "child"> {'),
+        (RedeclaredQuotedSelfInitVariable, 'extends Omit<QuotedSelfInitVariable, "child" | "counts"> {'),
+        (QuotedSelfFieldChild, 'extends Omit<QuotedSelfField, "counts" | "child"> {'),
         (SelfTypedDictChild, 'extends Omit<SelfTypedDict, "counts" | "child"> {'),
         (SelfTypedDictGrandchild, "interface SelfTypedDictGrandchild extends SelfTypedDictChild {"),
         (SelfTwoTypedDicts, 'extends Omit<SelfTypedDict, "counts" | "child">, SelfOtherTypedDict {'),
