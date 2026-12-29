@@ -17,6 +17,7 @@ import {
     renderStatusReceipt, parseStatusRunTitle, identifyStatus, checkStatus, publishStatus, findPublicProposal, draftSummary,
 } from "../discussion-draft.mjs";
 import { captureSupport, checkedSupport, prepareSupport, stageTriage as stageSupport } from "../discussion-triage.mjs";
+import { checkNotification, notificationArtifact, publishNotification, readNotification } from "../discussion-notification.mjs";
 
 const SHA = "a".repeat(40);
 const OTHER_SHA = "c".repeat(40);
@@ -2490,7 +2491,8 @@ function supportFixture(t, category = "q-a") {
     }
     const scan = () => writeJson(path.join(temp, "typechat-triage-scan"), "scan.json",
         createCandidateScan(stage(), "success", context.runId, env.GITHUB_RUN_ATTEMPT));
-    return { state, github, context, env, reply, candidate, stage, scan, show: () => checkedSupport(github, context, env) };
+    const report = () => checkedSupport(github, context, env);
+    return { state, github, context, env, reply, candidate, stage, scan, report, show: async () => (await report()).summary };
 }
 
 test("discussion support includes nested follow-ups to a marked answer and links a verified source line", async t => {
@@ -2552,6 +2554,140 @@ test("a scanned reply cannot cite an invented excerpt", async t => {
     candidate.sources[0].excerpt = "Unverified advice";
     scan();
     await assert.rejects(show, /unique line/);
+});
+
+test("support does not request mentions by default or for non-actionable or unscanned results", async t => {
+    for (const status of ["needs_reply", "covered", "waiting_for_user", "no_question"]) {
+        const { github, context, env, candidate, scan, report } = supportFixture(t);
+        env.TYPECHAT_SNAPSHOT = await captureSupport(github, context);
+        if (status !== "needs_reply") {
+            env.TYPECHAT_DISCUSSION_MENTIONS_ENABLED = "true";
+            Object.assign(candidate, { status, reply: [], sources: [] });
+        }
+        scan();
+        assert.equal((await report()).notify, false);
+        env.TYPECHAT_DISCUSSION_MENTIONS_ENABLED = "true";
+        fs.appendFileSync(path.join(env.RUNNER_TEMP, "typechat-discussion-triage", "discussion-triage.json"), " ");
+        await assert.rejects(report, /differs from the threat-scanned artifact/);
+        assert.equal(fs.existsSync(path.join(env.RUNNER_TEMP, "typechat-support-notification")), false);
+    }
+});
+
+async function notificationFixture(t, status = "needs_reply") {
+    const support = supportFixture(t, status === "needs_reply" ? "q-a" : "general");
+    const { state, github, candidate } = support;
+    if (status === "needs_maintainer") Object.assign(candidate, { status, reply: [], sources: [] });
+    support.env.TYPECHAT_SNAPSHOT = await captureSupport(github, support.context);
+    support.env.TYPECHAT_DISCUSSION_MENTIONS_ENABLED = "true";
+    support.scan();
+    assert.equal((await support.report()).notify, true);
+    const run = Object.assign(state.producerRun, {
+        path: ".github/workflows/discussion-triage.lock.yml", display_title: "TypeChat support: #75 / discussion_comment created",
+        head_repository: { id: REPOSITORY.id }, repository: { id: REPOSITORY.id },
+        created_at: NOW.toISOString(), run_started_at: NOW.toISOString(),
+    });
+    const context = {
+        eventName: "workflow_run", runId: 200, ref: "refs/heads/main", sha: SHA,
+        payload: { repository: support.context.payload.repository, action: "completed", workflow_run: structuredClone(run) },
+    };
+    const env = {
+        ...support.env, TYPECHAT_DISCUSSION_TRIAGE_ENABLED: "true",
+        GITHUB_WORKFLOW_REF: "microsoft/TypeChat/.github/workflows/discussion-notify.yml@refs/heads/main",
+    };
+    const upload = { name: "Export checked support notification", conclusion: "success" };
+    github.rest.actions.getWorkflowRun = async () => ({ data: structuredClone(run) });
+    github.rest.actions.listJobsForWorkflowRunAttempt = async ({ run_id, attempt_number }) => {
+        assert.equal(run_id, run.id);
+        assert.equal(attempt_number, run.run_attempt);
+        return { data: { total_count: 1, jobs: [
+            { name: "Show the checked support assessment", conclusion: "success", steps: [upload] },
+        ] } };
+    };
+    state.artifacts.set(500, {
+        id: 500, name: "typechat-support-notification-1", created_at: NOW.toISOString(), expired: false, size_in_bytes: 512,
+        workflow_run: { id: run.id, repository_id: REPOSITORY.id, head_repository_id: REPOSITORY.id, head_sha: SHA },
+    });
+    env.TYPECHAT_SUPPORT_REQUEST = JSON.stringify(readNotification(context, env));
+    const lookup = () => notificationArtifact(github, context, env, clock);
+    const check = () => checkNotification(github, context, env, clock);
+    const reserve = async () => {
+        env.TYPECHAT_SUPPORT_INTENT_NAME = await check();
+        env.TYPECHAT_SUPPORT_INTENT_ID = "501";
+        state.artifacts.set(501, {
+            id: 501, name: env.TYPECHAT_SUPPORT_INTENT_NAME, expired: false, expires_at: "2026-11-29T00:00:00Z",
+            workflow_run: { id: context.runId, repository_id: REPOSITORY.id, head_sha: SHA },
+        });
+    };
+    return { support, state, run, upload, env, lookup, check, reserve, publish: () => publishNotification(github, context, env, clock) };
+}
+
+test("only checked actionable support sends one fixed owner mention, even on replay", async t => {
+    for (const status of ["needs_reply", "needs_maintainer"]) {
+        const { state, env, lookup, reserve, publish, check, support } = await notificationFixture(t, status);
+        assert.equal(await lookup(), 500);
+        await reserve();
+        assert.deepEqual(state.posts, []);
+        await publish();
+        assert.equal(state.posts.length, 1);
+        assert.match(state.posts[0], status === "needs_reply" ? /^@robgruen A suggested reply/ : /^@robgruen This discussion needs/);
+        assert.ok(state.posts[0].includes(`${REPO_URL}/actions/runs/100/attempts/1`));
+        assert.ok(!state.posts[0].includes(support.candidate.reason));
+        assert.ok(!env.TYPECHAT_SUPPORT_REQUEST.includes(support.candidate.reason));
+        assert.equal(await check(), null);
+        const request = JSON.parse(env.TYPECHAT_SUPPORT_REQUEST);
+        support.reply.updatedAt = NOW.toISOString();
+        request.snapshot = await captureSupport(support.github, support.context);
+        env.TYPECHAT_SUPPORT_REQUEST = JSON.stringify(request);
+        assert.equal(await check(), null, "a timestamp or the bot's own receipt is not another request");
+        support.reply.body = "One more question about the nested type.";
+        request.snapshot = await captureSupport(support.github, support.context);
+        env.TYPECHAT_SUPPORT_REQUEST = JSON.stringify(request);
+        env.RUNNER_TEMP = path.join(env.RUNNER_TEMP, "next");
+        const next = await check();
+        assert.ok(next && next !== env.TYPECHAT_SUPPORT_INTENT_NAME);
+    }
+});
+
+test("a skipped export, foreign artifact, changed attempt or disabled gate cannot authorize a mention", async t => {
+    const { state, env, lookup, upload, run, check } = await notificationFixture(t);
+    upload.conclusion = "skipped";
+    assert.equal(await lookup(), null);
+    upload.conclusion = "success";
+    state.artifacts.get(500).workflow_run.head_repository_id = 123;
+    await assert.rejects(lookup, /invalid support notification artifact/);
+    run.run_attempt++;
+    await assert.rejects(lookup, /stale/);
+    run.run_attempt--;
+    const request = JSON.parse(env.TYPECHAT_SUPPORT_REQUEST);
+    env.TYPECHAT_SUPPORT_REQUEST = JSON.stringify({ ...request, number: 99 });
+    await assert.rejects(check, /mismatched/);
+    env.TYPECHAT_DISCUSSION_MENTIONS_ENABLED = "false";
+    await assert.rejects(lookup, /opted-in/);
+    assert.deepEqual(state.posts, []);
+});
+
+test("support rechecks the default branch and nested conversation after reserving the mention", async t => {
+    const { state, support, env, reserve, publish } = await notificationFixture(t);
+    await reserve();
+    const request = env.TYPECHAT_SUPPORT_REQUEST;
+    env.TYPECHAT_SUPPORT_REQUEST = JSON.stringify({ ...JSON.parse(request), status: "needs_maintainer" });
+    await assert.rejects(publish, /changed during the write handoff/);
+    env.TYPECHAT_SUPPORT_REQUEST = request;
+    state.currentCommit = OTHER_SHA;
+    await assert.rejects(publish, /default branch changed/);
+    state.currentCommit = SHA;
+    support.reply.body = "Resolved, thanks!";
+    await assert.rejects(publish, /changed before notification/);
+    assert.deepEqual(state.posts, []);
+});
+
+test("an uncertain support write cannot be blindly retried", async t => {
+    const { state, reserve, publish, check } = await notificationFixture(t);
+    await reserve();
+    state.postError = new Error("Connection lost");
+    await assert.rejects(publish, /uncertain/);
+    await assert.rejects(check, /already attempted/);
+    assert.equal(state.posts.length, 1);
 });
 
 test("a file-only candidate and its acceptance proposal are included in detection and bound to the exact scanned bytes", t => {

@@ -75,9 +75,11 @@ and how to participate.
 The [issue triage pilot](./AUTOMATION.md#event-driven-issue-triage) is enabled
 and assesses eligible issue and comment changes in GitHub Actions. The separate
 [Discussion support pilot](./AUTOMATION.md#event-driven-discussion-support)
-is off by default. It checks whether Q&A and General users still need help
-and suggests a reply with source links when appropriate. Both are read-only:
-they do not post replies, mark answers, change labels or authorize work.
+was enabled on 2026-12-28 (UTC). It checks whether Q&A and General users still
+need help and suggests a reply with source links when appropriate. Both
+assessments are read-only: they do not post replies, mark answers, change
+labels or authorize work. Separate [owner mentions](./AUTOMATION.md#optional-discussion-owner-mentions)
+are off by default.
 
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)

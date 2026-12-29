@@ -31,15 +31,15 @@ function discussionTarget(context) {
         !Object.hasOwn(categories, discussion.category?.slug)) {
         throw new Error("Expected a TypeChat Q&A or General discussion on the trusted default branch.");
     }
-    return { kind: "discussion", number: discussion.number, id: discussion.node_id, url: discussion.html_url };
+    return { kind: "discussion", number: discussion.number, id: discussion.node_id, url: discussion.html_url,
+        category: discussion.category.slug };
 }
 
-async function supportContext(github, context, ref, paths = []) {
-    const target = discussionTarget(context);
+export async function supportContext(github, target, ref, paths = []) {
     const { policyText, fingerprints } = await readControls(github, ref, ["GOALS.md", ...paths]);
     const thread = discussionEvidence(await readThread(github, target, { includeAnswer: true }));
     const { state, locked, category, isAnswerable, isAnswered, answerId, answerChosenAt } = thread.target;
-    if (state !== "OPEN" || locked || category !== context.payload.discussion.category.slug) return null;
+    if (state !== "OPEN" || locked || category !== target.category) return null;
     const marked = answerId !== null;
     if (typeof isAnswerable !== "boolean" || isAnswered !== marked ||
         (!marked && answerChosenAt !== null) || (marked && (!isAnswerable ||
@@ -51,7 +51,7 @@ async function supportContext(github, context, ref, paths = []) {
 }
 
 export async function captureSupport(github, context) {
-    const current = await supportContext(github, context, context.sha);
+    const current = await supportContext(github, discussionTarget(context), context.sha);
     return current?.snapshot ?? null;
 }
 
@@ -63,7 +63,7 @@ function requireCurrent(current, env) {
 
 // Keep the entire nested conversation local to the agent job, not in a public input artifact.
 export async function prepareSupport(github, context, env) {
-    const current = await supportContext(github, context, context.sha);
+    const current = await supportContext(github, discussionTarget(context), context.sha);
     requireCurrent(current, env);
     writeJson(path.join(env.GITHUB_WORKSPACE, ".typechat-support"), "context.json", {
         commit: context.sha, policy: current.policyText, thread: current.thread,
@@ -125,7 +125,7 @@ export async function checkedSupport(github, context, env) {
         scan, context.runId, env.GITHUB_RUN_ATTEMPT);
     validateReport(report, target.number);
     const sources = await Promise.all(report.sources.map(source => verifySource(github, context.sha, source)));
-    const current = await supportContext(github, context, context.payload.repository.default_branch, sources.map(source => source.file));
+    const current = await supportContext(github, target, context.payload.repository.default_branch, sources.map(source => source.file));
     requireCurrent(current, env);
     if (sources.some(source => source.sha !== current.fingerprints[source.file])) {
         throw new Error("A cited source has changed. The suggested reply is stale.");
@@ -134,7 +134,7 @@ export async function checkedSupport(github, context, env) {
     const marker = !isAnswerable ? "" : isAnswered ? " - answer marked" : " - no answer marked";
     const sections = [
         `## Support for [Discussion #${target.number}](${target.url}) (${categories[category]}${marker})`,
-        `**${outcomes[report.status]}** - for human review. Nothing has been posted.`,
+        `**${outcomes[report.status]}** - for human review. No answer has been posted by this assessment.`,
         `**User need:** ${markdown(report.need)}`,
         `**Assessment:** ${markdown(report.reason)}`,
         `**Next:** ${markdown(report.nextStep)}`,
@@ -145,5 +145,14 @@ export async function checkedSupport(github, context, env) {
             `**References:** ${sources.map(source => source.link).join(", ")}`);
     }
     sections.push(`[Project direction at the assessed commit](${url}/blob/${context.sha}/GOALS.md)`);
-    return sections.join("\n\n") + "\n";
+    const notify = env.TYPECHAT_DISCUSSION_MENTIONS_ENABLED === "true" &&
+        (report.status === "needs_reply" || report.status === "needs_maintainer");
+    if (notify) {
+        // Only the checked disposition and its binding cross into the notification workflow.
+        writeJson(path.join(env.RUNNER_TEMP, "typechat-support-notification"), "request.json", {
+            version: 1, runId: scan.runId, attempt: scan.attempt, number: target.number, id: target.id,
+            category, snapshot: current.snapshot, status: report.status,
+        });
+    }
+    return { summary: sections.join("\n\n") + "\n", notify };
 }

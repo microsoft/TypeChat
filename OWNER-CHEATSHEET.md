@@ -1,6 +1,6 @@
 # TypeChat owner cheat sheet
 
-**For @robgruen. Last checked: 2026-11-03 (UTC).**
+**For @robgruen. Pilot snapshot: 2026-11-03 (UTC). Discussion support updated: 2026-12-28 (UTC).**
 
 [Issues](https://github.com/microsoft/TypeChat/issues) |
 [Discussions](https://github.com/microsoft/TypeChat/discussions) |
@@ -89,7 +89,8 @@ preview; prefer a fresh public proposal for development.
 | I want to... | My next action | What I get |
 | --- | --- | --- |
 | See who needs to act on a changed issue | Open **Actions > TypeChat issue triage** and select the latest run for the issue. [Issue triage](./AUTOMATION.md#event-driven-issue-triage) is enabled. | A checked advisory summary, not a public reply. No backfill. |
-| See whether a Q&A or General user needs help | After [separate activation](./AUTOMATION.md#event-driven-discussion-support), open **Actions > TypeChat discussion support** and check the latest run. | A support assessment and, when needed, a suggested reply with source links. Review before responding. Nothing is posted or marked answered; no backlog sweep. |
+| See whether a Q&A or General user needs help | [Enabled on 2026-12-28](./AUTOMATION.md#event-driven-discussion-support). Open **Actions > TypeChat discussion support** and check the latest run. | A support assessment and, when needed, a suggested reply with source links. Review before responding. No automatic answers or backlog sweep. |
+| Get a mention when a reply or decision needs review | [Separate opt-in, currently off](./AUTOMATION.md#optional-discussion-owner-mentions). After merge and explicit owner approval, set `TYPECHAT_DISCUSSION_MENTIONS_ENABLED=true` alongside the support gate. | One public Actions-bot mention linking to the checked report, not the suggested reply itself. Remove the variable to pause new notifications. |
 | Decide what to tackle | [Run a backlog assessment](#refresh-the-backlog-live). | An advisory report, not acceptance. Artifacts follow public repository visibility. |
 | Have the agent answer an issue or Discussion | [Request one direct reply](#reply-directly); the Issue path is live-verified. | One checked conversational response, without accepting work. |
 | Have the agent recommend an implementation | Post `/typechat propose` on the Issue, then discuss its public version and repeat as needed. | A concrete recommendation, not agreed or accepted work. |
