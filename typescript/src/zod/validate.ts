@@ -122,7 +122,7 @@ function isUnconstrainedPrimitive(type: z.core.$ZodType): boolean {
 }
 
 function memoizeByType<T>(compute: (type: z.core.$ZodType) => T) {
-    const cache = new Map<z.core.$ZodType, T>();
+    const cache = new WeakMap<z.core.$ZodType, T>();
     return (type: z.core.$ZodType): T => {
         const cached = cache.get(type);
         if (cached !== undefined) return cached;
@@ -140,6 +140,11 @@ function isPartialRecord(def: z.core.$ZodRecordDef): boolean {
     return !!values && "value" in values && values.value === undefined;
 }
 
+// Zod accepts a missing value for exactOptional, but not the value `undefined`.
+function isExactOptional(type: z.core.$ZodType): boolean {
+    return type._zod.traits.has("$ZodExactOptional");
+}
+
 const enum TypePrecedence {
     Union = 0,
     Intersection = 1,
@@ -149,10 +154,11 @@ const enum TypePrecedence {
 function getTypePrecedence(type: z.ZodType): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
-        case "optional": // emitted as `T | undefined`
         case "nullable": // emitted as `T | null`
         case "union": // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3)
             return TypePrecedence.Union;
+        case "optional": // emitted as `T | undefined`, and exactOptional as `T`
+            return isExactOptional(type) ? getTypePrecedence((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType) : TypePrecedence.Union;
         case "literal": // a multi-value literal is emitted as a union of its values
             return (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values.length > 1 ? TypePrecedence.Union : TypePrecedence.Object;
         case "intersection":
@@ -211,8 +217,8 @@ function getOwn<T>(properties: Readonly<Record<string, T>> | undefined, name: st
     return properties && Object.prototype.hasOwnProperty.call(properties, name) ? properties[name] : undefined;
 }
 
-// Reading the tag values of a lazy schema would run its factory.
-function hasLazyBranch(type: z.core.$ZodType): boolean {
+// Reading the tag values of a lazy schema would run its factory. Unions can share options, so visit each schema once.
+const hasLazyBranch = memoizeByType((type): boolean => {
     const def = getTypeDef(type);
     switch (def.type) {
         case "lazy":
@@ -225,7 +231,7 @@ function hasLazyBranch(type: z.core.$ZodType): boolean {
             return def.options.some(hasLazyBranch);
     }
     return false;
-}
+});
 
 // Zod reports no values for a tag that is not declared, or that is a type like z.string().
 function getTagValues(type: z.core.$ZodType, tag: string): ReadonlySet<z.core.util.Primitive> | undefined {
@@ -234,21 +240,19 @@ function getTagValues(type: z.core.$ZodType, tag: string): ReadonlySet<z.core.ut
 
 // Zod looks up the tag of a discriminated union in a table, where a missing tag is `undefined`. Which wrappers claim
 // that entry differs between Zod versions, so read the values Zod reports. Unless exactly one branch claims it, a
-// missing tag selects nothing. With `unionFallback`, Zod tries the branches in turn when the tag selects none, so any
-// other value can be valid. A missing tag that selects a branch never reaches the others, so those require it. The
-// same is true for a value that selects a branch, but TypeScript has no type for "any string except these".
+// missing tag selects nothing. A lazy branch might claim it, so the other branches require the tag then. With
+// `unionFallback`, Zod tries the branches in turn when the tag selects none, so any other value can be valid. A missing
+// tag that selects a branch never reaches the others, so those require it. The same is true for a value that selects a
+// branch, but TypeScript has no type for "any string except these".
 function getOwnTagRule(def: UnionDef): (option: z.core.$ZodType) => TagRule | undefined {
     if (!("discriminator" in def)) return () => undefined;
     const claims = def.options.filter(option => getTagValues(option, def.discriminator)?.has(undefined));
-    const selected = claims.length === 1 ? claims[0] : undefined;
-    if (def.unionFallback) {
-        const selects = selected && !def.options.some(hasLazyBranch);
-        return option => selects && option !== selected ? { optional: false } : undefined;
-    }
-    return option => hasLazyBranch(option) ? undefined : {
-        values: Array.from(getTagValues(option, def.discriminator) ?? []).filter(value => value !== undefined),
+    const selected = claims.length === 1 && !def.options.some(hasLazyBranch) ? claims[0] : undefined;
+    if (def.unionFallback) return option => selected && option !== selected ? { optional: false } : undefined;
+    return option => ({
+        values: hasLazyBranch(option) ? undefined : Array.from(getTagValues(option, def.discriminator) ?? []).filter(value => value !== undefined),
         optional: option === selected
-    };
+    });
 }
 
 function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined): TagRules {
@@ -258,7 +262,12 @@ function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined):
 }
 
 // Whether the text emitted for a branch of a discriminated union accepts a tag that the rule does not.
-function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): boolean {
+function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule, visited = new Map<z.core.$ZodType, Set<string>>()): boolean {
+    // Unions can share options, so check each schema once for each kind of rule.
+    const kind = `${!!rule.values} ${rule.optional}`;
+    const kinds = visited.get(type) ?? new Set();
+    if (kinds.has(kind)) return false;
+    visited.set(type, kinds.add(kind));
     const def = getTypeDef(type);
     switch (def.type) {
         case "object": {
@@ -267,9 +276,9 @@ function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): boolea
             return (omittable && !rule.optional) || (!!rule.values && !getTagValues(type, tag));
         }
         case "readonly":
-            return needsTagRule(def.innerType, tag, rule);
+            return needsTagRule(def.innerType, tag, rule, visited);
         case "pipe":
-            return needsTagRule(def.in, tag, rule);
+            return needsTagRule(def.in, tag, rule, visited);
         case "union": {
             const getOwnRule = getOwnTagRule(def);
             return def.options.some(option => {
@@ -277,7 +286,7 @@ function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): boolea
                 return needsTagRule(option, tag, {
                     values: own?.values ? undefined : rule.values,
                     optional: rule.optional || own?.optional === false
-                });
+                }, visited);
             });
         }
     }
@@ -286,7 +295,7 @@ function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): boolea
 
 // Whether Zod can leave the value out of its output. This is unknown for a lazy schema, and Zod's own `optout` runs
 // its factory.
-function mayOmitOutput(type: z.core.$ZodType): boolean {
+const mayOmitOutput = memoizeByType((type): boolean => {
     const def = getTypeDef(type);
     switch (def.type) {
         case "optional": case "lazy":
@@ -299,7 +308,7 @@ function mayOmitOutput(type: z.core.$ZodType): boolean {
             return def.options.some(mayOmitOutput);
     }
     return false;
-}
+});
 
 function getRequiredInput(type: z.ZodType): z.ZodType {
     const optionalInput = getOptionalInput(type);
@@ -456,6 +465,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 // Zod 4.6. `_zod.values` leaves them out, but Zod 4.4 clears it on the key schema of a partial record.
                 return append(z.core.util.getEnumValues((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | ") || "never");
             case "optional":
+                if (isExactOptional(type)) return appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType);
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
             case "nullable":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
@@ -588,9 +598,6 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append("?");
             }
             else {
-                if (type._zod.traits.has("$ZodExactOptional")) {
-                    type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
-                }
                 appendType(type);
             }
             first = false;
@@ -613,7 +620,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "optional": {
                 const inner = missingValue(def.innerType);
                 // An outer optional wrapper can preserve a default supplied by its inner schema.
-                return inner === "defaulted" || type._zod.traits.has("$ZodExactOptional") ? inner : "undefined";
+                return inner === "defaulted" || isExactOptional(type) ? inner : "undefined";
             }
             case "undefined": case "void": case "unknown": case "any": return "undefined";
             case "default": return "defaulted";
