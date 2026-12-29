@@ -331,10 +331,12 @@ def _has_default(field: Field[Any], type_hint: Any) -> bool:
     Pydantic's `Field(description=...)` is stored as the field's default, whether or not it
     provides one, and is combined with any `Field` inside `Annotated`, so let Pydantic decide.
     """
+    # Validation never asks for a ClassVar.
+    if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
+        return True
     if not isinstance(field.default, FieldInfo):
         return field.default is not MISSING or field.default_factory is not MISSING
-    # Validation never asks for a ClassVar.
-    if field.default.init_var or not field.default.is_required() or type_hint is ClassVar or get_origin(type_hint) is ClassVar:
+    if field.default.init_var or not field.default.is_required():
         return True
     # Older Pydantic versions add the metadata of `type_hint` to the object they are given, so give them a copy.
     assigned = copy(field.default)
@@ -377,6 +379,15 @@ def _input_type_hints(py_type: type) -> dict[str, Any]:
     return hints
 
 
+def _hides_field(cls: type, attr_name: str, type_hint: object) -> bool:
+    """
+    Whether `cls` annotates a field that it inherits as a ClassVar. Without `@dataclass` that has no
+    effect: validation still asks for the field, so the interface of `cls` still inherits its property.
+    """
+    is_class_variable = type_hint is ClassVar or get_origin(type_hint) is ClassVar
+    return is_class_variable and attr_name in {field.name for field in dataclasses.fields(cast(Any, cls))}
+
+
 def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
     """
     For each base whose interface has a property named `attr_name`: whether that
@@ -392,7 +403,7 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
             continue
         base_hint = type_hints.get(attr_name)
         # A ClassVar is not a property of the base interface at all.
-        if base_hint is ClassVar or get_origin(base_hint) is ClassVar:
+        if (base_hint is ClassVar or get_origin(base_hint) is ClassVar) and not _hides_field(base, attr_name, base_hint):
             continue
         # A required Pydantic `Field(...)` counts as a default here, so that it is projected away, not an error.
         has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
@@ -491,7 +502,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     @cache
     def has_default(py_type: type, attr_name: str) -> bool:
         field = _dataclass_fields(py_type)[attr_name]
-        if not isinstance(field.default, FieldInfo):
+        if not isinstance(field.default, FieldInfo) and attr_name in {field.name for field in dataclasses.fields(py_type)}:
             return _has_default(field, None)
         # Pydantic takes the annotation that the field was created with, and evaluates it in the first
         # class that annotates the name. A quoted alias can mean something else there.
@@ -1092,7 +1103,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             errors.append(f"'{py_type.__name__}.{attr_name}' is a class variable, but a base class accepts it, which cannot be represented.")
                         # Any other field of a base is not an input anymore, so remove its property. A
                         # subclass without `@dataclass` keeps the field, whatever it annotates.
-                        elif base_properties and attr_name not in {field.name for field in dataclasses.fields(py_type)}:
+                        elif not _hides_field(py_type, attr_name, type_hint):
                             for index, base_with_hints in enumerate(base_type_hints):
                                 if _base_interface_properties([base_with_hints], attr_name):
                                     projected_fields_by_base[index][attr_name] = None
@@ -1103,16 +1114,17 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
                     redeclared = attr_name in own_annotations
                     bases_disagree = len({required for required, _ in base_properties}) > 1
-                    if optional and (owner is py_type or not is_init_var):
-                        # An optional property cannot extend one that a base requires through `Field(...)`.
-                        for index, (base, _) in enumerate(base_type_hints):
-                            base_field = _dataclass_fields(base).get(attr_name)
-                            if (
-                                base_field is not None
-                                and isinstance(base_field.default, FieldInfo)
-                                and not has_default(base, attr_name)
-                            ):
-                                projected_fields_by_base[index][attr_name] = None
+                    for index, (base, base_hints) in enumerate(base_type_hints):
+                        base_field = _dataclass_fields(base).get(attr_name)
+                        if base_field is None:
+                            continue
+                        if (
+                            # An optional property cannot extend one that a base requires through `Field(...)`.
+                            optional and (owner is py_type or not is_init_var)
+                            and isinstance(base_field.default, FieldInfo)
+                            and not has_default(base, attr_name)
+                        ) or (owner is py_type and not is_init_var and _hides_field(base, attr_name, base_hints.get(attr_name))):
+                            projected_fields_by_base[index][attr_name] = None
                     if base_properties and (is_init_var or base_has_init_var):
                         inheritance_error: str | None = None
                         if is_init_var and not redeclared:

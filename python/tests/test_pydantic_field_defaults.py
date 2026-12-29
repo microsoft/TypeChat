@@ -318,6 +318,40 @@ class UndecoratedClassVariable(Described):
     value: ClassVar[int] = 1  # type: ignore
 
 
+@dataclass
+class ClassVariableAgain(UndecoratedClassVariable):
+    value: ClassVar[int] = 2
+
+
+@dataclass
+class DefaultOverUndecorated(UndecoratedClassVariable):
+    value: int = 2  # type: ignore
+
+
+class PlainUndecoratedClassVariable(Plain):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+@dataclass
+class PlainClassVariableAgain(PlainUndecoratedClassVariable):
+    value: ClassVar[int] = 2
+
+
+@dataclass
+class OtherTypeOverUndecorated(PlainUndecoratedClassVariable):
+    value: str = ""  # type: ignore
+
+
+@dataclass
+class ClassVariableWithoutValue(Plain):
+    value: ClassVar[int]  # type: ignore
+
+
+# Without `@dataclass`, validation keeps the class variable of the base.
+class UndecoratedOverClassVariableWithoutValue(ClassVariableWithoutValue):
+    value: int  # type: ignore
+
+
 INHERITED: list[tuple[type[Any], str, bool]] = [
     (Inherited, "interface Inherited extends Described {\n    value: number;\n", False),
     (IntBox, "interface IntBox extends Box<number> {\n    value: number;\n", False),
@@ -387,6 +421,31 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
     (ClassVariableFirst, 'interface ClassVariableFirst extends ClassVariable, Omit<Described, "value"> {\n}\n', True),
     (ClassVariableLast, "interface ClassVariableLast extends Described, ClassVariable {\n    value: number;\n", False),
     (MaskedByPydantic, 'interface MaskedByPydantic extends Omit<DescribedByPydantic, "value"> {\n}\n', True),
+    (
+        ClassVariableAgain,
+        'interface ClassVariableAgain extends Omit<UndecoratedClassVariable, "value"> {\n}\n',
+        True,
+    ),
+    (
+        DefaultOverUndecorated,
+        'interface DefaultOverUndecorated extends Omit<UndecoratedClassVariable, "value"> {\n    value?: number;\n',
+        True,
+    ),
+    (
+        PlainClassVariableAgain,
+        'interface PlainClassVariableAgain extends Omit<PlainUndecoratedClassVariable, "value"> {\n}\n',
+        True,
+    ),
+    (
+        OtherTypeOverUndecorated,
+        'extends Omit<PlainUndecoratedClassVariable, "value"> {\n    value?: string;\n',
+        True,
+    ),
+    (
+        UndecoratedOverClassVariableWithoutValue,
+        "extends ClassVariableWithoutValue {\n    value?: number;\n",
+        True,
+    ),
     (UndecoratedClassVariable, "interface UndecoratedClassVariable extends Described {\n}\n", False),
 ]
 
