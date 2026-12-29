@@ -477,6 +477,23 @@ def test_inherited_schema_compiles(target: type[Any], optional: bool, tmp_path: 
     check_assignment(target, value, optional, tmp_path)
 
 
+# Pydantic can't resolve `Value` in this class, so it can't validate it either.
+@dataclass
+class OtherAliasHolder:
+    Value = int
+    value: "Value" = Field(description="The value")
+
+
+class UndecoratedWithoutAlias(OtherAliasHolder):
+    value: int
+
+
+def test_annotation_that_pydantic_cannot_resolve() -> None:
+    result = python_type_to_typescript_schema(UndecoratedWithoutAlias)
+    assert result.errors == []
+    assert "interface UndecoratedWithoutAlias extends OtherAliasHolder {\n    value: number;\n" in result.typescript_schema_str
+
+
 @dataclass
 class DescribedNode:
     node: Described
