@@ -734,13 +734,33 @@ def test_narrower_type_arguments_are_not_projected(target: type[Any], accepted: 
 
 
 @dataclass
+class ForwardedBox(Box[T], Generic[T]):
+    pass
+
+
+@dataclass
+class ForwardedTextBox(Box[str]):
+    pass
+
+
+def test_shared_field_with_the_same_arguments_is_not_projected(tmp_path: Path) -> None:
+    target = make_dataclass("Omit", [], bases=(ForwardedTextBox, ForwardedBox[str]))
+    assert "Omit<" not in check_inputs(target, [{"item": "a"}], [{}], tmp_path)
+
+
+@dataclass
 class ComputedNumber:
     value: ComputedValue[int]
 
 
+@dataclass
+class NamedComputedValue(ComputedValue[int]):
+    name: str
+
+
 def test_type_arguments_that_the_schema_leaves_out_are_not_compared(tmp_path: Path) -> None:
-    target = make_dataclass("Omit", [("value", ComputedValue[str])], bases=(ComputedNumber,))
-    schema = check_inputs(target, [{"value": {"value": 1}}], [{"value": {}}], tmp_path)
+    target = make_dataclass("Omit", [("value", NamedComputedValue)], bases=(ComputedNumber,))
+    schema = check_inputs(target, [{"value": {"value": 1, "name": "a"}}], [{"value": {"value": 1}}], tmp_path)
     assert "Omit<" not in schema
 
 
