@@ -2,8 +2,10 @@ import asyncio
 import json
 import math
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from inspect import isawaitable
 from types import TracebackType
@@ -347,6 +349,70 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
         return Failure("REST API completion returned non-text content.")
     return Success(content)
 
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_IMF_FIXDATE = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT")
+_RFC_850_DATE = re.compile(
+    r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT"
+)
+_ASCTIME_DATE = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\w{3}) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})")
+
+
+def _parse_http_date(value: str) -> datetime | None:
+    """
+    Parses an HTTP-date in one of the three formats RFC 9110 section 5.6.7 allows (IMF-fixdate,
+    RFC 850 and asctime), all in GMT. Returns None for anything else.
+    """
+    two_digit_year = False
+    if match := _IMF_FIXDATE.fullmatch(value):
+        day, month, year, hour, minute, second = match.groups()
+    elif match := _RFC_850_DATE.fullmatch(value):
+        day, month, year, hour, minute, second = match.groups()
+        two_digit_year = True
+    elif match := _ASCTIME_DATE.fullmatch(value):
+        month, day, hour, minute, second, year = match.groups()
+    else:
+        return None
+    if month not in _MONTHS:
+        return None
+    fields = [int(year), _MONTHS.index(month) + 1, int(day), int(hour), int(minute), int(second)]
+    if two_digit_year:
+        # Take the century that puts the date within 50 years of now: a two-digit year that
+        # appears more than 50 years in the future means the most recent past year with those
+        # digits (RFC 9110 section 5.6.7). Whole dates are compared, before the calendar check,
+        # so 29-Feb-00 can still mean 2000.
+        now = datetime.fromtimestamp(time.time(), timezone.utc)
+        now_fields = [now.month, now.day, now.hour, now.minute, now.second]
+        fields[0] += now.year - now.year % 100
+        if fields < [now.year - 50, *now_fields]:
+            fields[0] += 100
+        if fields > [now.year + 50, *now_fields]:
+            fields[0] -= 100
+    # Second 60 is a leap second (RFC 9110 section 5.6.7); it is the moment after second 59.
+    leap_second = fields[5] == 60
+    if leap_second:
+        fields[5] = 59
+    try:
+        parsed = datetime(*fields, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return parsed + timedelta(seconds=1) if leap_second else parsed
+
+
+def _retry_delay_seconds(response: httpx.Response, default: float, maximum: float) -> float:
+    """
+    Returns the pause before retrying a transient error response, following its `Retry-After`
+    header (sent with 429 and 503 responses). The header is a number of seconds or an HTTP date;
+    the wait is capped at `maximum`, and a date at or before the current time means no wait.
+    Without a usable header, `default` is returned.
+    """
+    retry_after: str = response.headers.get("retry-after", "").strip()
+    if re.fullmatch(r"[0-9]+", retry_after):
+        return min(float(retry_after), maximum)
+    retry_at = _parse_http_date(retry_after)
+    if retry_at is None:
+        return default
+    return min(max(retry_at.timestamp() - time.time(), 0.0), maximum)
+
 class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
     url: str
     headers: dict[str, str]
@@ -452,6 +518,9 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                         if self._use_responses_api:
                             return Failure(f"Responses API request failed with HTTP status {response.status_code}.")
                         return Failure(f"REST API error {response.status_code}: {response.reason_phrase}")
+                    retry_delay = _retry_delay_seconds(
+                        response, self.retry_pause_seconds, self.retry_pause_seconds * self.max_retry_attempts
+                    )
             except _ResponseTooLargeError as e:
                 return Failure(str(e))
             except Exception as e:
@@ -459,8 +528,9 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                     if self._use_responses_api:
                         return Failure("Responses API request failed.")
                     return Failure(str(e) or f"{repr(e)} raised from within internal TypeChat language model.")
+                retry_delay = self.retry_pause_seconds
 
-            await asyncio.sleep(self.retry_pause_seconds)
+            await asyncio.sleep(retry_delay)
             retry_count += 1
 
     async def _read_capped(self, response: httpx.Response) -> bytes:
