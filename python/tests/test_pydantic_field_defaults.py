@@ -1,4 +1,5 @@
 from dataclasses import InitVar, dataclass, field
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -193,6 +194,21 @@ class QuotedAliasRedeclared(QuotedAlias):
     value: "Value" = _shared
 
 
+@dataclass
+class QuotedAliasInherited(QuotedAlias):
+    pass
+
+
+@dataclass
+class QuotedAliasDiamond(QuotedAliasInherited, QuotedAliasRedeclared):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class QuotedAliasDiamondByPydantic(QuotedAliasInherited, QuotedAliasRedeclared):
+    pass
+
+
 class UndecoratedOverClassVariable(ClassVariable):
     value: int  # type: ignore
 
@@ -256,6 +272,51 @@ class OptionalInitVariableFirst(OptionalInitVariable, InitVariable):
     pass
 
 
+@dataclass
+class MaskedByClassVariable(Described):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+@dataclass
+class DefaultOverMasked(MaskedByClassVariable):
+    value: int = 2  # type: ignore
+
+
+@dataclass
+class RequiredOverMasked(MaskedByClassVariable):
+    value: int = Field(description="The value")  # type: ignore
+
+
+@dataclass
+class PlainMaskedByClassVariable(Plain):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+@dataclass
+class ClassVariableFirst(ClassVariable, Described):
+    pass
+
+
+@dataclass
+class ClassVariableLast(Described, ClassVariable):
+    pass
+
+
+@pydantic.dataclasses.dataclass
+class DescribedByPydantic:
+    value: int = Field(description="The value")
+
+
+@pydantic.dataclasses.dataclass
+class MaskedByPydantic(DescribedByPydantic):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+# Without `@dataclass`, validation still asks for the field of the base.
+class UndecoratedClassVariable(Described):
+    value: ClassVar[int] = 1  # type: ignore
+
+
 INHERITED: list[tuple[type[Any], str, bool]] = [
     (Inherited, "interface Inherited extends Described {\n    value: number;\n", False),
     (IntBox, "interface IntBox extends Box<number> {\n    value: number;\n", False),
@@ -307,6 +368,25 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
         'interface DefaultedInitVariable extends Omit<InitVariable, "value"> {\n    value?: number;\n',
         True,
     ),
+    (
+        QuotedAliasDiamond,
+        'interface QuotedAliasDiamond extends Omit<QuotedAliasInherited, "value">, QuotedAliasRedeclared {\n'
+        + "    value?: number;\n",
+        True,
+    ),
+    (
+        QuotedAliasDiamondByPydantic,
+        'extends Omit<QuotedAliasInherited, "value">, QuotedAliasRedeclared {\n    value?: number;\n',
+        True,
+    ),
+    (MaskedByClassVariable, 'interface MaskedByClassVariable extends Omit<Described, "value"> {\n}\n', True),
+    (DefaultOverMasked, "interface DefaultOverMasked extends MaskedByClassVariable {\n    value?: number;\n", True),
+    (RequiredOverMasked, "interface RequiredOverMasked extends MaskedByClassVariable {\n    value: number;\n", False),
+    (PlainMaskedByClassVariable, 'interface PlainMaskedByClassVariable extends Omit<Plain, "value"> {\n}\n', True),
+    (ClassVariableFirst, 'interface ClassVariableFirst extends ClassVariable, Omit<Described, "value"> {\n}\n', True),
+    (ClassVariableLast, "interface ClassVariableLast extends Described, ClassVariable {\n    value: number;\n", False),
+    (MaskedByPydantic, 'interface MaskedByPydantic extends Omit<DescribedByPydantic, "value"> {\n}\n', True),
+    (UndecoratedClassVariable, "interface UndecoratedClassVariable extends Described {\n}\n", False),
 ]
 
 _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
@@ -369,23 +449,18 @@ def test_unchanged_schemas_match_the_validator(target: type[Any], expected: str,
     assert isinstance(TypeChatValidator(target).validate_object({}), Success if optional else Failure)
 
 
-@dataclass
-class QuotedAliasInherited(QuotedAlias):
-    pass
-
-
-@dataclass
-class QuotedAliasDiamond(QuotedAliasInherited, QuotedAliasRedeclared):
-    pass
-
-
-@pytest.mark.parametrize("target", [*(target for target, _, _ in INHERITED), QuotedAliasDiamond])
-def test_inherited_schema_compiles(target: type[Any], tmp_path: Path) -> None:
+def check_assignment(target: type[Any], value: Any, accepted: bool, tmp_path: Path) -> None:
+    """Check that TypeScript accepts `value` as a `target`, or refuses it, and accepts the rest of the schema."""
     node = shutil.which("node")
     if node is None or not _TSC.exists():
         pytest.skip("TypeScript is not installed; run `npm ci` in the python directory.")
+    source = [
+        python_type_to_typescript_schema(target).typescript_schema_str,
+        "" if accepted else "// @ts-expect-error",
+        f"const input: {target.__name__} = {json.dumps(value)};",
+    ]
     schema = tmp_path / "schema.ts"
-    schema.write_text(python_type_to_typescript_schema(target).typescript_schema_str, encoding="utf-8")
+    schema.write_text("\n".join(source), encoding="utf-8")
     completed = subprocess.run(
         [node, str(_TSC), "--strict", "--noEmit", str(schema)],
         capture_output=True,
@@ -394,3 +469,32 @@ def test_inherited_schema_compiles(target: type[Any], tmp_path: Path) -> None:
         timeout=120,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+@pytest.mark.parametrize(("target", "optional"), [(target, optional) for target, _, optional in INHERITED])
+def test_inherited_schema_compiles(target: type[Any], optional: bool, tmp_path: Path) -> None:
+    value: Any = {"item": {}} if target is NestedDescribed else {}
+    check_assignment(target, value, optional, tmp_path)
+
+
+@dataclass
+class DescribedNode:
+    node: Described
+
+
+@dataclass
+class DefaultedNode(DescribedNode):
+    node: DefaultRedeclared  # type: ignore
+
+
+@pytest.mark.parametrize(("value", "accepted"), [({"node": {}}, True), ({"node": {"value": 2}}, True), ({}, False)])
+def test_nested_override_matches_the_validator(value: Any, accepted: bool) -> None:
+    result = python_type_to_typescript_schema(DefaultedNode)
+    assert result.errors == []
+    assert isinstance(TypeChatValidator(DefaultedNode).validate_object(value), Success if accepted else Failure)
+
+
+@pytest.mark.xfail(reason="An override of a nested type needs the `Omit` that microsoft/TypeChat#605 adds.")
+@pytest.mark.parametrize(("value", "accepted"), [({"node": {}}, True), ({"node": {"value": 2}}, True), ({}, False)])
+def test_nested_override_compiles(value: Any, accepted: bool, tmp_path: Path) -> None:
+    check_assignment(DefaultedNode, value, accepted, tmp_path)

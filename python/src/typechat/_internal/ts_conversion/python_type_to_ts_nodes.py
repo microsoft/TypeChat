@@ -4,6 +4,7 @@ import ast
 import collections.abc
 from collections import OrderedDict
 from copy import copy
+import dataclasses
 import inspect
 import io
 import re
@@ -400,11 +401,13 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
     return result
 
 
-def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
-    """Resolve quoted types inside `InitVar[...]`, which `get_type_hints` does not look into."""
-    def holder() -> None: ...
-
-    holder.__annotations__ = {"value": init_var_type}
+def _resolve_field_type(owner: type, field_type: object) -> Any:
+    """
+    Resolve a quoted `field_type` with the names that `owner` can see. This is also for quoted
+    types inside `InitVar[...]`, which `get_type_hints` does not look into.
+    """
+    # A class (not a function) preserves class-only forms such as ClassVar.
+    holder = type("_Holder", (), {"__annotations__": {"value": field_type}})
     module = sys.modules.get(owner.__module__)
     type_params = {type_param.__name__: type_param for type_param in _type_parameters(owner)}
     return get_type_hints(
@@ -478,7 +481,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     def init_var_type(py_type: type, attr_name: str) -> Any:
         try:
             owner = field_owners(py_type).get(attr_name, (py_type, True))[0]
-            return _resolve_init_var_type(owner, winning_hints(py_type)[attr_name].type)
+            return _resolve_field_type(owner, winning_hints(py_type)[attr_name].type)
         except NameError as exc:
             error = f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
             errors.append(error)
@@ -488,20 +491,18 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     @cache
     def has_default(py_type: type, attr_name: str) -> bool:
         field = _dataclass_fields(py_type)[attr_name]
-        if isinstance(field.default, FieldInfo):
-            # A subclass without `@dataclass` can annotate the name again, but validation keeps using
-            # the annotation of the class that created the field.
-            declared: list[tuple[type, Field[Any]]] = [
-                (base, vars(base)["__dataclass_fields__"][attr_name]) for base in py_type.__mro__
-                if attr_name in vars(base).get("__dataclass_fields__", {}) and attr_name in _declared_names(base)
-            ]
-            creators = [base for base, created in declared if created is field] or [
-                # Pydantic's `@dataclass` copies the fields it inherits, so compare what they hold.
-                base for base, created in declared if created.default is field.default and created.type is field.type
-            ]
-            if creators:
-                return _has_default(field, unspecialized_hints(creators[0])[attr_name])
-        return _has_default(field, winning_hints(py_type)[attr_name])
+        if not isinstance(field.default, FieldInfo):
+            return _has_default(field, None)
+        # Pydantic takes the annotation that the field was created with, and evaluates it in the first
+        # class that annotates the name. A quoted alias can mean something else there.
+        scope = next(
+            (base for base in py_type.__mro__ if hasattr(base, "__dataclass_fields__") and attr_name in _declared_names(base)),
+            py_type,
+        )
+        try:
+            return _has_default(field, _resolve_field_type(scope, field.type))
+        except NameError:
+            return _has_default(field, Any)
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
         origin = get_origin(hint)
@@ -1089,6 +1090,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         # interface still inherits the one a base declares for its InitVar.
                         if base_has_init_var:
                             errors.append(f"'{py_type.__name__}.{attr_name}' is a class variable, but a base class accepts it, which cannot be represented.")
+                        # Any other field of a base is not an input anymore, so remove its property. A
+                        # subclass without `@dataclass` keeps the field, whatever it annotates.
+                        elif base_properties and attr_name not in {field.name for field in dataclasses.fields(py_type)}:
+                            for index, base_with_hints in enumerate(base_type_hints):
+                                if _base_interface_properties([base_with_hints], attr_name):
+                                    projected_fields_by_base[index][attr_name] = None
                         continue
                     optional = has_default(py_type, attr_name)
                     # An InitVar is not stored on the instance, but it is a constructor
@@ -1096,7 +1103,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
                     redeclared = attr_name in own_annotations
                     bases_disagree = len({required for required, _ in base_properties}) > 1
-                    if optional and owner is py_type:
+                    if optional and (owner is py_type or not is_init_var):
                         # An optional property cannot extend one that a base requires through `Field(...)`.
                         for index, (base, _) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)
@@ -1142,7 +1149,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             ):
                                 continue
                             base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
-                            base_optional = has_default(base, attr_name)
+                            base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
                             if (base_optional or not optional) and satisfies(py_type, declared_type, base_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None
