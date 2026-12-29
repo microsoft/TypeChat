@@ -734,6 +734,17 @@ def test_narrower_type_arguments_are_not_projected(target: type[Any], accepted: 
 
 
 @dataclass
+class ComputedNumber:
+    value: ComputedValue[int]
+
+
+def test_type_arguments_that_the_schema_leaves_out_are_not_compared(tmp_path: Path) -> None:
+    target = make_dataclass("Omit", [("value", ComputedValue[str])], bases=(ComputedNumber,))
+    schema = check_inputs(target, [{"value": {"value": 1}}], [{"value": {}}], tmp_path)
+    assert "Omit<" not in schema
+
+
+@dataclass
 class NumberBox(TextBox):
     box: Box[int]  # type: ignore
 
