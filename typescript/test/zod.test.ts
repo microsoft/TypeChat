@@ -776,22 +776,31 @@ describe("getZodSchemaAsTypeScript", () => {
             const Add = z.object({ kind: z.literal("add").optional(), type: z.literal("a"), amount: z.number() });
             const Remove = z.object({ kind: z.literal("remove").optional(), type: z.literal("r"), id: z.string() });
             const Clear = z.object({ kind: z.literal("clear"), type: z.literal("c") });
-            // Zod selects no branch here, and 4.4.3 even throws.
-            let accepted = false;
-            try {
-                accepted = z.discriminatedUnion("kind", [Add, z.lazy(() => Remove)]).safeParse({ type: "a", amount: 5 }).success;
-            }
-            catch { }
-            assert.ok(!accepted);
+            const Reset = z.object({ kind: z.literal("reset").optional(), type: z.literal("x") });
+            const acceptsUntagged = (union: z.ZodType) => {
+                try {
+                    return union.safeParse({ type: "a", amount: 5 }).success;
+                }
+                catch {
+                    return false; // Zod 4.4.3 throws when two branches accept a missing tag
+                }
+            };
             for (const Lazy of [z.lazy(() => Remove), z.lazy(() => Remove).readonly(), z.lazy(() => Remove).transform(value => value)]) {
                 const unions = [
                     z.discriminatedUnion("kind", [Add, Lazy, Clear]),
                     z.discriminatedUnion("kind", [Add, z.discriminatedUnion("type", [Lazy, Clear])]),
-                    z.discriminatedUnion("kind", [Clear, z.discriminatedUnion("type", [Lazy, Add])]),
+                    z.discriminatedUnion("kind", [Reset, z.discriminatedUnion("type", [Lazy, Add])]),
                 ];
                 for (const Action of unions) {
+                    assert.ok(!acceptsUntagged(Action));
                     assert.match(schemasOf({ Action }), /kind: "add";/);
                     assert.match(schemasOf({ Add, Action }), /Add & \{ kind: (?:"add"|unknown); \}/);
+                }
+                // No branch outside of the nested union accepts a missing tag here, so Zod selects the nested one.
+                for (const Edit of [z.discriminatedUnion("type", [Lazy, Add]), z.discriminatedUnion("type", [Lazy, Add.omit({ kind: true })])]) {
+                    const Action = z.discriminatedUnion("kind", [Clear, asBranch(Edit)]);
+                    assert.ok(acceptsUntagged(Action));
+                    assert.doesNotMatch(schemasOf({ Action }), /kind: (?:"add"|unknown);/);
                 }
             }
         });

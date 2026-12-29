@@ -167,8 +167,6 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
             const values = (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values;
             return values.length > 1 ? TypePrecedence.Union : TypePrecedence.Object;
         }
-        case "optional":
-            return TypePrecedence.Union;
         case "pipe":
             return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
         case "default":
@@ -240,19 +238,20 @@ function getTagValues(type: z.core.$ZodType, tag: string): ReadonlySet<z.core.ut
 
 // Zod looks up the tag of a discriminated union in a table, where a missing tag is `undefined`. Which wrappers claim
 // that entry differs between Zod versions, so read the values Zod reports. Unless exactly one branch claims it, a
-// missing tag selects nothing. A lazy branch might claim it, so the other branches require the tag then. With
-// `unionFallback`, Zod tries the branches in turn when the tag selects none, so any other value can be valid. A missing
-// tag that selects a branch never reaches the others, so those require it. The same is true for a value that selects a
-// branch, but TypeScript has no type for "any string except these".
+// missing tag selects nothing. A lazy branch might claim it, so it counts as a claim too. With `unionFallback`, Zod
+// tries the branches in turn when the tag selects none, so any other value can be valid. A missing tag that selects a
+// branch never reaches the others, so those require it. The same is true for a value that selects a branch, but
+// TypeScript has no type for "any string except these".
 function getOwnTagRule(def: UnionDef): (option: z.core.$ZodType) => TagRule | undefined {
     if (!("discriminator" in def)) return () => undefined;
-    const claims = def.options.filter(option => getTagValues(option, def.discriminator)?.has(undefined));
-    const selected = claims.length === 1 && !def.options.some(hasLazyBranch) ? claims[0] : undefined;
-    if (def.unionFallback) return option => selected && option !== selected ? { optional: false } : undefined;
-    return option => ({
-        values: hasLazyBranch(option) ? undefined : Array.from(getTagValues(option, def.discriminator) ?? []).filter(value => value !== undefined),
-        optional: option === selected
-    });
+    const claims = def.options.filter(option => hasLazyBranch(option) || getTagValues(option, def.discriminator)?.has(undefined));
+    const selected = claims.length === 1 ? claims[0] : undefined;
+    if (def.unionFallback) return option => selected && option !== selected && !hasLazyBranch(selected) ? { optional: false } : undefined;
+    return option => {
+        const optional = option === selected;
+        if (hasLazyBranch(option)) return optional ? undefined : { optional };
+        return { values: Array.from(getTagValues(option, def.discriminator) ?? []).filter(value => value !== undefined), optional };
+    };
 }
 
 function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined): TagRules {
