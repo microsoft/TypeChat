@@ -72,9 +72,15 @@ function getUnionIdentity(def: UnionDef): object {
     return identity;
 }
 
-// The tags that the enclosing discriminated unions need in the input, with the values that lead to this branch.
-type RequiredTags = ReadonlyMap<string, readonly z.core.util.Primitive[]>;
-const noRequiredTags: RequiredTags = new Map();
+// What the enclosing discriminated unions need from a tag so that Zod selects this branch. The branch accepts the
+// intersection of this and its own type for the tag, whether it is emitted inline or by name.
+interface TagRule {
+    // Any value when absent.
+    values?: readonly z.core.util.Primitive[] | undefined;
+    optional: boolean;
+}
+type TagRules = ReadonlyMap<string, TagRule>;
+const noTagRules: TagRules = new Map();
 
 function isKeyLiteral(value: z.core.util.Literal): value is string | number {
     return typeof value === "string" || typeof value === "number";
@@ -182,6 +188,10 @@ function getTagText(values: readonly z.core.util.Primitive[]): string {
     return getLiteralText(values) || "never";
 }
 
+function getTagProperty(tag: string, { values, optional }: TagRule): string {
+    return `${getPropertyName(tag)}${optional ? "?" : ""}: ${values ? getTagText(values) : "unknown"};`;
+}
+
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
 function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     switch (getTypeKind(type)) {
@@ -196,48 +206,99 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     }
 }
 
-// Zod looks up the tag of a discriminated union in a table, where a missing tag is `undefined`. Which wrappers claim
-// that entry differs between Zod versions, so read the values Zod reports. Unless exactly one branch claims it, a
-// missing tag selects nothing. With `unionFallback`, Zod tries the branches in turn when the tag selects none, so any
-// tag can be valid.
-function getTagRequirement(def: UnionDef): (option: z.core.$ZodType) => boolean {
-    if (!("discriminator" in def) || def.unionFallback) return () => false;
-    const claims = def.options.filter(option => option._zod.propValues?.[def.discriminator]?.has(undefined));
-    return claims.length === 1 ? option => option !== claims[0] : () => true;
+// A tag can have the name of an inherited property, like "constructor".
+function getOwn<T>(properties: Readonly<Record<string, T>> | undefined, name: string): T | undefined {
+    return properties && Object.prototype.hasOwnProperty.call(properties, name) ? properties[name] : undefined;
+}
+
+// Reading the tag values of a lazy schema would run its factory.
+function hasLazyBranch(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "lazy":
+            return true;
+        case "readonly":
+            return hasLazyBranch(def.innerType);
+        case "pipe":
+            return hasLazyBranch(def.in);
+        case "union":
+            return def.options.some(hasLazyBranch);
+    }
+    return false;
 }
 
 // Zod reports no values for a tag that is not declared, or that is a type like z.string().
-function reportsTag(type: z.core.$ZodType, tag: string): boolean {
-    return !!type._zod.propValues?.[tag];
+function getTagValues(type: z.core.$ZodType, tag: string): ReadonlySet<z.core.util.Primitive> | undefined {
+    return hasLazyBranch(type) ? undefined : getOwn(type._zod.propValues, tag);
 }
 
-// Whether the text emitted for a branch of a discriminated union accepts a missing tag, or a tag with any value.
-function hasOpenTag(type: z.core.$ZodType, tag: string): boolean {
+// Zod looks up the tag of a discriminated union in a table, where a missing tag is `undefined`. Which wrappers claim
+// that entry differs between Zod versions, so read the values Zod reports. Unless exactly one branch claims it, a
+// missing tag selects nothing. With `unionFallback`, Zod tries the branches in turn when the tag selects none, so any
+// other value can be valid. A missing tag that selects a branch never reaches the others, so those require it. The
+// same is true for a value that selects a branch, but TypeScript has no type for "any string except these".
+function getOwnTagRule(def: UnionDef): (option: z.core.$ZodType) => TagRule | undefined {
+    if (!("discriminator" in def)) return () => undefined;
+    const claims = def.options.filter(option => getTagValues(option, def.discriminator)?.has(undefined));
+    const selected = claims.length === 1 ? claims[0] : undefined;
+    if (def.unionFallback) {
+        const selects = selected && !def.options.some(hasLazyBranch);
+        return option => selects && option !== selected ? { optional: false } : undefined;
+    }
+    return option => hasLazyBranch(option) ? undefined : {
+        values: Array.from(getTagValues(option, def.discriminator) ?? []).filter(value => value !== undefined),
+        optional: option === selected
+    };
+}
+
+function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined): TagRules {
+    if (!rule) return tagRules;
+    const outer = tagRules.get(tag);
+    return new Map(tagRules).set(tag, { values: rule.values ?? outer?.values, optional: rule.optional && outer?.optional !== false });
+}
+
+// Whether the text emitted for a branch of a discriminated union accepts a tag that the rule does not.
+function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): boolean {
     const def = getTypeDef(type);
     switch (def.type) {
-        case "object":
-            return !reportsTag(type, tag) || !!getOptionalInput(def.shape[tag] as z.ZodType);
+        case "object": {
+            const field = getOwn(def.shape, tag);
+            const omittable = !field || !!getOptionalInput(field as z.ZodType);
+            return (omittable && !rule.optional) || (!!rule.values && !getTagValues(type, tag));
+        }
         case "readonly":
-            return hasOpenTag(def.innerType, tag);
+            return needsTagRule(def.innerType, tag, rule);
         case "pipe":
-            return hasOpenTag(def.in, tag);
+            return needsTagRule(def.in, tag, rule);
         case "union": {
-            const needsTag = getTagRequirement(def);
-            return def.options.some(option => hasOpenTag(option, tag) &&
-                !("discriminator" in def && def.discriminator === tag && needsTag(option)));
+            const getOwnRule = getOwnTagRule(def);
+            return def.options.some(option => {
+                const own = "discriminator" in def && def.discriminator === tag ? getOwnRule(option) : undefined;
+                return needsTagRule(option, tag, {
+                    values: own?.values ? undefined : rule.values,
+                    optional: rule.optional || own?.optional === false
+                });
+            });
         }
     }
     return false;
 }
 
-// A branch of a nested union can have an outer tag without values of its own, and then only the values that lead to
-// the nested union apply.
-function getBranchTags(option: z.core.$ZodType, requiredTags: RequiredTags, ownTag?: string): RequiredTags {
-    const tags = ownTag === undefined ? requiredTags : new Map(requiredTags).set(ownTag, []);
-    return new Map(Array.from(tags, ([tag, inherited]) => {
-        const values = Array.from(option._zod.propValues?.[tag] ?? []).filter(value => value !== undefined);
-        return [tag, values.length ? values : inherited];
-    }));
+// Whether Zod can leave the value out of its output. This is unknown for a lazy schema, and Zod's own `optout` runs
+// its factory.
+function mayOmitOutput(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "optional": case "lazy":
+            return true;
+        case "nullable": case "readonly": case "catch":
+            return mayOmitOutput(def.innerType);
+        case "pipe":
+            return mayOmitOutput(def.out);
+        case "union":
+            return def.options.some(mayOmitOutput);
+    }
+    return false;
 }
 
 function getRequiredInput(type: z.ZodType): z.ZodType {
@@ -325,16 +386,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         startOfLine = true;
     }
 
-    function appendType(type: z.ZodType, minPrecedence = 0, requiredTags = noRequiredTags) {
+    function appendType(type: z.ZodType, minPrecedence = 0, tagRules = noTagRules) {
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
             append(name);
-            // The declaration can also be used outside the union, so require the tag only here.
-            const tags = Array.from(requiredTags).filter(([tag]) => hasOpenTag(type, tag));
-            if (tags.length) {
-                append(` & { ${tags.map(([tag, values]) => `${getPropertyName(tag)}: ${getTagText(values)};`).join(" ")} }`);
-            }
+            // The declaration can also be used outside the union, so limit the tag only here.
+            appendTagRules(Array.from(tagRules).filter(([tag, rule]) => needsTagRule(type, tag, rule)));
             return;
         }
         if (expandingTypes.has(identity)) {
@@ -344,7 +402,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         try {
             const parenthesize = getTypePrecedence(type) < minPrecedence;
             if (parenthesize) append("(");
-            appendTypeDefinition(type, requiredTags);
+            appendTypeDefinition(type, tagRules);
             if (parenthesize) append(")");
         }
         finally {
@@ -352,7 +410,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
     }
 
-    function appendTypeDefinition(type: z.ZodType, requiredTags = noRequiredTags) {
+    function appendTypeDefinition(type: z.ZodType, tagRules = noTagRules) {
         switch (getTypeKind(type)) {
             case "string":
                 return append("string");
@@ -376,12 +434,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "map":
                 return appendMapType(type);
             case "object":
-                return appendObjectType(type, requiredTags);
+                return appendObjectType(type, tagRules);
             case "union": { // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3); both have an `options` array
                 const unionDef = type._zod.def as UnionDef;
-                const needsTag = getTagRequirement(unionDef);
+                const getOwnRule = getOwnTagRule(unionDef);
                 return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union,
-                    option => getBranchTags(option, requiredTags, "discriminator" in unionDef && needsTag(option) ? unionDef.discriminator : undefined));
+                    option => "discriminator" in unionDef ? addTagRule(tagRules, unionDef.discriminator, getOwnRule(option)) : tagRules);
             }
             case "intersection": {
                 const intersectionDef = type._zod.def as z.core.$ZodIntersectionDef;
@@ -402,9 +460,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "nullable":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
             case "readonly":
-                return appendReadonlyType(type, requiredTags);
+                return appendReadonlyType(type, tagRules);
             case "pipe":
-                return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, 0, requiredTags);
+                return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, 0, tagRules);
             case "default":
             case "prefault":
                 return appendType((type._zod.def as z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
@@ -432,19 +490,20 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(">");
     }
 
-    function appendObjectType(objectType: z.ZodType, requiredTags = noRequiredTags) {
+    function appendObjectType(objectType: z.ZodType, tagRules = noTagRules) {
         append("{");
         appendNewLine();
         indent++;
         const shape = (objectType._zod.def as z.core.$ZodObjectDef).shape;
-        for (const [tag, values] of requiredTags) {
-            if (tag in shape) continue;
-            append(`${getPropertyName(tag)}: ${getTagText(values)};`);
+        for (const [tag, rule] of tagRules) {
+            if (getOwn(shape, tag)) continue;
+            append(getTagProperty(tag, rule));
             appendNewLine();
         }
         for (let [name, type] of Object.entries(shape) as [string, z.ZodType][]) {
             const propertyName = getPropertyName(name);
             const optionalInput = getOptionalInput(type);
+            const tagRule = tagRules.get(name);
             let inlineComment: string | undefined;
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;
@@ -455,7 +514,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     }
                 }
                 append(propertyName);
-                if (requiredTags.has(name)) {
+                if (tagRule && !tagRule.optional) {
                     type = getRequiredInput(type);
                 }
                 else {
@@ -479,26 +538,27 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append(propertyName);
             }
             append(": ");
-            const tagValues = requiredTags.get(name);
-            if (tagValues && !reportsTag(objectType, name)) {
-                append(getTagText(tagValues));
-            }
-            else {
-                appendType(type);
-            }
+            appendType(type);
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
             appendNewLine();
         }
         indent--;
         append("}");
+        // A tag like z.string() keeps its own type, so limit it in the same way as for a named object.
+        appendTagRules(Array.from(tagRules).filter(([tag, rule]) => rule.values && getOwn(shape, tag) && !getTagValues(objectType, tag)));
     }
 
-    function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence, getRequiredTags?: (type: z.ZodType) => RequiredTags) {
+    function appendTagRules(tagRules: [string, TagRule][]) {
+        if (!tagRules.length) return;
+        append(` & { ${tagRules.map(([tag, rule]) => getTagProperty(tag, rule)).join(" ")} }`);
+    }
+
+    function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence, getTagRules?: (type: z.ZodType) => TagRules) {
         let first = true;
         for (const type of types) {
             if (!first) append(minPrecedence === TypePrecedence.Intersection ? " & " : " | ");
-            appendType(type, minPrecedence, getRequiredTags?.(type));
+            appendType(type, minPrecedence, getTagRules?.(type));
             first = false;
         }
     }
@@ -508,9 +568,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         let first = true;
         const tupleDef = tupleType._zod.def as z.core.$ZodTupleDef;
         const items = tupleDef.items as z.ZodType[];
-        // An input can only leave out slots at the end, so a slot before a required one is required too.
+        // An input can only leave out slots at the end, so a slot before a required one is required too. When a slot
+        // from there on supplies a value, Zod parses `undefined` for the slots that are left out, and exactOptional
+        // rejects that.
         let omittable = items.length;
-        while (omittable > 0 && getOptionalInput(items[omittable - 1])) omittable--;
+        let dropped = true;
+        while (omittable > 0 && getOptionalInput(items[omittable - 1])) {
+            dropped &&= mayOmitOutput(items[omittable - 1]);
+            if (!dropped && missingValue(items[omittable - 1]) === "rejected") break;
+            omittable--;
+        }
         for (let [index, type] of items.entries()) {
             if (!first) append(", ");
             if (index >= omittable) {
@@ -521,6 +588,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append("?");
             }
             else {
+                if (type._zod.traits.has("$ZodExactOptional")) {
+                    type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
+                }
                 appendType(type);
             }
             first = false;
@@ -754,9 +824,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (key.mayBeEmpty) append(")");
     }
 
-    function appendReadonlyType(readonlyType: z.ZodType, requiredTags: RequiredTags) {
+    function appendReadonlyType(readonlyType: z.ZodType, tagRules: TagRules) {
         append("Readonly<");
-        appendType((readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, 0, requiredTags);
+        appendType((readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, 0, tagRules);
         append(">");
     }
 }
