@@ -331,12 +331,10 @@ def _has_default(field: Field[Any], type_hint: Any) -> bool:
     Pydantic's `Field(description=...)` is stored as the field's default, whether or not it
     provides one, and is combined with any `Field` inside `Annotated`, so let Pydantic decide.
     """
-    # Validation never asks for a ClassVar.
-    if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
-        return True
     if not isinstance(field.default, FieldInfo):
         return field.default is not MISSING or field.default_factory is not MISSING
-    if field.default.init_var or not field.default.is_required():
+    # Validation never asks for a ClassVar.
+    if field.default.init_var or not field.default.is_required() or type_hint is ClassVar or get_origin(type_hint) is ClassVar:
         return True
     # Older Pydantic versions add the metadata of `type_hint` to the object they are given, so give them a copy.
     assigned = copy(field.default)
@@ -379,13 +377,36 @@ def _input_type_hints(py_type: type) -> dict[str, Any]:
     return hints
 
 
+def _validated_annotation(cls: type, attr_name: str) -> Any:
+    """
+    The annotation that validation uses for a field. Pydantic takes the one that the field was created
+    with, and evaluates it in the first class that annotates the name. A quoted alias can mean something
+    else there.
+    """
+    scope = next(
+        (base for base in cls.__mro__ if hasattr(base, "__dataclass_fields__") and attr_name in _declared_names(base)),
+        cls,
+    )
+    try:
+        return _resolve_field_type(scope, _dataclass_fields(cls)[attr_name].type)
+    except NameError:
+        return Any
+
+
+def _is_class_variable(cls: type, attr_name: str) -> bool:
+    """Whether validation leaves out `attr_name` because `@dataclass` found a ClassVar."""
+    if attr_name in {field.name for field in dataclasses.fields(cast(Any, cls))}:
+        return False
+    annotation = _validated_annotation(cls, attr_name)
+    return annotation is ClassVar or get_origin(annotation) is ClassVar
+
+
 def _hides_field(cls: type, attr_name: str, type_hint: object) -> bool:
     """
     Whether `cls` annotates a field that it inherits as a ClassVar. Without `@dataclass` that has no
     effect: validation still asks for the field, so the interface of `cls` still inherits its property.
     """
-    is_class_variable = type_hint is ClassVar or get_origin(type_hint) is ClassVar
-    return is_class_variable and attr_name in {field.name for field in dataclasses.fields(cast(Any, cls))}
+    return (type_hint is ClassVar or get_origin(type_hint) is ClassVar) and not _is_class_variable(cls, attr_name)
 
 
 def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
@@ -408,7 +429,7 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
         # A required Pydantic `Field(...)` counts as a default here, so that it is projected away, not an error.
         has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
         is_init_var = base_hint is InitVar or isinstance(base_hint, InitVar)
-        result.append((not has_default, is_init_var))
+        result.append((not has_default and not _is_class_variable(base, attr_name), is_init_var))
     return result
 
 
@@ -502,18 +523,9 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     @cache
     def has_default(py_type: type, attr_name: str) -> bool:
         field = _dataclass_fields(py_type)[attr_name]
-        if not isinstance(field.default, FieldInfo) and attr_name in {field.name for field in dataclasses.fields(py_type)}:
-            return _has_default(field, None)
-        # Pydantic takes the annotation that the field was created with, and evaluates it in the first
-        # class that annotates the name. A quoted alias can mean something else there.
-        scope = next(
-            (base for base in py_type.__mro__ if hasattr(base, "__dataclass_fields__") and attr_name in _declared_names(base)),
-            py_type,
-        )
-        try:
-            return _has_default(field, _resolve_field_type(scope, field.type))
-        except NameError:
-            return _has_default(field, Any)
+        if not isinstance(field.default, FieldInfo):
+            return _has_default(field, None) or _is_class_variable(py_type, attr_name)
+        return _has_default(field, _validated_annotation(py_type, attr_name))
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
         origin = get_origin(hint)

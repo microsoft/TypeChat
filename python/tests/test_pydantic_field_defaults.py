@@ -352,6 +352,27 @@ class UndecoratedOverClassVariableWithoutValue(ClassVariableWithoutValue):
     value: int  # type: ignore
 
 
+@dataclass
+class PlainInitVariable:
+    value: InitVar[int]
+
+
+class UndecoratedFieldOverInitVariable(PlainInitVariable):
+    value: int  # type: ignore
+
+
+class UndecoratedClassVariableOverInitVariable(UndecoratedFieldOverInitVariable):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+class UndecoratedInitVariableOverClassVariable(ClassVariableWithoutValue):
+    value: InitVar[int]  # type: ignore
+
+
+class UndecoratedFieldAgain(UndecoratedInitVariableOverClassVariable):
+    value: int  # type: ignore
+
+
 INHERITED: list[tuple[type[Any], str, bool]] = [
     (Inherited, "interface Inherited extends Described {\n    value: number;\n", False),
     (IntBox, "interface IntBox extends Box<number> {\n    value: number;\n", False),
@@ -444,6 +465,16 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
     (
         UndecoratedOverClassVariableWithoutValue,
         "extends ClassVariableWithoutValue {\n    value?: number;\n",
+        True,
+    ),
+    (
+        UndecoratedClassVariableOverInitVariable,
+        "interface UndecoratedClassVariableOverInitVariable extends UndecoratedFieldOverInitVariable {\n}\n",
+        False,
+    ),
+    (
+        UndecoratedFieldAgain,
+        'extends Omit<UndecoratedInitVariableOverClassVariable, "value"> {\n    value?: number;\n',
         True,
     ),
     (UndecoratedClassVariable, "interface UndecoratedClassVariable extends Described {\n}\n", False),
