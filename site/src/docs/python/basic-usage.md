@@ -111,12 +111,14 @@ def create_language_model(
 configure one provider:
 
 - **OpenAI:** Set `OPENAI_API_KEY` and `OPENAI_MODEL`. The `model` keyword argument
-  overrides `OPENAI_MODEL`. If `OPENAI_ENDPOINT` is missing or empty,
+  overrides `OPENAI_MODEL`. If `OPENAI_ENDPOINT` is missing, empty, or whitespace-only,
   requests go to `https://api.openai.com/v1/chat/completions`.
 - **Azure OpenAI:** Set `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` to your
   Azure key and full deployment URL.
 
 If both providers are configured, OpenAI takes precedence.
+Empty or whitespace-only settings count as unset; `create_language_model` passes nonblank
+values through without trimming them.
 The [Responses API](#using-the-responses-api) requires an explicit endpoint and model or deployment name.
 
 <h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>

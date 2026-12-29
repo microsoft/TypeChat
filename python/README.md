@@ -76,6 +76,8 @@ and [health-data](https://github.com/microsoft/TypeChat/blob/main/python/example
 ## Reusing model authentication
 
 `create_language_model` checks `OPENAI_API_KEY` before `AZURE_OPENAI_API_KEY`.
+Empty or whitespace-only settings count as unset, so a blank `OPENAI_API_KEY`
+falls back to Azure OpenAI when it is configured.
 
 For keyless Azure OpenAI requests, call `create_azure_openai_language_model`
 directly with `api_key=None` and a synchronous or asynchronous `token_provider`.
