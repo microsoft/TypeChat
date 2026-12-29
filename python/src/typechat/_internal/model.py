@@ -198,7 +198,7 @@ def _response_field(value: object, name: str) -> object:
     return getattr(value, name, None)
 
 def _responses_completion_result(response: object) -> Result[str]:
-    if _response_field(response, "status") != "completed":
+    if _response_field(response, "status") not in (None, "completed"):
         return Failure("Responses API returned a response that was not completed.")
     if _response_field(response, "error") is not None or _response_field(response, "incomplete_details") is not None:
         return Failure("Responses API returned an error or incomplete response.")
@@ -209,14 +209,12 @@ def _responses_completion_result(response: object) -> Result[str]:
     text_parts: list[str] = []
     for item in cast(list[object], output):
         item_type = _response_field(item, "type")
+        if _response_field(item, "status") not in (None, "completed"):
+            return Failure("Responses API returned output that was not completed.")
         if item_type == "reasoning":
-            if _response_field(item, "status") not in (None, "completed"):
-                return Failure("Responses API returned output that was not completed.")
             continue
         if item_type != "message" or _response_field(item, "role") != "assistant":
             return Failure("Responses API returned unsupported output.")
-        if _response_field(item, "status") != "completed":
-            return Failure("Responses API returned output that was not completed.")
         content = _response_field(item, "content")
         if not isinstance(content, list) or not content:
             return Failure("Responses API returned missing or malformed message content.")
@@ -343,8 +341,6 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
     if not isinstance(message, dict) or "content" not in message:
         return Failure("REST API completion returned a missing or malformed message.")
     content = cast(dict[str, object], message)["content"]
-    if content is None:
-        return Success("")
     if not isinstance(content, str):
         return Failure("REST API completion returned non-text content.")
     return Success(content)
