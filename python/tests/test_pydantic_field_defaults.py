@@ -1,4 +1,5 @@
 import dataclasses
+import inspect
 from dataclasses import InitVar, dataclass, field
 import json
 from pathlib import Path
@@ -661,3 +662,25 @@ def test_fields_are_listed_once_per_class(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert python_type_to_typescript_schema(Wide).errors == []
     assert listed.count(Wide) <= 1
+
+
+def test_annotations_are_read_once_per_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The same for fields with a Pydantic Field, which also look up the class that declares each name.
+    reads: list[int] = []
+    get_annotations = inspect.get_annotations
+
+    for size in (5, 20):
+        namespace: dict[str, Any] = {f"field{index}": Field(description="The value") for index in range(size)}
+        namespace["__annotations__"] = {name: int for name in namespace}
+        Wide: Any = dataclass(type("Wide", (), namespace))
+        read: list[object] = []
+
+        def counting_get_annotations(obj: Any, **options: Any) -> Any:
+            read.append(obj)
+            return get_annotations(obj, **options)
+
+        monkeypatch.setattr(inspect, "get_annotations", counting_get_annotations)
+        assert python_type_to_typescript_schema(Wide).errors == []
+        reads.append(read.count(Wide))
+
+    assert reads[0] == reads[1]
