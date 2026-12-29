@@ -8,6 +8,7 @@ from typing import Annotated, Any, Callable, ClassVar, Generic, TypeVar, cast
 import pydantic
 import pydantic.dataclasses
 import pytest
+from typing_extensions import Self
 
 from typechat import Failure, Success, TypeChatValidator, python_type_to_typescript_schema
 
@@ -504,14 +505,52 @@ class DefaultedNode(DescribedNode):
     node: DefaultRedeclared  # type: ignore
 
 
-@pytest.mark.parametrize(("value", "accepted"), [({"node": {}}, True), ({"node": {"value": 2}}, True), ({}, False)])
-def test_nested_override_matches_the_validator(value: Any, accepted: bool) -> None:
-    result = python_type_to_typescript_schema(DefaultedNode)
+@dataclass
+class PlainNode:
+    node: Plain
+
+
+@dataclass
+class MaskedNode(PlainNode):
+    node: PlainMaskedByClassVariable  # type: ignore
+
+
+@dataclass
+class DescribedWithSelf:
+    value: int = Field(description="The value")
+    child: Self | None = None
+
+
+@dataclass
+class DefaultedWithSelf(DescribedWithSelf):
+    value: int = 1
+
+
+@dataclass
+class MaskedWithSelf(DescribedWithSelf):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+COMBINED: list[tuple[type[Any], Any, bool]] = [
+    (DefaultedNode, {"node": {}}, True),
+    (DefaultedNode, {"node": {"value": 2}}, True),
+    (DefaultedNode, {}, False),
+    (MaskedNode, {"node": {}}, True),
+    (MaskedNode, {}, False),
+    (DefaultedWithSelf, {"child": {}}, True),
+    (DefaultedWithSelf, {"child": {"value": "a"}}, False),
+    (MaskedWithSelf, {"child": {}}, True),
+]
+
+
+@pytest.mark.parametrize(("target", "value", "accepted"), COMBINED)
+def test_nested_and_self_types_match_the_validator(target: type[Any], value: Any, accepted: bool) -> None:
+    result = python_type_to_typescript_schema(target)
     assert result.errors == []
-    assert isinstance(TypeChatValidator(DefaultedNode).validate_object(value), Success if accepted else Failure)
+    assert isinstance(TypeChatValidator(target).validate_object(value), Success if accepted else Failure)
 
 
-@pytest.mark.xfail(reason="An override of a nested type needs the `Omit` that microsoft/TypeChat#605 adds.")
-@pytest.mark.parametrize(("value", "accepted"), [({"node": {}}, True), ({"node": {"value": 2}}, True), ({}, False)])
-def test_nested_override_compiles(value: Any, accepted: bool, tmp_path: Path) -> None:
-    check_assignment(DefaultedNode, value, accepted, tmp_path)
+@pytest.mark.xfail(reason="Nested overrides and inherited `Self` need the `Omit` that microsoft/TypeChat#605 adds.")
+@pytest.mark.parametrize(("target", "value", "accepted"), COMBINED)
+def test_nested_and_self_types_compile(target: type[Any], value: Any, accepted: bool, tmp_path: Path) -> None:
+    check_assignment(target, value, accepted, tmp_path)
