@@ -88,8 +88,17 @@ export function createLanguageModel(
 ): TypeChatLanguageModel
 ```
 
-With `createLanguageModel`, you can populate your environment variables and pass them in.
-Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get a model of the appropriate type.
+`createLanguageModel(process.env)` treats empty or whitespace-only provider settings as unset.
+It passes nonblank values through without trimming them.
+
+- **OpenAI:** If `OPENAI_API_KEY` is set, it takes precedence and `OPENAI_MODEL` is required.
+  `OPENAI_ENDPOINT` defaults to `https://api.openai.com/v1/chat/completions`.
+  Set it to a URL whose path ends in `/responses` to use the Responses API.
+- **Azure OpenAI:** If `OPENAI_API_KEY` is missing or blank, TypeChat checks
+  `AZURE_OPENAI_API_KEY` instead. Supply the full deployment URL in `AZURE_OPENAI_ENDPOINT`.
+
+The factory throws before sending a request if neither key is set or a required setting
+is missing. For keyless authentication, use a [bearer-token provider](#using-a-bearer-token-provider).
 
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
@@ -127,12 +136,17 @@ capabilities from names, change reasoning effort, or silently retry without a
 rejected parameter. Authentication, API selection, retries, validation, and repair
 otherwise remain unchanged. No new environment-variable names are required.
 
-#### Using a bearer-token provider
+<h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
 
-Pass `undefined` for the API key and supply your existing synchronous or asynchronous
-token provider in the options:
+For keyless Azure OpenAI access, call `createAzureOpenAILanguageModel` directly.
+You can read the endpoint from the environment, but pass your application's
+synchronous or asynchronous `tokenProvider` in code and use `undefined` for the API key:
 
 ```ts
+const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
+if (!endpoint) {
+    throw new Error("Missing environment variable: AZURE_OPENAI_ENDPOINT");
+}
 const model = createAzureOpenAILanguageModel(undefined, endpoint, {
     tokenProvider
 });
@@ -165,10 +179,9 @@ const model = createOpenAILanguageModel(undefined, deployment, responsesEndpoint
 
 The HTTP factories retain their proxy, timeout, response-size, and retry controls.
 The HTTP request timeout does not bound credential acquisition inside your provider.
-Existing string-key calls, environment handling, defaults, and legacy headers are unchanged;
-`AZURE_OPENAI_API_KEY=identity` does not activate a provider.
+`AZURE_OPENAI_API_KEY=identity` passes the literal string `identity` as the API key.
 
-#### Reusing a configured client
+<h4 id="reusing-a-configured-client">Reusing a configured client</h4>
 
 Adapt an existing OpenAI/AzureOpenAI SDK client, or a structurally compatible asynchronous
 client, without importing an SDK into TypeChat:

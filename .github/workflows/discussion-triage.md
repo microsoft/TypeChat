@@ -105,17 +105,30 @@ jobs:
         with:
           name: typechat-triage-scan-${{ github.run_attempt }}
           path: ${{ runner.temp }}/typechat-triage-scan
-      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      - id: checked
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TYPECHAT_SNAPSHOT: ${{ needs.prepare.outputs.snapshot }}
           TYPECHAT_OUTPUT_TYPES: ${{ needs.agent.outputs.output_types }}
+          TYPECHAT_DISCUSSION_MENTIONS_ENABLED: ${{ vars.TYPECHAT_DISCUSSION_MENTIONS_ENABLED }}
         with:
           github-token: ${{ github.token }}
           retries: 0
           script: |
             const { pathToFileURL } = require("node:url");
             const helper = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "discussion-triage.mjs")).href);
-            await core.summary.addRaw(await helper.checkedSupport(github, context, process.env)).write();
+            const report = await helper.checkedSupport(github, context, process.env);
+            await core.summary.addRaw(report.summary).write();
+            core.setOutput("notify", report.notify);
+      - name: Export checked support notification
+        if: success() && steps.checked.outputs.notify == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: typechat-support-notification-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/typechat-support-notification/request.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 1
 steps:
   - *checkout
   - name: Read the full conversation into the ephemeral workspace

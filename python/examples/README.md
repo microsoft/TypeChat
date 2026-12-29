@@ -76,7 +76,14 @@ For more information, see the [GitHub Codespaces Overview](https://docs.github.c
 
 ## Step 2: Configure environment variables
 
-Currently, the examples are running on OpenAI or Azure OpenAI endpoints.
+Choose **one** provider. Copy its section from [`.env.example`](../../.env.example)
+into `.env` in the repository root and fill in both values. Do not commit `.env`.
+
+The non-interactive sentiment example and the Responses demo also read your
+shell environment. Shell variables override matching entries in `.env`.
+To use only the settings in `.env`, run these examples in a shell with no
+provider variables set.
+
 To use an OpenAI endpoint, include the following environment variables:
 
 | Variable | Value |
@@ -92,18 +99,6 @@ To use an Azure OpenAI endpoint, include the following environment variables:
 |----------|-------|
 | `AZURE_OPENAI_ENDPOINT` | The full URL of the Azure OpenAI REST API (e.g. `https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_NAME/chat/completions?api-version=2023-05-15`) |
 | `AZURE_OPENAI_API_KEY` | Your Azure OpenAI API key |
-
-We recommend setting environment variables by creating a `.env` file in the root directory of the project that looks like the following:
-
-```ini
-# For OpenAI
-OPENAI_MODEL=...
-OPENAI_API_KEY=...
-
-# For Azure OpenAI
-AZURE_OPENAI_ENDPOINT=...
-AZURE_OPENAI_API_KEY=...
-```
 
 ## Step 3: Run the examples
 
