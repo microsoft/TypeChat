@@ -1,3 +1,4 @@
+import dataclasses
 from dataclasses import InitVar, dataclass, field
 import json
 from pathlib import Path
@@ -644,3 +645,19 @@ def test_nested_and_self_types_match_the_validator(target: type[Any], value: Any
 @pytest.mark.parametrize(("target", "value", "accepted"), COMBINED)
 def test_nested_and_self_types_compile(target: type[Any], value: Any, accepted: bool, tmp_path: Path) -> None:
     check_assignment(target, value, accepted, tmp_path)
+
+
+def test_fields_are_listed_once_per_class(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Listing them again for every required field makes conversion quadratic in the number of fields.
+    Wide: Any = dataclass(type("Wide", (), {"__annotations__": {f"field{index}": int for index in range(20)}}))
+    listed: list[type] = []
+    fields = dataclasses.fields
+
+    def counting_fields(cls: Any) -> Any:
+        listed.append(cls)
+        return fields(cls)
+
+    monkeypatch.setattr(dataclasses, "fields", counting_fields)
+
+    assert python_type_to_typescript_schema(Wide).errors == []
+    assert listed.count(Wide) <= 1
