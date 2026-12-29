@@ -684,3 +684,19 @@ def test_annotations_are_read_once_per_class(monkeypatch: pytest.MonkeyPatch) ->
         reads.append(read.count(Wide))
 
     assert reads[0] == reads[1]
+
+
+def test_field_info_without_init(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Pydantic 2.5, which is still allowed, has no `FieldInfo.init`.
+    class OlderFieldInfo:
+        def is_required(self) -> bool:
+            return True
+
+    def older_from_annotated_attribute(*_: Any) -> OlderFieldInfo:
+        return OlderFieldInfo()
+
+    monkeypatch.setattr(pydantic.fields.FieldInfo, "from_annotated_attribute", older_from_annotated_attribute)
+
+    result = python_type_to_typescript_schema(Described)
+    assert result.errors == []
+    assert "    value: number;" in result.typescript_schema_str

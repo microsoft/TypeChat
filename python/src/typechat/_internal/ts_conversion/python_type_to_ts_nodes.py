@@ -342,7 +342,8 @@ def _has_default(field: Field[Any], type_hint: Any) -> bool:
     assigned = copy(field.default)
     assigned.metadata = list(assigned.metadata)
     info = FieldInfo.from_annotated_attribute(type_hint, assigned)
-    return info.init is False or not info.is_required()
+    # Pydantic 2.5 has no `FieldInfo.init`.
+    return getattr(info, "init", None) is False or not info.is_required()
 
 
 def _dataclass_fields(py_type: type) -> dict[str, Field[Any]]:
