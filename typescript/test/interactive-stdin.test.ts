@@ -105,13 +105,13 @@ describe("processRequests reading from stdin", () => {
         assert.deepEqual({ count: calls.length, last: calls[calls.length - 1], result }, { count: 3001, last: "line 2999", result: "resolved" });
     });
 
-    it("processes every line of a multi-line chunk, such as a paste or a pipe", async () => {
+    it("processes nonblank lines of a paste or pipe without trimming them", async () => {
         const stdin = useFakeStdio();
         const calls: string[] = [];
         const done = processRequests("> ", undefined, async request => { calls.push(request); });
-        stdin.write("one\n\ntwo\nthree\nquit\n");
+        stdin.write("one\n\n \t \n  TwO\t\nthree\nquit\n");
         const result = await settled(done);
-        assert.deepEqual({ calls, result }, { calls: ["one", "two", "three"], result: "resolved" });
+        assert.deepEqual({ calls, result }, { calls: ["one", "  TwO\t", "three"], result: "resolved" });
     });
 
     it("resolves when input ends while a request is still running", async () => {
@@ -126,8 +126,8 @@ describe("processRequests reading from stdin", () => {
         assert.deepEqual({ calls, result }, { calls: ["one", "two"], result: "resolved" });
     });
 
-    it("stops at quit or exit in the middle of the input", async () => {
-        for (const word of ["quit", "EXIT"]) {
+    it("stops at quit or exit regardless of case and surrounding whitespace", async () => {
+        for (const word of ["quit", "EXIT", "  QuIt\t", "\tExit "]) {
             const stdin = useFakeStdio();
             const calls: string[] = [];
             const done = processRequests("> ", undefined, async request => { calls.push(request); });

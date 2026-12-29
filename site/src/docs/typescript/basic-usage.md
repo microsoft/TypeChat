@@ -580,7 +580,13 @@ Input strings will be read from this file on a per-line basis.
 If the file name was `undefined`, `processRequests` will work on standard input and provide an interactive prompt.
 Using `process.argv[2]` makes our program interactive by default unless the person running the program provided an input file as a command line argument (e.g. `node ./dist/main.js inputFile.txt`).
 
+Both modes skip empty lines and lines containing only whitespace.
+In files, `processRequests` also skips lines that are just `#` or start with `#` followed by a space.
+For example, `#latte` is a request, not a comment.
+In interactive mode, `quit` and `exit` end the session regardless of case or surrounding whitespace.
+
 Finally, there's the request handler.
+It receives each request without its line ending but with all other whitespace intact.
 We'll fill that in next.
 
 ## Translating Requests
