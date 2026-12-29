@@ -300,6 +300,23 @@ Completions mode for services that do not support Responses.
 See the [runnable Responses example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py)
 for a standalone HTTP call and a function accepting an application-owned client.
 
+<h4 id="http-retries">HTTP retries</h4>
+
+For Chat Completions and Responses, built-in HTTP models retry transport failures
+and HTTP 429, 500, 502, 503, and 504 up to `max_retry_attempts` times after the
+initial request (default: 3). Configured clients manage their own retries.
+
+On those responses, `Retry-After` can specify whole seconds (one or more ASCII
+digits) or an HTTP-date (IMF-fixdate, RFC 850, or asctime). Only surrounding
+spaces and horizontal tabs are ignored. Dates must have a matching weekday and a
+year of 1900 or later. RFC 850 dates cannot be more than 50 years ahead.
+Only recorded leap seconds at `23:59:60` UTC are accepted.
+
+`0` or a current or past date means no wait. Each header delay is capped
+independently at `retry_pause_seconds * max_retry_attempts` (3 seconds by default).
+For transport failures or missing or invalid headers (such as `0.5` or `10abc`),
+the delay is `retry_pause_seconds` (1 second by default).
+
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
 All four model factories accept a keyword-only `temperature` option for either
@@ -372,8 +389,8 @@ The HTTP models returned by `create_language_model`,
 `create_openai_language_model`, and `create_azure_openai_language_model` have a
 few writable attributes you might find useful:
 
-- `max_retry_attempts`
-- `retry_pause_seconds`
+- `max_retry_attempts`: maximum retries after the initial request
+- `retry_pause_seconds`: pause in seconds unless a valid `Retry-After` overrides it
 - `timeout_seconds`
 - `max_response_bytes`
 
@@ -770,9 +787,7 @@ async def request_handler(message: str):
 ```
 
 We're calling the `translate` method on each string and getting a response.
-If something goes wrong, TypeChat will retry requests up to a maximum
-specified by `retry_max_attempts` on our `model`.
-However, if the initial request as well as all retries fail, `result` will be
+If the built-in HTTP model exhausts its [retries](#http-retries), `result` will be
 a `typechat.Failure` and we'll be able to grab a `message` explaining what
 went wrong.
 
