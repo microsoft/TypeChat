@@ -48,7 +48,8 @@ export interface TypeChatLanguageModel {
      */
     retryMaxAttempts?: number;
     /**
-     * Optional property that specifies the delay before retrying in milliseconds (the default is 1000ms).
+     * Retry pause in milliseconds (default: 1000). Built-in HTTP models honor a valid
+     * `Retry-After` header, capped at `retryPauseMs * retryMaxAttempts` for each retry.
      */
     retryPauseMs?: number;
     /**
@@ -99,6 +100,27 @@ It passes nonblank values through without trimming them.
 
 The factory throws before sending a request if neither key is set or a required setting
 is missing. For keyless authentication, use a [bearer-token provider](#using-a-bearer-token-provider).
+
+<h4 id="http-retries">HTTP retries</h4>
+
+For Chat Completions and Responses, built-in HTTP models retry transport failures
+and HTTP 429, 500, 502, 503, and 504 up to `retryMaxAttempts` times after the
+initial request (default: 3). Configured clients manage their own retries.
+
+On those responses, `Retry-After` can specify whole seconds (one or more ASCII
+digits) or an HTTP-date (IMF-fixdate, RFC 850, or asctime). Only surrounding
+spaces and horizontal tabs are ignored. Dates must have a matching weekday and a
+year of 1900 or later. RFC 850 dates cannot be more than 50 years ahead.
+Only recorded leap seconds at `23:59:60` UTC are accepted.
+
+`0` or a current or past date means no wait. Each header delay is capped
+independently at `retryPauseMs * retryMaxAttempts` (3 seconds by default).
+Missing or invalid headers and transport failures use `retryPauseMs` (1000 ms
+by default).
+
+**Compatibility note:** JavaScript no longer uses `parseInt` to accept numeric
+prefixes. Values such as `0.5`, `10abc`, `+10`, and `0x10` now use the configured
+pause instead.
 
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
@@ -606,8 +628,7 @@ typechat.processRequests("😀> ", process.argv[2], async (request) => {
 ```
 
 We're calling the `translate` method on each string and getting a response.
-If something goes wrong, TypeChat will retry requests up to a maximum specified by `retryMaxAttempts` on our `model`.
-However, if the initial request as well as all retries fail, `response.success` will be `false` and we'll be able to grab a `message` explaining what went wrong.
+If the built-in HTTP model exhausts its [retries](#http-retries), `response.success` will be `false` and we'll be able to grab a `message` explaining what went wrong.
 
 In the ideal case, `response.success` will be `true` and we'll be able to access our well-typed `data` property!
 

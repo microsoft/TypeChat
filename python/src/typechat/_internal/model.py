@@ -349,12 +349,17 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
         return Failure("REST API completion returned non-text content.")
     return Success(content)
 
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-_IMF_FIXDATE = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT")
-_RFC_850_DATE = re.compile(
-    r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT"
-)
-_ASCTIME_DATE = re.compile(r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (\w{3}) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})")
+_IMF_FIXDATE = re.compile(r"(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT", re.ASCII)
+_RFC_850_DATE = re.compile(r"(\w+), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT", re.ASCII)
+_ASCTIME_DATE = re.compile(r"(\w{3}) (\w{3}) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})", re.ASCII)
+
+# Positive leap seconds: https://www.nist.gov/pml/time-and-frequency-division/time-realization/leap-seconds
+_LEAP_SECOND_YEARS: dict[tuple[int, int], set[int]] = {
+    (6, 30): {1972, 1981, 1982, 1983, 1985, 1992, 1993, 1994, 1997, 2012, 2015},
+    (12, 31): {1972, 1973, 1974, 1975, 1976, 1977, 1978, 1979, 1987, 1989, 1990, 1995, 1998, 2005, 2008, 2016},
+}
 
 
 def _parse_http_date(value: str) -> datetime | None:
@@ -364,48 +369,56 @@ def _parse_http_date(value: str) -> datetime | None:
     """
     two_digit_year = False
     if match := _IMF_FIXDATE.fullmatch(value):
-        day, month, year, hour, minute, second = match.groups()
+        weekday, day, month, year, hour, minute, second = match.groups()
     elif match := _RFC_850_DATE.fullmatch(value):
-        day, month, year, hour, minute, second = match.groups()
+        weekday, day, month, year, hour, minute, second = match.groups()
         two_digit_year = True
     elif match := _ASCTIME_DATE.fullmatch(value):
-        month, day, hour, minute, second, year = match.groups()
+        weekday, month, day, hour, minute, second, year = match.groups()
     else:
         return None
     if month not in _MONTHS:
         return None
-    fields = [int(year), _MONTHS.index(month) + 1, int(day), int(hour), int(minute), int(second)]
+    month, day, year = _MONTHS.index(month) + 1, int(day), int(year)
+    hour, minute, second = int(hour), int(minute), int(second)
+    years = (year,)
     if two_digit_year:
-        # Take the century that puts the date within 50 years of now: a two-digit year that
-        # appears more than 50 years in the future means the most recent past year with those
-        # digits (RFC 9110 section 5.6.7). Whole dates are compared, before the calendar check,
-        # so 29-Feb-00 can still mean 2000.
         now = datetime.fromtimestamp(time.time(), timezone.utc)
-        now_fields = [now.month, now.day, now.hour, now.minute, now.second]
-        fields[0] += now.year - now.year % 100
-        if fields < [now.year - 50, *now_fields]:
-            fields[0] += 100
-        if fields > [now.year + 50, *now_fields]:
-            fields[0] -= 100
-    # Second 60 is a leap second (RFC 9110 section 5.6.7); it is the moment after second 59.
-    leap_second = fields[5] == 60
-    if leap_second:
-        fields[5] = 59
-    try:
-        parsed = datetime(*fields, tzinfo=timezone.utc)
-    except ValueError:
-        return None
-    return parsed + timedelta(seconds=1) if leap_second else parsed
+        # Pick the latest matching year at most 50 years ahead. Compare UTC fields
+        # directly so a February 29 cutoff never rolls over into March.
+        cutoff = now.year + 50
+        year = cutoff - (cutoff - year) % 100
+        now_fields = (now.month, now.day, now.hour, now.minute, now.second)
+        if year == cutoff and (month, day, hour, minute, second) > now_fields:
+            year -= 100
+        # At +/-50 years, the weekday or a leap day can identify the other century.
+        years = (year, year - 100) if year == cutoff else (year,)
+
+    leap_second = second == 60
+    for candidate in years:
+        if candidate < 1900:
+            continue
+        if leap_second and (
+            (hour, minute) != (23, 59) or candidate not in _LEAP_SECOND_YEARS.get((month, day), ())
+        ):
+            continue
+        try:
+            parsed = datetime(candidate, month, day, hour, minute, 59 if leap_second else second, tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        expected = _WEEKDAYS[parsed.weekday()]
+        if weekday == (expected if two_digit_year else expected[:3]):
+            return parsed + timedelta(seconds=1) if leap_second else parsed
+    return None
 
 
 def _retry_delay_seconds(response: httpx.Response, default: float, maximum: float) -> float:
     """
-    Returns the pause before retrying a transient error response, following its `Retry-After`
-    header (sent with 429 and 503 responses). The header is a number of seconds or an HTTP date;
-    the wait is capped at `maximum`, and a date at or before the current time means no wait.
-    Without a usable header, `default` is returned.
+    A transient response's `Retry-After` (whole seconds or an HTTP-date) overrides the default
+    pause, capped at `maximum` for each retry. Dates at or before the current time mean no wait.
+    Missing or invalid headers use `default`.
     """
-    retry_after: str = response.headers.get("retry-after", "").strip()
+    retry_after: str = response.headers.get("retry-after", "").strip(" \t")
     if re.fullmatch(r"[0-9]+", retry_after):
         return min(float(retry_after), maximum)
     retry_at = _parse_http_date(retry_after)
@@ -420,7 +433,8 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
     temperature: float | None
     # Specifies the maximum number of retry attempts.
     max_retry_attempts: int = 3
-    # Specifies the delay before retrying in milliseconds.
+    # Default retry pause in seconds. A valid Retry-After overrides the pause, capped
+    # at retry_pause_seconds * max_retry_attempts for each retry.
     retry_pause_seconds: float = 1.0
     # Specifies how long a request should wait in seconds
     # before timing out with a Failure.

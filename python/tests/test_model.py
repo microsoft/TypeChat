@@ -1,12 +1,15 @@
 """
-Tests for HttpxLanguageModel response-size limiting (DoS hardening).
+Tests for HttpxLanguageModel response-size limits and HTTP retries.
 
 These use httpx.MockTransport to drive HttpxLanguageModel.complete without a real endpoint.
 """
 
 import asyncio
+import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from datetime import datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -100,8 +103,9 @@ _RESPONSES_PAYLOAD = {
     ],
 }
 
-# Frozen clock for HTTP-date Retry-After values: Sun, 06 Nov 1994 08:49:37 GMT.
-_NOW = 784111777.0
+_RETRY_AFTER_CASES = json.loads(
+    (Path(__file__).resolve().parents[2] / "testdata" / "retry-after.json").read_text(encoding="utf-8")
+)
 
 
 @pytest.fixture(params=[False, True], ids=["chat_completions", "responses"])
@@ -109,116 +113,68 @@ def use_responses_api(request: pytest.FixtureRequest) -> bool:
     return request.param
 
 
-def _retry_then_succeed(retry_after: str | None, use_responses_api: bool) -> Callable[[httpx.Request], httpx.Response]:
+def _complete_recording_sleeps(
+    monkeypatch: pytest.MonkeyPatch,
+    use_responses_api: bool,
+    now: str,
+    retry_after: Sequence[str | None],
+    *,
+    max_attempts: int = 3,
+    pause: float = 1.0,
+) -> list[float]:
+    timestamp = datetime.fromisoformat(now).timestamp()
+    failures = [
+        httpx.Response(429, headers={b"Retry-After": header.encode()} if header is not None else {})
+        for header in retry_after
+    ]
     calls = 0
+    sleeps: list[float] = []
 
     def handler(_request: httpx.Request) -> httpx.Response:
         nonlocal calls
         calls += 1
-        if calls == 1:
-            headers = {} if retry_after is None else {"Retry-After": retry_after}
-            return httpx.Response(429, headers=headers)
+        if calls <= len(failures):
+            return failures[calls - 1]
         return httpx.Response(200, json=_RESPONSES_PAYLOAD if use_responses_api else _completion_payload("Hello!"))
-
-    return handler
-
-
-def _complete_recording_sleeps(
-    monkeypatch: pytest.MonkeyPatch, retry_after: str | None, use_responses_api: bool
-) -> list[float]:
-    sleeps: list[float] = []
 
     async def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
 
     monkeypatch.setattr("typechat._internal.model.asyncio.sleep", fake_sleep)
-    monkeypatch.setattr(time, "time", lambda: _NOW)
-    model = _make_model(_retry_then_succeed(retry_after, use_responses_api), use_responses_api=use_responses_api)
+    monkeypatch.setattr(time, "time", lambda: timestamp)
+    model = _make_model(handler, use_responses_api=use_responses_api)
+    model.max_retry_attempts = max_attempts
+    model.retry_pause_seconds = pause
     result = asyncio.run(model.complete("hi"))
     assert isinstance(result, typechat.Success)
     assert result.value == "Hello!"
+    assert calls == len(failures) + 1
     return sleeps
 
 
-def test_waits_for_retry_after_seconds_on_transient_error(monkeypatch: pytest.MonkeyPatch, use_responses_api: bool):
-    assert _complete_recording_sleeps(monkeypatch, "2", use_responses_api) == [2.0]
-
-
-def test_caps_retry_after_at_total_retry_budget(monkeypatch: pytest.MonkeyPatch, use_responses_api: bool):
-    # Same cap as TypeScript: retry pause times the number of retry attempts.
-    assert _complete_recording_sleeps(monkeypatch, "120", use_responses_api) == [3.0]
-
-
-@pytest.mark.parametrize("retry_after", [None, "-1", "soon", ""])
-def test_uses_retry_pause_without_a_usable_retry_after(
-    monkeypatch: pytest.MonkeyPatch, use_responses_api: bool, retry_after: str | None
-):
-    assert _complete_recording_sleeps(monkeypatch, retry_after, use_responses_api) == [1.0]
-
-
 @pytest.mark.parametrize(
-    "retry_after",
+    "now, retry_after, expected, max_attempts",
     [
-        "Sun, 06 Nov 1994 08:49:39 GMT",  # IMF-fixdate
-        "Sunday, 06-Nov-94 08:49:39 GMT",  # RFC 850
-        "Sun Nov  6 08:49:39 1994",  # asctime
+        (now, case["header"], case["seconds"], case.get("maxAttempts", 3))
+        for now, cases in _RETRY_AFTER_CASES.items()
+        for case in cases
     ],
 )
-def test_waits_until_a_retry_after_date(
-    monkeypatch: pytest.MonkeyPatch, use_responses_api: bool, retry_after: str
+def test_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    use_responses_api: bool,
+    now: str,
+    retry_after: str | None,
+    expected: float,
+    max_attempts: int,
 ):
-    assert _complete_recording_sleeps(monkeypatch, retry_after, use_responses_api) == [2.0]
+    assert _complete_recording_sleeps(
+        monkeypatch, use_responses_api, now, [retry_after], max_attempts=max_attempts
+    ) == [expected]
 
 
-@pytest.mark.parametrize(
-    "retry_after",
-    [
-        "Sun, 06 Nov 1994 08:51:37 GMT",
-        # RFC 850 dates up to 50 years ahead stay in the future. The century is chosen by
-        # comparing whole dates: 1944-11-06 08:49:36 is just over 50 years back, so it means 2044.
-        "Monday, 05-Nov-40 08:49:37 GMT",
-        "Sunday, 06-Nov-44 08:49:36 GMT",
-        # The century is chosen before the calendar check: 29-Feb-00 is 2000, not 1900.
-        "Tuesday, 29-Feb-00 08:49:39 GMT",
-    ],
-)
-def test_caps_a_retry_after_date_at_total_retry_budget(
-    monkeypatch: pytest.MonkeyPatch, use_responses_api: bool, retry_after: str
-):
-    assert _complete_recording_sleeps(monkeypatch, retry_after, use_responses_api) == [3.0]
-
-
-@pytest.mark.parametrize(
-    "retry_after",
-    [
-        "Sun, 06 Nov 1994 08:49:37 GMT",
-        "Sun, 06 Nov 1994 08:40:00 GMT",
-        # RFC 850 two-digit year: 2068 is more than 50 years ahead of 1994, so it means 1968.
-        "Wednesday, 06-Nov-68 08:49:37 GMT",
-        # Second 60 is a leap second.
-        "Thu, 30 Jun 1994 23:59:60 GMT",
-    ],
-)
-def test_retries_immediately_when_the_retry_after_date_has_passed(
-    monkeypatch: pytest.MonkeyPatch, use_responses_api: bool, retry_after: str
-):
-    assert _complete_recording_sleeps(monkeypatch, retry_after, use_responses_api) == [0.0]
-
-
-@pytest.mark.parametrize(
-    "retry_after",
-    [
-        "Sun, 06 Nov 1994 25:49:37 GMT",
-        "Mon, 32 Nov 1994 08:49:37 GMT",
-        # Email date syntax that is not a valid HTTP-date.
-        "Sun, 06 Nov 1994 08:49 GMT",
-        "Sun, 06 Nov 1994 08:49:39",
-        "Sun, 06 Nov 1994 08:49:39 +0000",
-        "6 Nov 1994 08:49:39 GMT",
-        "Sun, 06 Nov 1994 08:49:61 GMT",
-    ],
-)
-def test_uses_retry_pause_for_an_invalid_retry_after_date(
-    monkeypatch: pytest.MonkeyPatch, use_responses_api: bool, retry_after: str
-):
-    assert _complete_recording_sleeps(monkeypatch, retry_after, use_responses_api) == [1.0]
+def test_caps_each_retry_after_delay_independently(monkeypatch: pytest.MonkeyPatch, use_responses_api: bool):
+    headers = ["9" * 40, "9" * 400, "Fri, 25 Dec 2026 15:00:10 GMT", "1.5"]
+    assert _complete_recording_sleeps(
+        monkeypatch, use_responses_api, "2026-12-25T15:00:00Z", headers, max_attempts=4, pause=0.75
+    ) == [3.0, 3.0, 3.0, 0.75]
