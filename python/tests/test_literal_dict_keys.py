@@ -1,6 +1,7 @@
 from collections.abc import Mapping, MutableMapping
 from dataclasses import InitVar, dataclass, field, make_dataclass
 from enum import Enum
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ import sys
 from typing import Annotated, Any, Generic, Literal, NewType, TypeVar, cast
 
 import pytest
-from typing_extensions import NotRequired, ReadOnly, TypeAliasType, TypedDict, get_origin
+from typing_extensions import NotRequired, ReadOnly, Self, TypeAliasType, TypedDict, get_origin
 
 from typechat import Failure, Success, TypeChatValidator, python_type_to_typescript_schema
 from typechat._internal.ts_conversion import python_type_to_ts_nodes
@@ -511,6 +512,22 @@ def test_incompatible_inherited_dictionaries_are_projected(target: type[Any], ex
 _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
 
 
+def compile_strictly(source: str, tmp_path: Path) -> None:
+    node = shutil.which("node")
+    if node is None or not _TSC.exists():
+        pytest.skip("TypeScript is not installed; run `npm ci` in the python directory.")
+    schema = tmp_path / "schema.ts"
+    schema.write_text(source, encoding="utf-8")
+    completed = subprocess.run(
+        [node, str(_TSC), "--strict", "--noEmit", str(schema)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
 @pytest.mark.parametrize(
     "target",
     [
@@ -522,19 +539,360 @@ _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
     ],
 )
 def test_literal_key_schema_compiles(target: type[Any], tmp_path: Path) -> None:
-    node = shutil.which("node")
-    if node is None or not _TSC.exists():
-        pytest.skip("TypeScript is not installed; run `npm ci` in the python directory.")
     result = python_type_to_typescript_schema(target)
     assert not result.errors
-    schema = tmp_path / "schema.ts"
     # In a module, a type named `Partial` hides the built-in one instead of clashing with it.
-    schema.write_text("export {};\n" + result.typescript_schema_str, encoding="utf-8")
-    completed = subprocess.run(
-        [node, str(_TSC), "--strict", "--noEmit", str(schema)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=120,
-    )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
+    compile_strictly("export {};\n" + result.typescript_schema_str, tmp_path)
+
+
+def check_inputs(target: type[Any], accepted: list[Any], rejected: list[Any], tmp_path: Path) -> str:
+    """Check that the validator and TypeScript agree on these inputs, and return the schema."""
+    result = python_type_to_typescript_schema(target)
+    assert result.errors == []
+
+    validator = TypeChatValidator(target)
+    for value in accepted:
+        assert isinstance(validator.validate_object(value), Success), value
+    for value in rejected:
+        assert isinstance(validator.validate_object(value), Failure), value
+
+    lines = ["export {};", result.typescript_schema_str]
+    names = iter(range(len(accepted) + len(rejected)))
+    lines += [f"const input{next(names)}: {target.__name__} = {json.dumps(value)};" for value in accepted]
+    for value in rejected:
+        lines += ["// @ts-expect-error", f"const input{next(names)}: {target.__name__} = {json.dumps(value)};"]
+    compile_strictly("\n".join(lines), tmp_path)
+    return result.typescript_schema_str
+
+
+@dataclass
+class SelfBase:
+    counts: dict[Literal["a"], int]
+    child: Self | None = None
+    children: list[Self] = field(default_factory=list)
+
+
+@dataclass
+class SelfChild(SelfBase):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+@dataclass
+class SelfGrandchild(SelfChild):
+    pass
+
+
+@dataclass
+class SelfInitVariable:
+    counts: dict[Literal["a"], int]
+    child: InitVar[Self | None] = None
+
+
+@dataclass
+class SelfInitVariableChild(SelfInitVariable):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+class SelfTypedDict(TypedDict):
+    counts: dict[Literal["a"], int]
+    child: NotRequired[Annotated[Self | None, "The next one"]]
+
+
+class SelfTypedDictChild(SelfTypedDict):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+class SelfTypedDictGrandchild(SelfTypedDictChild):
+    pass
+
+
+class SelfOtherTypedDict(TypedDict):
+    counts: dict[Literal["b"], int]
+    child: NotRequired[Annotated[Self | None, "The next one"]]
+
+
+class SelfTwoTypedDicts(SelfTypedDict, SelfOtherTypedDict):  # type: ignore
+    pass
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (SelfChild, 'extends Omit<SelfBase, "counts" | "child" | "children"> {'),
+        (SelfGrandchild, "interface SelfGrandchild extends SelfChild {"),
+        (SelfInitVariableChild, 'extends Omit<SelfInitVariable, "counts" | "child"> {'),
+        (SelfTypedDictChild, 'extends Omit<SelfTypedDict, "counts" | "child"> {'),
+        (SelfTypedDictGrandchild, "interface SelfTypedDictGrandchild extends SelfTypedDictChild {"),
+        (SelfTwoTypedDicts, 'extends Omit<SelfTypedDict, "counts" | "child">, SelfOtherTypedDict {'),
+    ],
+)
+def test_inherited_self_follows_the_redeclared_keys(target: type[Any], expected: str, tmp_path: Path) -> None:
+    new, old = {"counts": {"b": 1}}, {"counts": {"a": 1}}
+    schema = check_inputs(target, [new, {**new, "child": new}, {**new, "child": None}], [old, {**new, "child": old}], tmp_path)
+    assert expected in schema
+
+
+def test_redeclared_self_keeps_its_comment() -> None:
+    schema = python_type_to_typescript_schema(SelfTypedDictChild).typescript_schema_str
+    assert schema.count("    // The next one\n    child?: this | null;\n") == 2
+
+
+@dataclass
+class Root(Generic[T]):
+    counts: dict[T, int]
+
+
+@dataclass
+class LeftRoot(Root[Literal["a"]]):
+    pass
+
+
+@dataclass
+class RightRoot(Root[Literal["b"]]):
+    pass
+
+
+@dataclass
+class SameRoot(Root[Literal["a"]]):
+    pass
+
+
+@dataclass
+class ForwardedRoot(Root[T], Generic[T]):
+    pass
+
+
+@dataclass
+class LeftAndRight(LeftRoot, RightRoot):  # type: ignore
+    pass
+
+
+@dataclass
+class ForwardedAndRight(ForwardedRoot[Literal["a"]], RightRoot):  # type: ignore
+    pass
+
+
+@dataclass
+class LeftAndSame(LeftRoot, SameRoot):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("target", "expected"),
+    [
+        (LeftAndRight, 'interface LeftAndRight extends LeftRoot, Omit<RightRoot, "counts"> {'),
+        (ForwardedAndRight, 'interface ForwardedAndRight extends ForwardedRoot<"a">, Omit<RightRoot, "counts"> {'),
+        (LeftAndSame, "interface LeftAndSame extends LeftRoot, SameRoot {"),
+    ],
+)
+def test_shared_generic_field_uses_the_arguments_of_each_base(target: type[Any], expected: str, tmp_path: Path) -> None:
+    # Pydantic doesn't bind the `T` of a standard dataclass that is inherited as `Root[...]`,
+    # so only the schema knows that the other keys are not allowed.
+    schema = check_inputs(target, [{"counts": {"a": 1}}, {"counts": {}}], [{}], tmp_path)
+    assert expected + '\n    counts: globalThis.Partial<Record<"a", number>>;\n' in schema
+
+
+@dataclass
+class Box(Generic[T]):
+    item: T
+
+
+@dataclass
+class TextBox:
+    box: Box[str]
+
+
+@dataclass
+class NestedTextBox:
+    box: list[Box[Box[str]]]
+
+
+class TextBoxDict(TypedDict):
+    box: Box[str]
+
+
+# A class with this name can't be used together with an `Omit`.
+NarrowBox: Any = make_dataclass("Omit", [("box", Box[Literal["a"]])], bases=(TextBox,))
+NarrowNestedBox: Any = make_dataclass("Omit", [("box", list[Box[Box[Literal["a"]]]])], bases=(NestedTextBox,))
+
+
+class NarrowBoxDict(TextBoxDict):
+    box: Box[Literal["a"]]  # type: ignore
+
+
+@pytest.mark.parametrize(
+    ("target", "accepted", "rejected"),
+    [
+        (NarrowBox, {"item": "a"}, {"item": "b"}),
+        (NarrowNestedBox, [{"item": {"item": "a"}}], [{"item": {"item": "b"}}]),
+        (NarrowBoxDict, {"item": "a"}, {"item": "b"}),
+    ],
+)
+def test_narrower_type_arguments_are_not_projected(target: type[Any], accepted: Any, rejected: Any, tmp_path: Path) -> None:
+    schema = check_inputs(target, [{"box": accepted}], [{"box": rejected}], tmp_path)
+    assert "Omit<" not in schema
+
+
+@dataclass
+class NumberBox(TextBox):
+    box: Box[int]  # type: ignore
+
+
+def test_other_type_arguments_are_projected(tmp_path: Path) -> None:
+    schema = check_inputs(NumberBox, [{"box": {"item": 1}}], [{"box": {"item": "a"}}], tmp_path)
+    assert 'interface NumberBox extends Omit<TextBox, "box"> {' in schema
+
+
+@dataclass
+class RequiredInteger:
+    value: int
+
+
+@dataclass
+class DefaultedInteger(RequiredInteger):
+    value: int = 1
+
+
+@dataclass
+class IntegerNode:
+    node: RequiredInteger
+
+
+@dataclass
+class DefaultedNode(IntegerNode):
+    node: DefaultedInteger  # type: ignore
+
+
+def test_nested_override_with_a_default_is_projected(tmp_path: Path) -> None:
+    schema = check_inputs(DefaultedNode, [{"node": {}}, {"node": {"value": 2}}], [{}, {"node": {"value": "a"}}], tmp_path)
+    assert 'interface DefaultedNode extends Omit<IntegerNode, "node"> {' in schema
+
+
+@pytest.mark.parametrize(
+    ("source", "version", "expected", "nested"),
+    [
+        pytest.param(
+            """
+type K = Literal["a"]
+Allowed = K
+class Bag[K](TypedDict):
+    data: dict[Allowed, K]
+class Target(TypedDict):
+    value: Bag[int]
+""",
+            (3, 12),
+            'data: globalThis.Partial<Record<"a", K>>;',
+            True,
+            id="hidden",
+        ),
+        pytest.param(
+            # The field is only inherited here, but the interface declares it again.
+            """
+type K = Literal["a"]
+Allowed = K
+@dataclass
+class Base:
+    data: dict[Allowed, int]
+@dataclass
+class Bag[K](Base):
+    item: K | None = None
+@dataclass
+class Target:
+    value: Bag[int]
+""",
+            (3, 12),
+            '    item?: K | null;',
+            True,
+            id="hidden in a subclass",
+        ),
+        pytest.param(
+            """
+type K = Literal["a"]
+Id = NewType("Id", K)
+type Bag[K] = dict[Id, K]
+class Target(TypedDict):
+    data: Bag[int]
+""",
+            (3, 12),
+            'type Bag<K> = globalThis.Partial<Record<"a", K>>',
+            False,
+            id="hidden in an alias",
+        ),
+        pytest.param(
+            """
+type K = Literal["a"]
+Allowed = K
+type Wrapped[K] = Allowed
+class Target(TypedDict):
+    data: dict[Wrapped[int], int]
+""",
+            (3, 12),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="hidden in the key",
+        ),
+        pytest.param(
+            """
+type Key[T = str] = Annotated[Literal["a"], T]
+class Target(TypedDict):
+    data: dict[Key, int]
+""",
+            (3, 13),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="no arguments",
+        ),
+        pytest.param(
+            """
+type Key[T = str] = Annotated[Literal["a"], T]
+type Outer = Key
+class Target(TypedDict):
+    data: dict[Outer, int]
+""",
+            (3, 13),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="no arguments in an alias",
+        ),
+        pytest.param(
+            """
+type Key[T = Literal["a"]] = T
+class Target(TypedDict):
+    data: dict[Key, int]
+""",
+            (3, 13),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="default argument",
+        ),
+        pytest.param(
+            """
+type K = Literal["a"]
+class Bag[T](TypedDict):
+    data: dict[K, T]
+class Target(TypedDict):
+    value: Bag[int]
+""",
+            (3, 12),
+            'data: globalThis.Partial<Record<K, T>>;',
+            True,
+            id="not hidden",
+        ),
+    ],
+)
+def test_key_alias_that_has_no_usable_name(
+    source: str, version: tuple[int, int], expected: str, nested: bool, tmp_path: Path
+) -> None:
+    if sys.version_info < version:
+        pytest.skip(f"requires python {version[0]}.{version[1]} or higher")
+
+    namespace: dict[str, Any] = {
+        "__name__": "alias_keys", "Annotated": Annotated, "Literal": Literal, "NewType": NewType,
+        "TypedDict": TypedDict, "dataclass": dataclass,
+    }
+    exec(source, namespace)
+    accepted: list[Any] = [{"data": {"a": 1}}, {"data": {}}]
+    rejected: list[Any] = [{"data": {"b": 1}}]
+    if nested:
+        accepted, rejected = ([{"value": value} for value in values] for values in (accepted, rejected))
+    assert expected in check_inputs(namespace["Target"], accepted, rejected, tmp_path)

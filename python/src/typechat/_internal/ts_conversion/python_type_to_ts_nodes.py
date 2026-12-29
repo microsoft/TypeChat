@@ -248,35 +248,87 @@ def _substitute_type_arguments(type_hint: Any, type_arguments: dict[object, obje
     return type_hint[tuple(type_arguments.get(type_param, type_param) for type_param in type_params)]
 
 
-def _allows_only_string_literals(type_hint: object) -> bool:
-    """Whether every value of `type_hint` is a string `Literal`, looking through annotations, unions, aliases, and `NewType`s."""
-    # The answer for an alias depends only on the answers for its arguments. Looking each combination
+def _string_literal_values(type_hint: object) -> tuple[str, ...] | None:
+    """
+    The values of a type made only of string `Literal`s, looking through annotations, unions,
+    aliases, and `NewType`s. This is `None` for any other type.
+    """
+    # The values of an alias depend only on the values of its arguments. Looking each combination
     # up once keeps shared aliases fast, and ends recursive ones even when their arguments keep growing.
-    answers: dict[object, bool] = {}
+    known: dict[object, tuple[str, ...] | None] = {}
 
-    def visit(hint: object, parameters: dict[object, bool]) -> bool:
+    def visit(hint: object, parameters: dict[object, tuple[str, ...] | None]) -> tuple[str, ...] | None:
         if isinstance(hint, TypeVar):
-            return parameters.get(hint, False)
+            return parameters.get(hint)
         if is_new_type(hint):
             return visit(hint.__supertype__, parameters)
         origin, arguments = get_origin(hint), get_args(hint)
         if origin is Annotated:
             return visit(arguments[0], parameters)
         if origin is Union or origin is UnionType:
-            return all(visit(member, parameters) for member in arguments)
+            merged: dict[str, None] = {}
+            for member in arguments:
+                values = visit(member, parameters)
+                if values is None:
+                    return None
+                merged.update(dict.fromkeys(values))
+            return tuple(merged)
         if origin is Literal:
-            return all(isinstance(value, str) for value in arguments)
+            return arguments if all(isinstance(value, str) for value in arguments) else None
         alias = origin or hint
         if not is_type_alias_type(alias):
-            return False
-        argument_answers = tuple(visit(argument, parameters) for argument in arguments)
-        application = (alias, argument_answers)
-        if application not in answers:
-            answers[application] = False  # What a recursive use of the alias finds.
-            answers[application] = visit(alias.__value__, dict(zip(alias.__type_params__, argument_answers)))
-        return answers[application]
+            return None
+        bound: dict[object, tuple[str, ...] | None] = {}
+        for index, parameter in enumerate(alias.__type_params__):
+            if index < len(arguments):
+                bound[parameter] = visit(arguments[index], parameters)
+            else:
+                bound[parameter] = visit(getattr(parameter, "__default__", None), bound)
+        application = (alias, tuple(bound.values()))
+        if application not in known:
+            known[application] = None  # What a recursive use of the alias finds.
+            known[application] = visit(alias.__value__, bound)
+        return known[application]
 
     return visit(type_hint, {})
+
+
+def _can_refer_to_aliases(type_hint: object, type_parameter_names: set[str]) -> bool:
+    """
+    Whether TypeScript can use the names in `type_hint` inside a declaration with these type parameters.
+
+    A type parameter hides an alias with the same name, and a generic alias needs its type arguments.
+    The same goes for the definitions of the aliases, which have type parameters of their own.
+    """
+    pending: list[tuple[object, set[str]]] = [(type_hint, type_parameter_names)]
+    seen: set[object] = set()
+    while pending:
+        hint, names = pending.pop()
+        if is_new_type(hint):
+            pending.append((hint.__supertype__, names))
+            continue
+        origin, arguments = get_origin(hint), get_args(hint)
+        if origin is Literal:
+            continue
+        if origin is Annotated:
+            arguments = arguments[:1]
+        pending.extend((argument, names) for argument in arguments)
+        target = origin or hint
+        # On Python 3.14, `Union` is a class too.
+        if origin is Union or origin is UnionType or not is_python_type_or_alias(target):
+            continue
+        if target.__name__ in names or len(arguments) < len(_type_parameters(cast(type, target))):
+            return False
+        if is_type_alias_type(target) and target not in seen:
+            seen.add(target)
+            pending.append((target.__value__, {parameter.__name__ for parameter in target.__type_params__}))
+    return True
+
+
+def _mentions_self(type_hint: object) -> bool:
+    if isinstance(type_hint, InitVar):
+        return _mentions_self(cast(Any, type_hint).type)
+    return type_hint is Self or any(_mentions_self(argument) for argument in get_args(type_hint))
 
 
 def _item_type(type_hint: Any) -> Any:
@@ -291,13 +343,14 @@ def _bind_type_arguments(origin: type, type_args: tuple[object, ...]) -> dict[ob
     return dict(zip(type_params, type_args)) if len(type_params) == len(type_args) else {}
 
 
-def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]:
+def _inherited_type_arguments(py_type: Any) -> dict[type, dict[object, object]]:
     """
-    Map each base class of `py_type` to the type arguments it is inherited with.
+    Map each base class of `py_type`, and the class itself, to the type arguments it has there.
 
-    For `class IntBox(Box[int])` where `Box` is generic in `T`, this is `{Box: {T: int}}`.
+    For `class IntBox(Box[int])` where `Box` is generic in `T`, this is `{IntBox: {}, Box: {T: int}}`.
     """
-    result: dict[type, dict[object, object]] = {}
+    cls: type = get_origin(py_type) or py_type
+    result: dict[type, dict[object, object]] = {cls: _bind_type_arguments(cls, get_args(py_type))}
 
     def visit(current: type, current_type_arguments: dict[object, object]) -> None:
         for base in get_original_bases(current):
@@ -309,7 +362,7 @@ def _inherited_type_arguments(py_type: type) -> dict[type, dict[object, object]]
             result[origin] = type_arguments
             visit(origin, type_arguments)
 
-    visit(py_type, {})
+    visit(cls, result[cls])
     return result
 
 
@@ -486,6 +539,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     # Keep the arguments of each alias application when comparing inherited fields.
     referenced_types: dict[str, TypeReferenceTarget] = {}
     omit_context: str | None = None
+    # The names of the type parameters of the declaration that is being written.
+    type_parameter_names: set[str] = set()
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
 
@@ -640,8 +695,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
         if is_generic(py_type):
             reference = generic_alias_to_type_reference(py_type)
-            if is_type_alias_type(py_type_to_declare):
-                referenced_types[ts_type_to_str(reference)] = py_type
+            referenced_types[ts_type_to_str(reference)] = py_type
             return reference
 
         if is_python_type_or_alias(py_type):
@@ -709,9 +763,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 # Currently, we naively assume all dicts are string-keyed
                 # unless they're annotated with `int` or `float` (note: not `int | float`)
                 # or with string literals.
-                key_type_arg, value_type_arg = get_type_argument_nodes(py_type, 2, AnyTypeReferenceNode)
                 key_type = next(iter(get_args(py_type)), None)
-                if _allows_only_string_literals(key_type):
+                keys = _string_literal_values(key_type)
+                if keys is not None and not _can_refer_to_aliases(key_type, type_parameter_names):
+                    py_type = origin[cast(Any, Literal)[keys], get_args(py_type)[1]]
+                key_type_arg, value_type_arg = get_type_argument_nodes(py_type, 2, AnyTypeReferenceNode)
+                if keys is not None:
                     # A dict does not have to contain every key that its type allows.
                     # `globalThis` is needed when the schema has its own type named `Partial`.
                     record = TypeReferenceNode(IdentifierNode("Record"), [key_type_arg, value_type_arg])
@@ -856,7 +913,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     def is_assignable(source: TypeNode, target: TypeNode) -> bool:
         """
         Whether TypeScript certainly accepts a `source` where it expects a `target`.
-        Class references with different type arguments are not looked into.
+        A class with different type arguments is compared by those arguments.
 
         A pair counts as true while it is being compared, since recursive types meet it again.
         If it turns out false, what was found true meanwhile may rest on it, and is forgotten.
@@ -919,8 +976,16 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 )
                 has_common_key = bool(keys & other_keys or "string" in keys | other_keys)
                 return has_common_key and is_assignable(record[1], other_record[1])
+            case TypeReferenceNode(IdentifierNode(name), [*arguments]), TypeReferenceNode(
+                IdentifierNode(other_name), [*other_arguments]
+            ) if name == other_name and isinstance(get_origin(referenced_types.get(ts_type_to_str(sources[0]))), type):
+                # An interface only uses its type parameters in properties, which can be narrowed.
+                return all(is_assignable(a, b) for a, b in zip(arguments, other_arguments, strict=True))
             case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
-                cls, other_cls = referenced_types.get(name), referenced_types.get(other_name)
+                cls, other_cls = (
+                    get_origin(reference) or reference
+                    for reference in (referenced_types.get(name), referenced_types.get(other_name))
+                )
                 if not isinstance(cls, type) or not isinstance(other_cls, type):
                     return False
                 properties, other_properties = interface_properties(cls), interface_properties(other_cls)
@@ -1075,11 +1140,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         return {name: _substitute_type_arguments(hint, type_arguments) for name, hint in items.items()}
 
     def declare_type(py_type: object):
-        nonlocal omit_context
+        nonlocal omit_context, type_parameter_names
         if (is_typeddict(py_type) or is_dataclass(py_type)) and isinstance(py_type, type):
             comment = py_type.__doc__ or ""
 
             type_params = [TypeParameterDeclarationNode(param.__name__) for param in input_parameters(py_type)] or None
+            type_parameter_names = {parameter.name for parameter in type_params or []}
             # The merged annotations follow the MRO, but with multiple inheritance the
             # winning dataclass field can come from a class later in it.
             annotated_members = member_hints(py_type)
@@ -1099,6 +1165,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             properties: list[PropertyDeclarationNode | IndexSignatureDeclarationNode] = []
             projected_fields: dict[str, None] = {}
             projected_fields_by_base: list[dict[str, None]] = [{} for _ in raw_but_filtered_bases]
+            # The properties with `Self` that are left to the base interfaces.
+            inherited_self_types: dict[str, tuple[Any, bool]] = {}
             if is_typeddict(py_type):
                 required_keys = cast(TypeOfTypedDict, py_type).__required_keys__
                 for attr_name, type_hint in annotated_members.items():
@@ -1109,6 +1177,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         required == (attr_name in cast(TypeOfTypedDict, base).__required_keys__)
                         for base, _ in base_items
                     ):
+                        if _mentions_self(type_hint):
+                            inherited_self_types[attr_name] = (type_hint, not required)
                         continue
 
                     prop = declare_property(
@@ -1196,12 +1266,15 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             if (
                                 base_field is None
                                 or _is_computed(base_field)
-                                or (base_field is field and base_owner is owner)
                                 or base_hint is ClassVar
                                 or get_origin(base_hint) is ClassVar
                             ):
                                 continue
-                            base_type = _substitute_type_arguments(base_hint, inherited_type_arguments.get(base_owner, {}))
+                            # Two bases can inherit the same field with different type arguments.
+                            base_type_arguments = _inherited_type_arguments(raw_but_filtered_bases[index])
+                            base_type = _substitute_type_arguments(base_hint, base_type_arguments.get(base_owner, {}))
+                            if base_field is field and base_owner is owner and hints_match(declared_type, base_type):
+                                continue
                             base_optional = not(base_field.default is MISSING and base_field.default_factory is MISSING)
                             if (base_optional or not optional) and satisfies(py_type, declared_type, base_type):
                                 continue
@@ -1217,6 +1290,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             and attr_name not in projected_fields
                             and (optional or not bases_disagree)
                         ):
+                            if _mentions_self(cast(object, type_hint)):
+                                type_hint = _substitute_type_arguments(
+                                    init_var_type(py_type, attr_name), inherited_type_arguments.get(owner, {})
+                                )
+                                inherited_self_types[attr_name] = (type_hint, optional)
                             continue
                     if type_hint is InitVar:
                         type_hint = cast(Any, Any)
@@ -1230,6 +1308,20 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     )
                     prop = declare_property(attr_name, type_hint, is_typeddict_attribute=False, optionality_default=optional, fallback_comment=inline_comments.get(attr_name, ""))
                     properties.append(prop)
+
+            # `Omit<Base, ...>` ties each `Self` in it to `Base`, so declare those properties again.
+            if projected_fields or any(projected_fields_by_base):
+                for attr_name, (type_hint, optional) in inherited_self_types.items():
+                    error_count = len(errors)
+                    properties.append(declare_property(
+                        attr_name, type_hint, is_typeddict_attribute=is_typeddict(py_type), optionality_default=optional
+                    ))
+                    del errors[error_count:]  # The base interface reports them.
+                self_types = {prop.name for prop in properties if isinstance(prop, PropertyDeclarationNode)
+                              and _mentions_self(annotated_members[prop.name])}
+                for projected, (_, base_hints) in zip(projected_fields_by_base, base_type_hints):
+                    if projected or projected_fields:
+                        projected.update((name, None) for name in annotated_members if name in self_types and name in base_hints)
 
             projected_by_base = [{**projected_fields, **projected} for projected in projected_fields_by_base]
             if any(projected_by_base):
@@ -1258,6 +1350,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             return InterfaceDeclarationNode(py_type.__name__, None, "", None, [])
         if is_type_alias_type(py_type):
             type_params = [TypeParameterDeclarationNode(type_param.__name__) for type_param in py_type.__type_params__]
+            type_parameter_names = {parameter.name for parameter in type_params}
 
             reserve_name(py_type)
 
