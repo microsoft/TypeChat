@@ -156,7 +156,9 @@ describe("getZodSchemaAsTypeScript", () => {
             const Node = z.union([z.number(), Tree]);
             const K: z.ZodType = z.union([z.string(), z.partialRecord(z.enum(["a", "b"]), z.lazy(() => K))]);
             const Count: z.ZodType = z.union([z.string(), z.record(z.coerce.number(), z.lazy(() => Count))]);
-            const out = schemasOf({ Json, Tree, Node, K, Count });
+            const Twice: z.ZodType = z.union([z.string(), z.record(z.string(), z.lazy(() => z.lazy(() => Twice)))]);
+            const out = schemasOf({ Json, Tree, Node, K, Count, Twice });
+            assert.match(out, /type Twice = string \| \{ \[key: string\]: Twice \};/);
             assert.match(out, /type Json = string \| number \| boolean \| null \| Json\[\] \| \{ \[key: string\]: Json \};/);
             assert.match(out, /type Tree = \{ \[key: string\]: Node \};/);
             assert.match(out, /type K = string \| \{ \[K2 in "a" \| "b"\]\?: K \};/);
@@ -168,10 +170,15 @@ describe("getZodSchemaAsTypeScript", () => {
             const Pair: z.ZodType = z.union([z.string(), z.tuple([z.lazy(() => Pair), z.string()]).readonly()]);
             const Frozen: z.ZodType = z.lazy(() => Items).readonly();
             const Items = z.array(Frozen);
-            const out = schemasOf({ List, Pair, Frozen, Items });
+            const Row = z.tuple([z.string(), z.lazy(() => Rows).nullable()]);
+            const Rows: z.ZodType = Row.readonly();
+            const Wrapped: z.ZodType = z.union([z.string(), z.lazy(() => z.array(Wrapped).nullable()).readonly()]);
+            const out = schemasOf({ List, Pair, Frozen, Items, Row, Rows, Wrapped });
             assert.match(out, /type List = string \| \(readonly \(List\)\[\]\);/);
             assert.match(out, /type Pair = string \| \(readonly \[Pair, string\]\);/);
-            assert.match(out, /type Frozen = any;/);
+            assert.match(out, /type Frozen = \(readonly Frozen\[\]\);/);
+            assert.match(out, /type Rows = \(readonly \[string, Rows \| null\]\);/);
+            assert.match(out, /type Wrapped = string \| \(\(readonly Wrapped\[\]\) \| null\);/);
         });
 
         it("keeps Record for a record that is not recursive or is inside an object", () => {

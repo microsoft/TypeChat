@@ -661,7 +661,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "optional": case "nullable": case "default": return refers(def.innerType);
             case "pipe": return refers(def.in);
             case "readonly": return refers(def.innerType, true);
-            case "lazy": return !inLazy && refers(getLazyInner(type as z.ZodType), inReadonly, true);
+            case "lazy": {
+                const inner = getLazyInner(type as z.ZodType);
+                return (!inLazy || namedTypes.has(getTypeIdentity(inner))) && refers(inner, inReadonly, true);
+            }
             case "record": return throughRecords && refers(def.valueType, false);
             case "array": return inReadonly && refers(def.element, false);
             case "tuple": return inReadonly && [...def.items, ...(def.rest ? [def.rest] : [])].some(item => refers(item, false));
@@ -727,16 +730,47 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendReadonlyType(readonlyType: z.ZodType) {
-        const inner = (readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType;
-        if (refersToDeclaredAlias(inner, false, true)) {
-            const kind = getTypeKind(inner);
-            if ((kind !== "array" && kind !== "tuple") || namedTypes.has(getTypeIdentity(inner))) return append("any");
-            append("(readonly ");
-            appendType(inner);
-            return append(")");
+        appendReadonlyInput((readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType);
+    }
+
+    function appendReadonlyInput(type: z.core.$ZodType, visited: readonly object[] = []): void {
+        if (!refersToDeclaredAlias(type, false, true)) {
+            append("Readonly<");
+            appendType(type as z.ZodType);
+            return append(">");
         }
-        append("Readonly<");
-        appendType(inner);
-        append(">");
+        // Write the arrays and tuples out, even if they are named. `any` is left for a type that is only itself.
+        const identity = getTypeIdentity(type);
+        if (visited.includes(identity)) return append("any");
+        const path = [...visited, identity];
+        const def = getTypeDef(type);
+        switch (def.type) {
+            case "array": case "tuple":
+                append("(readonly ");
+                appendTypeDefinition(type as z.ZodType);
+                return append(")");
+            case "default": case "readonly": return appendReadonlyInput(def.innerType, path);
+            case "pipe": return appendReadonlyInput(def.in, path);
+            case "lazy": {
+                const inner = getLazyInner(type as z.ZodType);
+                if (lazyDepth && !namedTypes.has(getTypeIdentity(inner))) return append("any");
+                lazyDepth++;
+                appendReadonlyInput(inner, path);
+                lazyDepth--;
+                return;
+            }
+            case "optional": case "nullable":
+                append("(");
+                appendReadonlyInput(def.innerType, path);
+                return append(def.type === "optional" ? " | undefined)" : " | null)");
+            case "union":
+                append("(");
+                def.options.forEach((option, i) => {
+                    if (i) append(" | ");
+                    appendReadonlyInput(option, path);
+                });
+                return append(")");
+            default: return append("any");
+        }
     }
 }
