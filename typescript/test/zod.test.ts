@@ -772,6 +772,28 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.equal(calls, 0, "schema emission must not run lazy factories");
         });
 
+        it("does not run the factory of a lazy field in a branch", () => {
+            let calls = 0;
+            const lazy = z.lazy(() => { calls++; return z.string(); });
+            const fields = [
+                lazy, lazy.optional(), lazy.nullable(), lazy.prefault("add"), lazy.readonly(), lazy.transform(value => value),
+                z.union([z.literal("add"), lazy]), z.intersection(z.string(), lazy), z.tuple([lazy.optional()]), z.record(z.string(), lazy)
+            ];
+            const Remove = z.object({ kind: z.literal("remove"), id: z.string() });
+            for (const field of fields) {
+                const Payload = z.object({ kind: z.literal("add").prefault("add"), payload: field });
+                const Tag = z.object({ kind: field, amount: z.number() });
+                for (const Add of [Payload, Tag]) {
+                    for (const options of [undefined, { unionFallback: true }]) {
+                        const Action = z.discriminatedUnion("kind", [asBranch(Add), Remove], options);
+                        schemasOf({ Action });
+                        schemasOf({ Add, Remove, Action });
+                    }
+                }
+            }
+            assert.equal(calls, 0, "schema emission must not run lazy factories");
+        });
+
         it("requires the tag when a lazy branch could accept a missing one", () => {
             const Add = z.object({ kind: z.literal("add").optional(), type: z.literal("a"), amount: z.number() });
             const Remove = z.object({ kind: z.literal("remove").optional(), type: z.literal("r"), id: z.string() });
