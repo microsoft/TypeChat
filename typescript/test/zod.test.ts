@@ -531,6 +531,8 @@ describe("getZodSchemaAsTypeScript", () => {
                 Strings: B.and(z.record(z.xor([z.string(), z.string()]), n)),
                 Fresh: z.record(z.xor([z.string(), z.literal("b")]), n).and(z.object({ b: z.number() })),
                 Method: z.partialRecord(z.xor([z.literal("a"), z.literal("toString")]), n),
+                UnknownValue: z.partialRecord(z.xor([z.literal("valueOf"), z.literal("a")]), z.unknown()),
+                AnyValue: z.partialRecord(z.xor([z.literal("valueOf"), z.literal("a")]), z.any()),
                 Proto: z.record(z.xor([z.string(), z.literal("__proto__")]), n),
             };
             const checks = [
@@ -542,6 +544,12 @@ describe("getZodSchemaAsTypeScript", () => {
                 ["Fresh", { b: 1, x: 2 }],
                 ["Method", { other: 1 }],
                 ["Method", { toString: 1 }],
+                ["UnknownValue", 1],
+                ["UnknownValue", true],
+                ["UnknownValue", { valueOf: 1 }],
+                ["AnyValue", 1],
+                ["AnyValue", false],
+                ["AnyValue", { valueOf: false }],
                 ["Proto", { ["__proto__"]: 1 }],
             ] as const;
             const assignments = checks.map(([name, input], i) => {

@@ -782,15 +782,15 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             // still need at least one property in common.
             append("({ [globalThis.Symbol.iterator]?: never; __proto__?: unknown }");
             const inherited = [...counts.keys()].some(name => name in Object.prototype);
-            if (inherited) {
-                // Intersecting with object disables TypeScript's weak type check
-                // for unrelated variables. A primitive's valueOf returns a primitive.
-                append(" & { valueOf?: (() => object)");
-                if (unique.includes("valueOf")) {
-                    append(" | ");
-                    appendType(record.valueType as z.ZodType);
-                }
-                append(" }");
+            if (unique.includes("valueOf")) {
+                // A declared valueOf may accept anything. Keep the object
+                // constraint independent of its value schema.
+                append(" & object");
+            }
+            else if (inherited) {
+                // A primitive's valueOf returns a primitive. Keep this guard
+                // optional to preserve the weak type check for unrelated objects.
+                append(" & { valueOf?: () => object }");
             }
             if (unique.length) {
                 append(" & ");
