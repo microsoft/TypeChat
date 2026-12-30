@@ -954,6 +954,54 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("distinguishes an absent property from a forwarded undefined", () => {
+            let calls = 0;
+            const Order = z.object({
+                // Absence forwarded through the pipe is still absence, so
+                // exactOptional accepts omission but not an explicit undefined.
+                exact: z.string().optional().pipe(z.string().exactOptional()),
+                // A forwarded absence reaches the default inside nonoptional,
+                // which supplies a value; a directly absent property cannot.
+                gift: z.string().optional().pipe(z.string().default(() => { calls++; return "SAVE"; }).nonoptional()),
+                // A refinement cannot replace the forwarded absence, so the
+                // downstream string stage still rejects omission.
+                refined: z.string().optional().refine(() => { calls++; return true; }).pipe(z.string()).nullable(),
+                // The description survives even though the pipe makes the
+                // property required.
+                sku: z.string().optional().describe("Customer SKU").pipe(z.string()),
+                // Whether the optional wrapper forwards the default-then-
+                // transform value is version-dependent (Zod 4.6.7 produces
+                // { versioned: 4 } for {}, 4.4.3 rejects omission), so the
+                // property stays required across the supported range.
+                versioned: z.string().default(() => { calls++; return "SAVE"; }).transform(s => { calls++; return s.length; }).optional().pipe(z.number()),
+            });
+            const out = getZodSchemaAsTypeScript({ Order });
+            assert.equal(calls, 0, "schema emission must not evaluate defaults, transforms, or refinements");
+            assert.match(out, /exact\?: string \| undefined;/);
+            assert.match(out, /gift\?: string \| undefined;/);
+            assert.match(out, /refined: string \| undefined \| null;/);
+            assert.match(out, /sku: string \| undefined; \/\/ Customer SKU/);
+            assert.match(out, /versioned: string \| undefined;/);
+            assert.ok(Order.safeParse({ refined: null, sku: "example", versioned: "SAVE" }).success);
+            assert.deepEqual(
+                Order.parse({ refined: null, sku: "example", versioned: "SAVE" }),
+                { gift: "SAVE", refined: null, sku: "example", versioned: 4 }
+            );
+            assert.ok(!Order.safeParse({ exact: undefined, refined: null, sku: "example", versioned: "SAVE" }).success);
+            assert.ok(!Order.safeParse({ sku: "example", versioned: "SAVE" }).success);
+            assert.ok(!Order.safeParse({ refined: null, versioned: "SAVE" }).success);
+            generatedSchemas.push(`${out}
+                const omitted: Order = { refined: null, sku: "example", versioned: "SAVE" };
+                const full: Order = { exact: "SAVE", gift: "SAVE", refined: "SAVE", sku: "example", versioned: "SAVE" };
+                // @ts-expect-error refined cannot be omitted: the pipe's second stage rejects the forwarded absence
+                const omittedRefined: Order = { sku: "example", versioned: "SAVE" };
+                // @ts-expect-error sku cannot be omitted: the pipe's second stage rejects undefined
+                const omittedSku: Order = { refined: null, versioned: "SAVE" };
+                // @ts-expect-error versioned cannot be omitted on every supported Zod version
+                const omittedVersioned: Order = { refined: null, sku: "example" };
+            `);
+        });
+
         it("parenthesizes a nullable element type", () => {
             assert.match(schemaOf("T", z.array(z.number().nullable())), /type T = \(number \| null\)\[\];/);
         });

@@ -152,23 +152,13 @@ function isValidPropertyName(name: string): boolean {
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
 // The marker alone does not prove omission succeeds: a later pipe stage or a
 // nonoptional wrapper can still reject the undefined an optional stage forwards.
-// appendObjectType therefore also checks missingValue(type) !== "rejected",
-// with one exception: exactOptional accepts an absent property while rejecting
-// an explicit undefined, so the explicit-undefined analysis in missingValue
-// (which enumerated record values rely on) must not make it required.
-function isExactOptionalInput(type: z.ZodType): boolean {
-    const def = getTypeDef(type);
-    switch (def.type) {
-        case "optional":
-            return type._zod.traits.has("$ZodExactOptional");
-        case "nullable":
-        case "readonly":
-            return isExactOptionalInput(def.innerType as z.ZodType);
-        default:
-            return false;
-    }
-}
-
+// appendObjectType therefore also runs the absent-property analysis in
+// omissionResult below. That analysis is separate from missingValue, whose
+// explicit-undefined semantics enumerated record values rely on: an absent
+// property, an absence forwarded through a pipe stage, and an explicit
+// undefined are three different inputs (exactOptional accepts the first two
+// and rejects the third; a default inside nonoptional supplies a value for
+// the last two but cannot rescue a directly absent property).
 function findOptionalInput(type: z.ZodType): z.ZodType | undefined {
     const def = getTypeDef(type);
     switch (def.type) {
@@ -181,6 +171,29 @@ function findOptionalInput(type: z.ZodType): z.ZodType | undefined {
             return findOptionalInput(def.innerType as z.ZodType);
         case "pipe":
             return findOptionalInput(def.in as z.ZodType);
+    }
+}
+
+// A description can sit on any wrapper along the input path (for example
+// z.string().optional().describe("SKU").pipe(z.string())). Look it up
+// independently of whether the property ends up optional, so making a
+// property required never drops its comment.
+function findDescription(type: z.ZodType): string | undefined {
+    if (type.description) return type.description;
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "optional":
+        case "nullable":
+        case "readonly":
+        case "nonoptional":
+        case "default":
+        case "prefault":
+        case "catch":
+            return findDescription(def.innerType as z.ZodType);
+        case "pipe":
+            return findDescription(def.in as z.ZodType);
+        default:
+            return undefined;
     }
 }
 
@@ -210,6 +223,131 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // A refinement can invalidate a match, but cannot rescue a rejected input.
         return acceptsMissing(result) && getTypeDef(type).checks?.length ? "unknown" : result;
     });
+
+    // Absent-property analysis for object fields. The input distinguishes a
+    // directly absent property ("absent"), an absence forwarded through a
+    // pipe stage ("forwarded"), and an explicit undefined ("undefined").
+    // The result separates whether the input is accepted from what value, if
+    // any, is known to reach the next stage: a refinement can invalidate
+    // acceptance but cannot replace the value, so an unknown acceptance with
+    // a known forwarded absence still proves a downstream rejection. No
+    // default factory, transform, or refinement callback is ever invoked.
+    type OmissionInput = "absent" | "forwarded" | "undefined";
+    interface OmissionResult {
+        accept: "yes" | "unknown" | "no";
+        value: "absent" | "undefined" | "defaulted" | "handled" | "unknown";
+    }
+    function omissionResult(type: z.core.$ZodType, input: OmissionInput): OmissionResult {
+        const result = omissionResultInner(type, input);
+        // A refinement can invalidate a match, but cannot replace the value.
+        return result.accept === "yes" && getTypeDef(type).checks?.length
+            ? { accept: "unknown", value: result.value }
+            : result;
+    }
+    function omissionResultInner(type: z.core.$ZodType, input: OmissionInput): OmissionResult {
+        const def = getTypeDef(type);
+        switch (def.type) {
+            case "optional": {
+                if (type._zod.traits.has("$ZodExactOptional")) {
+                    // Absence (direct or forwarded) is accepted; an explicit
+                    // undefined is not.
+                    return input === "undefined" ? { accept: "no", value: "unknown" } : { accept: "yes", value: "absent" };
+                }
+                const inner = omissionResult(def.innerType, input);
+                if (inner.accept === "yes" && (inner.value === "defaulted" || inner.value === "handled")) {
+                    // Whether an optional wrapper preserves a value supplied
+                    // by an inner pipe is version-dependent (Zod 4.4.3 drops
+                    // a default-then-transform value that 4.6.7 forwards), so
+                    // only the acceptance is known, not the value.
+                    return getTypeDef(def.innerType).type === "pipe"
+                        ? { accept: "yes", value: "unknown" }
+                        : inner;
+                }
+                // The optional wrapper itself accepts absence and undefined.
+                return { accept: "yes", value: input === "undefined" ? "undefined" : "absent" };
+            }
+            case "default":
+                return { accept: "yes", value: "defaulted" };
+            case "prefault":
+                return isUnconstrainedPrimitive(def.innerType)
+                    ? { accept: "yes", value: "defaulted" }
+                    : { accept: "unknown", value: "unknown" };
+            case "nonoptional": {
+                // A directly absent property is rejected before the inner
+                // schema can supply a value. A forwarded absence or explicit
+                // undefined reaches the inner schema, so a default inside
+                // can still supply one.
+                if (input === "absent") return { accept: "no", value: "unknown" };
+                const inner = omissionResult(def.innerType, input);
+                return inner.accept !== "no" && (inner.value === "absent" || inner.value === "undefined")
+                    ? { accept: "no", value: "unknown" }
+                    : inner;
+            }
+            case "nullable":
+            case "readonly":
+                return omissionResult(def.innerType, input);
+            case "pipe": {
+                const stage = omissionResult(def.in, input);
+                if (stage.accept === "no") return stage;
+                if (stage.value === "absent" || stage.value === "undefined") {
+                    const next = omissionResult(def.out, stage.value === "absent" ? "forwarded" : "undefined");
+                    // A proven downstream rejection stands even when an
+                    // upstream refinement leaves acceptance unknown, because
+                    // the refinement cannot replace the forwarded value.
+                    if (next.accept === "no") return next;
+                    return stage.accept === "unknown" || next.accept === "unknown"
+                        ? { accept: "unknown", value: next.value }
+                        : next;
+                }
+                // A supplied value reaches the next stage. Reuse the
+                // explicit-undefined analysis for whether it is accepted
+                // there; a handled (transformed) value is not a proven
+                // rejection, while an unknown value cannot justify omission
+                // when a later stage is known to need one.
+                if (stage.accept === "yes" && (stage.value === "defaulted" || stage.value === "handled") && getTypeDef(def.out).type === "transform") {
+                    return { accept: "yes", value: "handled" };
+                }
+                const combined = missingValue(type);
+                if (combined === "rejected") return { accept: "no", value: "unknown" };
+                if (combined === "unknown") {
+                    return stage.value === "handled"
+                        ? { accept: "yes", value: "handled" }
+                        : { accept: "unknown", value: "unknown" };
+                }
+                return { accept: "yes", value: combined };
+            }
+            case "union": {
+                const results = def.options.map(option => omissionResult(option, input));
+                const accepted = results.filter(result => result.accept === "yes");
+                if (accepted.length && def.inclusive === false && (accepted.length > 1 || results.some(result => result.accept === "unknown"))) {
+                    return { accept: "unknown", value: "unknown" };
+                }
+                if (accepted.length) {
+                    return accepted.every(result => result.value === accepted[0].value)
+                        ? accepted[0]
+                        : { accept: "yes", value: "handled" };
+                }
+                return results.some(result => result.accept === "unknown")
+                    ? { accept: "unknown", value: "unknown" }
+                    : { accept: "no", value: "unknown" };
+            }
+            case "intersection": {
+                const left = omissionResult(def.left, input);
+                const right = omissionResult(def.right, input);
+                if (left.accept === "no" || right.accept === "no") return { accept: "no", value: "unknown" };
+                if (left.accept === "unknown" || right.accept === "unknown") return { accept: "unknown", value: "unknown" };
+                return left.value === right.value ? left : { accept: "yes", value: "handled" };
+            }
+            default: {
+                const missing = missingValue(type);
+                return missing === "rejected"
+                    ? { accept: "no", value: "unknown" }
+                    : missing === "unknown"
+                        ? { accept: "unknown", value: "unknown" }
+                        : { accept: "yes", value: missing };
+            }
+        }
+    }
     for (const [name, type] of entries) {
         if (result) {
             appendNewLine();
@@ -360,10 +498,15 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         for (let [name, type] of Object.entries((objectType._zod.def as z.core.$ZodObjectDef).shape) as [string, z.ZodType][]) {
             const propertyName = isValidPropertyName(name) ? name : JSON.stringify(name);
             const optionalMarker = findOptionalInput(type);
-            const optionalInput = optionalMarker && (missingValue(type) !== "rejected" || isExactOptionalInput(type)) ? optionalMarker : undefined;
+            // Omission is allowed unless it is proven rejected, or acceptance
+            // is unknown because the value a later stage needs is unknown
+            // (the version-dependent default-then-transform case).
+            const omission = optionalMarker ? omissionResult(type, "absent") : undefined;
+            const optionalInput = optionalMarker && omission!.accept !== "no" &&
+                !(omission!.accept === "unknown" && omission!.value === "unknown") ? optionalMarker : undefined;
             let inlineComment: string | undefined;
             if (optionalInput) {
-                const wrapperDescription = type.description ?? optionalInput.description;
+                const wrapperDescription = findDescription(type);
                 if (wrapperDescription) {
                     for (const line of wrapperDescription.split("\n")) {
                         append(`// ${line}`);
@@ -376,7 +519,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     type = (type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType;
                 }
             } else {
-                inlineComment = type.description;
+                inlineComment = findDescription(type);
                 append(propertyName);
             }
             append(": ");
