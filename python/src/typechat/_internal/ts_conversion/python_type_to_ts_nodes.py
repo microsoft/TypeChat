@@ -330,15 +330,15 @@ def _string_literal_values(type_hint: object) -> tuple[str, ...] | None:
             if parameter in used:
                 defaults[parameter] = getattr(parameter, "__default__", None)
                 used |= _parameters_in_values(defaults[parameter], known_parameters)
-        bound: dict[object, tuple[str, ...] | None] = {}
-        for index, parameter in enumerate(alias.__type_params__):
-            if index < len(arguments):
-                bound[parameter] = visit(arguments[index], parameters) if parameter in used else None
-            else:
-                bound[parameter] = visit(defaults.get(parameter), bound)
+        bound: dict[object, tuple[str, ...] | None] = {
+            parameter: visit(argument, parameters) if parameter in used else None
+            for parameter, argument in zip(alias.__type_params__, arguments)
+        }
         application = (alias, tuple(bound.values()))
         if application not in known:
-            known[application] = None  # What a recursive use of the alias finds.
+            known[application] = None  # What a recursive use of the alias finds, also in a default.
+            for parameter in alias.__type_params__[len(arguments):]:
+                bound[parameter] = visit(defaults.get(parameter), bound)
             known[application] = visit(alias.__value__, bound)
         return known[application]
 
@@ -568,7 +568,10 @@ def _substitute_type_nodes(type_node: TypeNode, arguments: dict[str, TypeNode]) 
         case TupleTypeNode(nodes):
             return TupleTypeNode([_substitute_type_nodes(node, arguments) for node in nodes])
         case ArrayTypeNode(element_type):
-            return ArrayTypeNode(_substitute_type_nodes(element_type, arguments))
+            element_type = _substitute_type_nodes(element_type, arguments)
+            if isinstance(element_type, UnionTypeNode):
+                return TypeReferenceNode(IdentifierNode("Array"), [element_type])
+            return ArrayTypeNode(element_type)
         case _:
             return type_node
 
@@ -836,7 +839,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 except NameError as exc:
                     errors.append(f"Cannot resolve '{exc.name}', which the keys of '{py_type}' depend on.")
                     return AnyTypeReferenceNode
-                if keys is not None and not _can_refer_to_aliases(key_type, type_parameter_names):
+                if keys is not None and len(get_args(py_type)) == 2 and not _can_refer_to_aliases(key_type, type_parameter_names):
                     py_type = origin[cast(Any, Literal)[keys], get_args(py_type)[1]]
                 key_type_arg, value_type_arg = get_type_argument_nodes(py_type, 2, AnyTypeReferenceNode)
                 if keys is not None:

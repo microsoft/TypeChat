@@ -852,6 +852,30 @@ def test_typed_dict_bases_that_write_a_key_differently(target: type[Any], declar
     assert "Omit<" not in schema
 
 
+@dataclass
+class ListsByParameter(Generic[T]):
+    counts: dict[T, list[T]]
+
+
+@dataclass
+class ListsByLiteral(ListsByParameter[Literal["small"]]):
+    pass
+
+
+def test_list_of_a_literal_type_argument(tmp_path: Path) -> None:
+    check_inputs(ListsByLiteral, [{"counts": {"small": ["small"]}}], [{"counts": {"small": "small"}}], tmp_path)
+
+
+SmallOf = TypeAliasType("SmallOf", Literal["small"], type_params=(T,))
+
+
+@pytest.mark.parametrize("arguments", [(), (int, bool)])
+def test_wrong_number_of_dict_arguments_is_reported(arguments: tuple[object, ...]) -> None:
+    annotation = cast(Any, dict)[(SmallOf, *arguments)]
+    result = python_type_to_typescript_schema(make_dataclass("Target", [("counts", annotation)]))
+    assert result.errors == [f"Expected '2' type arguments for '{annotation}'."]
+
+
 MethodName = Literal["small", "toString", "constructor"]
 
 
@@ -1137,6 +1161,17 @@ def test_key_alias_that_has_no_usable_name(
     if nested:
         accepted, rejected = ([{"value": value} for value in values] for values in (accepted, rejected))
     assert expected in check_inputs(namespace["Target"], accepted, rejected, tmp_path)
+
+
+def test_recursive_default_is_not_a_literal_key() -> None:
+    if sys.version_info < (3, 13):
+        pytest.skip("requires python 3.13 or higher")
+
+    namespace: dict[str, Any] = {"__name__": "alias_keys", "TypedDict": TypedDict, "Literal": Literal}
+    exec('type Key[T = Key] = Literal["small"] | T\nclass Target(TypedDict):\n    data: dict[Key, int]', namespace)
+    result = python_type_to_typescript_schema(namespace["Target"])
+    assert result.errors == []
+    assert "    data: Record<string, number>;\n" in result.typescript_schema_str
 
 
 def test_unknown_default_that_the_keys_need_is_reported() -> None:
