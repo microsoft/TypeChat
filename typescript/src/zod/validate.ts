@@ -44,6 +44,36 @@ function hasCustomLengthGuard(when: typeof lengthGuard) {
         Function.prototype.toString.call(when) !== Function.prototype.toString.call(lengthGuard));
 }
 
+// Both direct coercion and a later string stage see the same nine characters.
+function checkCoercedString(checks: NonNullable<z.core.$ZodStringDef["checks"]>): MissingValue {
+    const length = String(undefined).length;
+    let uncertain = false;
+    for (const check of checks) {
+        // A refinement can reject but cannot replace the string. Keep
+        // looking for a decisive length failure without invoking it.
+        const rule = (check as z.core.$ZodChecks)._zod.def;
+        if ("type" in rule && rule.type === "custom") {
+            uncertain = true;
+            continue;
+        }
+        if ((rule.check === "min_length" || rule.check === "max_length" || rule.check === "length_equals") &&
+            hasCustomLengthGuard(rule.when)) {
+            uncertain = true;
+            continue;
+        }
+        switch (rule.check) {
+            case "min_length": if (length < rule.minimum) return "rejected"; break;
+            case "max_length": if (length > rule.maximum) return "rejected"; break;
+            case "length_equals": if (length !== rule.length) return "rejected"; break;
+            // A format can reject the input but never replaces it.
+            case "string_format": uncertain = true; break;
+            // An overwrite can change the length seen by subsequent checks.
+            default: return "unknown";
+        }
+    }
+    return uncertain ? "unknown" : "coercedString";
+}
+
 function getTypeDef(type: z.core.$ZodType) {
     return (type as z.core.$ZodTypes)._zod.def;
 }
@@ -210,32 +240,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // Resolve built-in length checks before a union picks a fallback. A failed
         // coercion branch can leave undefined unchanged for an intersection.
         if (def.type === "string" && def.coerce && def.checks?.length && !("format" in def)) {
-            const length = String(undefined).length;
-            let uncertain = false;
-            for (const check of def.checks) {
-                // A refinement can reject but cannot replace the string. Keep
-                // looking for a decisive length failure without invoking it.
-                const rule = (check as z.core.$ZodChecks)._zod.def;
-                if ("type" in rule && rule.type === "custom") {
-                    uncertain = true;
-                    continue;
-                }
-                if ((rule.check === "min_length" || rule.check === "max_length" || rule.check === "length_equals") &&
-                    hasCustomLengthGuard(rule.when)) {
-                    uncertain = true;
-                    continue;
-                }
-                switch (rule.check) {
-                    case "min_length": if (length < rule.minimum) return "rejected"; break;
-                    case "max_length": if (length > rule.maximum) return "rejected"; break;
-                    case "length_equals": if (length !== rule.length) return "rejected"; break;
-                    // A format can reject the input but never replaces it.
-                    case "string_format": uncertain = true; break;
-                    // An overwrite can change the length seen by subsequent checks.
-                    default: return "unknown";
-                }
-            }
-            return uncertain ? "unknown" : "coercedString";
+            return checkCoercedString(def.checks);
         }
         const result = recordValueOnMissingInput(type);
         // A refinement can invalidate a match, but cannot rescue a rejected input.
@@ -512,9 +517,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 if (input === "undefined") return missingValue(def.out);
                 const target = getTypeDef(def.out);
                 if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
-                if (isUnconstrainedPrimitive(def.out) &&
-                    ((input === "coercedString" && target.type === "string") ||
-                     (input === "coercedBoolean" && target.type === "boolean"))) return input;
+                if (input === "coercedString" && target.type === "string" && !("format" in target) && !("check" in target)) {
+                    return checkCoercedString(target.checks ?? []);
+                }
+                if (input === "coercedBoolean" && target.type === "boolean" && isUnconstrainedPrimitive(def.out)) return input;
                 // A replacement is not proof that a downstream literal or refinement will accept it.
                 const source = getTypeDef(def.in);
                 const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;

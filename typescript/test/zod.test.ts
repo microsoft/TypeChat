@@ -712,21 +712,27 @@ describe("getZodSchemaAsTypeScript", () => {
                 Reversed: z.record(key, z.coerce.string().min(10).startsWith("u").or(z.undefined()).and(z.string().optional())),
                 Imported: esm.record(esm.enum(["a"]), esm.coerce.string().min(10).or(esm.undefined()).and(esm.string().optional())),
                 Wrapped: z.record(mixed, z.coerce.string().readonly().pipe(z.string())),
+                Exact: z.record(mixed, z.coerce.string().pipe(z.string().length(9)).pipe(z.string())),
+                TooShort: z.record(mixed, z.coerce.string().pipe(z.string().min(10))),
                 Chained: z.record(mixed, z.string().default("abc").pipe(z.string().min(1)).pipe(z.string())),
                 Numeric: z.record(mixed, z.number()),
             };
             for (const schema of [cases.Ordered, cases.Reversed, cases.Imported]) {
                 assert.ok(schema.safeParse({}).success);
             }
-            for (const schema of [cases.Wrapped, cases.Chained]) {
+            for (const schema of [cases.Wrapped, cases.Exact, cases.Chained]) {
                 assert.ok(schema.safeParse({ a: undefined }).success);
             }
             assert.ok(!cases.Numeric.safeParse({ a: undefined }).success);
+            assert.ok(!cases.TooShort.safeParse({ a: undefined }).success);
             const source = getZodSchemaAsTypeScript(cases) + `
                 const ordered: Ordered = {};
                 const reversed: Reversed = {};
                 const imported: Imported = {};
                 const wrapped: Wrapped = { a: undefined };
+                const exact: Exact = { a: undefined };
+                // @ts-expect-error The coerced string has length nine.
+                const tooShort: TooShort = { a: undefined };
                 const chained: Chained = { a: undefined };
                 // @ts-expect-error A plain number value still rejects undefined.
                 const numeric: Numeric = { a: undefined };
