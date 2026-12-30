@@ -140,6 +140,48 @@ describe("getZodSchemaAsTypeScript", () => {
             );
         });
 
+        it("terminates when a lazy getter returns itself or another lazy schema", () => {
+            const cyclic: z.ZodType = z.lazy(() => cyclic);
+            const rebuilt = (): z.ZodType => z.lazy(rebuilt);
+            const defaulted = (): z.ZodType => z.lazy(() => defaulted().default("none"));
+            for (const type of [cyclic, rebuilt(), defaulted()]) {
+                assert.match(schemaOf("List", z.array(type)), /type List = any\[\];/);
+                assert.match(schemaOf("Box", z.object({ value: type })), /value\??: any;/);
+            }
+        });
+
+        it("emits recursive records in a form that TypeScript accepts", () => {
+            const Json = z.json();
+            const Tree: z.ZodType = z.record(z.string(), z.lazy(() => Node));
+            const Node = z.union([z.number(), Tree]);
+            const K: z.ZodType = z.union([z.string(), z.partialRecord(z.enum(["a", "b"]), z.lazy(() => K))]);
+            const Count: z.ZodType = z.union([z.string(), z.record(z.coerce.number(), z.lazy(() => Count))]);
+            const out = schemasOf({ Json, Tree, Node, K, Count });
+            assert.match(out, /type Json = string \| number \| boolean \| null \| Json\[\] \| \{ \[key: string\]: Json \};/);
+            assert.match(out, /type Tree = \{ \[key: string\]: Node \};/);
+            assert.match(out, /type K = string \| \{ \[K2 in "a" \| "b"\]\?: K \};/);
+            assert.match(out, /type Count = string \| \(\{ \[\w+ in number \| `\$\{number\}`\]: Count \} & \{ ""\?: Count \}\);/);
+        });
+
+        it("emits recursive readonly types in a form that TypeScript accepts", () => {
+            const List: z.ZodType = z.union([z.string(), z.array(z.lazy(() => List)).readonly()]);
+            const Pair: z.ZodType = z.union([z.string(), z.tuple([z.lazy(() => Pair), z.string()]).readonly()]);
+            const Frozen: z.ZodType = z.lazy(() => Items).readonly();
+            const Items = z.array(Frozen);
+            const out = schemasOf({ List, Pair, Frozen, Items });
+            assert.match(out, /type List = string \| \(readonly \(List\)\[\]\);/);
+            assert.match(out, /type Pair = string \| \(readonly \[Pair, string\]\);/);
+            assert.match(out, /type Frozen = any;/);
+        });
+
+        it("keeps Record for a record that is not recursive or is inside an object", () => {
+            const Word = z.string();
+            const Menu: z.ZodType = z.union([Word, z.object({ items: z.record(z.string(), z.lazy(() => Menu)) })]);
+            const out = schemasOf({ Word, Words: z.record(z.string(), Word), Menu });
+            assert.match(out, /type Words = Record<string, Word>;/);
+            assert.match(out, /items: Record<string, Menu>;/);
+        });
+
     });
 
     describe("primitive types emit the correct TypeScript keyword", () => {
