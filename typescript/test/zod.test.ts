@@ -1158,6 +1158,62 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("NumberFromString", NumberFromString), /type NumberFromString = string;/);
         });
 
+        it("emits the JSON input of coerced number and date fields", () => {
+            let calls = 0;
+            const Entry = z.object({
+                count: z.coerce.number<string>(),
+                on: z.coerce.date<string>(),
+            });
+            const Wrapped = z.object({
+                count: z.coerce.number().default(() => { calls++; return 1; }),
+                on: z.coerce.date().optional().readonly(),
+                total: z.coerce.number().refine(() => { calls++; return true; }).transform(value => { calls++; return value; }),
+            });
+            const Strict = z.object({ count: z.number(), on: z.date() });
+            const out = getZodSchemaAsTypeScript({ Entry, Wrapped, Strict });
+            assert.equal(calls, 0, "schema emission must not run defaults, refinements or transforms");
+            assert.match(out, /interface Entry \{\s+count: number \| `\$\{number\}`;\s+on: string \| number;\s+\}/);
+            assert.match(out, /interface Strict \{\s+count: number;\s+on: Date;\s+\}/);
+
+            const parsed = Entry.parse({ count: "9", on: "2026-12-02" });
+            assert.deepEqual(parsed, { count: 9, on: new Date("2026-12-02") });
+            assert.deepEqual(Entry.parse({ count: 9, on: parsed.on.getTime() }), parsed);
+            assert.ok(!Entry.safeParse({ count: "nine", on: "2026-12-02" }).success);
+            assert.ok(!Entry.safeParse({ count: "9", on: "not a date" }).success);
+            assert.ok(!Entry.safeParse({ count: "9" }).success);
+            assert.ok(Wrapped.safeParse({ total: "2" }).success);
+            assert.ok(Wrapped.safeParse({ count: "1", on: "2026-12-02", total: 2 }).success);
+            assert.ok(!Strict.safeParse({ count: "9", on: new Date(0) }).success);
+            assert.ok(!Strict.safeParse({ count: 9, on: "2026-12-02" }).success);
+            generatedSchemas.push(`${out}
+                const entries: Entry[] = [{ count: "9", on: "2026-12-02" }, { count: 9, on: ${parsed.on.getTime()} }];
+                // @ts-expect-error the text is not a number
+                const invalidCount: Entry = { count: "nine", on: "2026-12-02" };
+                // @ts-expect-error a coerced date is still required
+                const missingDate: Entry = { count: "9" };
+                const wrapped: Wrapped[] = [{ total: "2" }, { count: "1", on: "2026-12-02", total: 2 }];
+                // @ts-expect-error a number that is not coerced does not accept a string
+                const strictCount: Strict = { count: "9", on: new Date(0) };
+                // @ts-expect-error a date that is not coerced does not accept a string
+                const strictDate: Strict = { count: 9, on: "2026-12-02" };
+            `);
+        });
+
+        it("parenthesizes coerced numbers and dates where a union needs it", () => {
+            const count = z.coerce.number(), on = z.coerce.date();
+            const Rows = z.array(z.tuple([z.array(count), on.optional()]).rest(count));
+            const input = [[["1", 2], "2026-12-02", "3", 4], [[]]];
+            assert.ok(Rows.safeParse(input).success);
+            const out = getZodSchemaAsTypeScript({ Rows, Limited: z.intersection(count, z.number()), Dates: z.record(z.string(), on.nullable()) });
+            assert.match(out, /type Rows = \[\(number \| `\$\{number\}`\)\[\], \(string \| number\)\?, \.\.\.\(number \| `\$\{number\}`\)\[\]\]\[\];/);
+            assert.match(out, /type Limited = \(number \| `\$\{number\}`\) & number;/);
+            assert.match(out, /type Dates = Record<string, string \| number \| null>;/);
+            generatedSchemas.push(`${out}
+                const rows: Rows = ${JSON.stringify(input)};
+                const dates: Dates = { a: "2026-12-02", b: 0, c: null };
+            `);
+        });
+
         it("preserves input precedence for pipelines in arrays and optional tuples", () => {
             const Element = z.union([z.string(), z.number()]).transform(String).pipe(z.string());
             const values = schemaOf("Values", z.array(Element));

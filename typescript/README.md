@@ -137,6 +137,11 @@ defaults and transforms. For example, `count: z.number().default(1)` becomes
 `.transform()`, while a required input stays required. Generating the schema
 does not run default factories or transforms; validation still uses Zod's output.
 
+Coerced numbers and dates also show the input before coercion: `z.coerce.number()`
+becomes ``number | `${number}` `` and `z.coerce.date()` becomes `string | number`,
+which is date text or a timestamp in milliseconds. Text like `"nine"` or
+`"not a date"` still fails Zod validation.
+
 ### Running the tests
 
 Run the test suite with `npm test`. Package tests verify named and default imports,

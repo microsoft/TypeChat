@@ -95,6 +95,11 @@ function isUnconstrainedPrimitive(type: z.core.$ZodType): boolean {
         !def.checks?.length && !("check" in def) && !("format" in def);
 }
 
+function isCoerced(type: z.ZodType): boolean {
+    const def = getTypeDef(type);
+    return "coerce" in def && !!def.coerce;
+}
+
 function memoizeByType<T>(compute: (type: z.core.$ZodType) => T) {
     const cache = new Map<z.core.$ZodType, T>();
     return (type: z.core.$ZodType): T => {
@@ -131,6 +136,9 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
             return (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values.length > 1 ? TypePrecedence.Union : TypePrecedence.Object;
         case "intersection":
             return TypePrecedence.Intersection;
+        case "number":
+        case "date": // coerced inputs are emitted as unions
+            return isCoerced(type) ? TypePrecedence.Union : TypePrecedence.Object;
         case "literal": {
             const values = (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values;
             return values.length > 1 ? TypePrecedence.Union : TypePrecedence.Object;
@@ -269,11 +277,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return append("string");
             case "number":
             case "int":
-                return append("number");
+                // Zod also coerces an empty string, booleans and null, but those are not meant as numbers.
+                return append(isCoerced(type) ? "number | `${number}`" : "number");
             case "boolean":
                 return append("boolean");
             case "date":
-                return append("Date");
+                // JSON has no Date, so a coerced date is date text or a timestamp.
+                return append(isCoerced(type) ? "string | number" : "Date");
             case "undefined":
                 return append("undefined");
             case "null":
