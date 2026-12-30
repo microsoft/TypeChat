@@ -675,6 +675,42 @@ def test_inherited_self_follows_the_redeclared_keys(target: type[Any], expected:
     assert expected in schema
 
 
+@dataclass
+class GenericSelfInitVariable(Generic[T]):
+    counts: dict[Literal["a"], int]
+    child: InitVar[tuple[Self, T] | None] = None
+
+
+@dataclass
+class GenericSelfInitVariableChild(GenericSelfInitVariable[int]):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+@dataclass
+class ListSelfInitVariable(GenericSelfInitVariable[list[T]], Generic[T]):
+    pass
+
+
+@dataclass
+class ListSelfInitVariableChild(ListSelfInitVariable[int]):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+@pytest.mark.parametrize(
+    ("target", "expected", "item"),
+    [
+        (GenericSelfInitVariableChild, "child?: [this, number] | null;", 1),
+        (ListSelfInitVariableChild, "child?: [this, number[]] | null;", [1]),
+    ],
+)
+def test_inherited_self_keeps_the_type_arguments_of_its_base(
+    target: type[Any], expected: str, item: Any, tmp_path: Path
+) -> None:
+    new, old = {"counts": {"b": 1}}, {"counts": {"a": 1}}
+    schema = check_inputs(target, [new, {**new, "child": [new, item]}], [old, {**new, "child": [old, item]}], tmp_path)
+    assert expected in schema.split("}")[0]
+
+
 def test_redeclared_self_keeps_its_comment() -> None:
     schema = python_type_to_typescript_schema(SelfTypedDictChild).typescript_schema_str
     assert schema.count("    // The next one\n    child?: this | null;\n") == 2
@@ -774,6 +810,102 @@ class NarrowBoxDict(TextBoxDict):
 def test_narrower_type_arguments_are_not_projected(target: type[Any], accepted: Any, rejected: Any, tmp_path: Path) -> None:
     schema = check_inputs(target, [{"box": accepted}], [{"box": rejected}], tmp_path)
     assert "Omit<" not in schema
+
+
+class ParameterKeys(TypedDict, Generic[T]):
+    counts: dict[T, int]
+
+
+class SmallKeys(TypedDict):
+    counts: dict[Literal["small"], int]
+
+
+class SmallParameterKeys(ParameterKeys[Literal["small"]]):
+    pass
+
+
+class ParameterAndLiteralKeys(ParameterKeys[Literal["small"]], SmallKeys):
+    pass
+
+
+class InheritedParameterAndLiteralKeys(SmallParameterKeys, SmallKeys):
+    pass
+
+
+class ParameterAndLiteralKeysAgain(ParameterAndLiteralKeys, SmallKeys):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("target", "declared"),
+    [
+        (ParameterAndLiteralKeys, True),
+        (InheritedParameterAndLiteralKeys, True),
+        # Here both bases write the property in the same way.
+        (ParameterAndLiteralKeysAgain, False),
+    ],
+)
+def test_typed_dict_bases_that_write_a_key_differently(target: type[Any], declared: bool, tmp_path: Path) -> None:
+    accepted: list[Any] = [{"counts": {}}, {"counts": {"small": 1}}]
+    schema = check_inputs(target, accepted, [{"counts": {"medium": 1}}], tmp_path)
+    assert ("counts" in schema.split("}")[0]) == declared
+    assert "Omit<" not in schema
+
+
+MethodName = Literal["small", "toString", "constructor"]
+
+
+class MethodKeys(TypedDict):
+    counts: dict[MethodName, int | None]
+
+
+@dataclass
+class ParameterKeysClass(Generic[T]):
+    counts: dict[T, int]
+
+
+@dataclass
+class MethodKeysClass(ParameterKeysClass[MethodName]):
+    pass
+
+
+class ParameterAndMethodKeys(ParameterKeys[MethodName], TypedDict):
+    counts: dict[Literal["small", "toString"], int]  # type: ignore
+
+
+class MethodParameterKeys(ParameterKeys[Literal["small", "toString"]]):
+    pass
+
+
+class TwoMethodKeys(TypedDict):
+    counts: dict[Literal["small", "toString"], int]
+
+
+class InheritedParameterAndMethodKeys(MethodParameterKeys, TwoMethodKeys):
+    pass
+
+
+@pytest.mark.parametrize("target", [MethodKeys, MethodKeysClass, ParameterAndMethodKeys, InheritedParameterAndMethodKeys])
+def test_keys_named_like_methods_can_be_left_out(target: type[Any], tmp_path: Path) -> None:
+    accepted: list[Any] = [{}, {"small": 1}, {"toString": 1}, {"small": 1, "toString": 2}]
+    rejected: list[Any] = [{"toString": "a"}, {"small": 1, "toString": "a"}]
+    check_inputs(target, [{"counts": counts} for counts in accepted], [{"counts": counts} for counts in rejected], tmp_path)
+
+
+def test_other_values_of_keys_named_like_methods() -> None:
+    target = TypedDict("target", {"counts": dict[Literal["toString"], Any]})
+    result = python_type_to_typescript_schema(target)
+    assert result.errors == []
+    assert '    counts: globalThis.Partial<Record<"toString", any>>;\n' in result.typescript_schema_str
+
+
+@dataclass
+class IntegerKeysClass(ParameterKeysClass[int]):
+    pass
+
+
+def test_number_keys_can_replace_string_keys(tmp_path: Path) -> None:
+    assert "Omit<" not in check_inputs(IntegerKeysClass, [{"counts": {}}, {"counts": {"1": 2}}], [{}], tmp_path)
 
 
 @dataclass
@@ -939,6 +1071,41 @@ class Target(TypedDict):
             False,
             id="default argument",
         ),
+        # `Missing` stands for a name that is only imported for type checking.
+        pytest.param(
+            """
+type Key[T = Missing] = Annotated[Literal["a"], T]
+class Target(TypedDict):
+    data: dict[Key, int]
+""",
+            (3, 13),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="default argument in metadata",
+        ),
+        pytest.param(
+            """
+type Key[T = Missing] = Annotated[Literal["a"], T]
+type Outer[T = Missing] = Key[T] | Key
+class Target(TypedDict):
+    data: dict[Outer, int]
+""",
+            (3, 13),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="default argument passed on to metadata",
+        ),
+        pytest.param(
+            """
+type Key[S = Missing, T = Literal["a"], U = T] = Annotated[U, S]
+class Target(TypedDict):
+    data: dict[Key, int]
+""",
+            (3, 13),
+            'data: globalThis.Partial<Record<"a", number>>;',
+            False,
+            id="default argument that uses another one",
+        ),
         pytest.param(
             """
 type K = Literal["a"]
@@ -970,3 +1137,13 @@ def test_key_alias_that_has_no_usable_name(
     if nested:
         accepted, rejected = ([{"value": value} for value in values] for values in (accepted, rejected))
     assert expected in check_inputs(namespace["Target"], accepted, rejected, tmp_path)
+
+
+def test_unknown_default_that_the_keys_need_is_reported() -> None:
+    if sys.version_info < (3, 13):
+        pytest.skip("requires python 3.13 or higher")
+
+    namespace: dict[str, Any] = {"__name__": "alias_keys", "TypedDict": TypedDict}
+    exec("type Key[T = Missing] = T\nclass Target(TypedDict):\n    data: dict[Key, int]", namespace)
+    result = python_type_to_typescript_schema(namespace["Target"])
+    assert result.errors == ["Cannot resolve 'Missing', which the keys of 'dict[Key, int]' depend on."]
