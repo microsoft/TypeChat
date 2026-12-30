@@ -120,6 +120,11 @@ const enum TypePrecedence {
     Object = 2
 }
 
+// Zod caches the schema a lazy getter returns, so each call gives the same instance.
+function getLazyInner(type: z.ZodType): z.ZodType {
+    return (type as z.ZodLazy<z.ZodType>)._zod.innerType;
+}
+
 function getTypePrecedence(type: z.ZodType): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
@@ -141,6 +146,8 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
             return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
         case "default":
             return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
+        case "lazy":
+            return getTypePrecedence(getLazyInner(type));
     }
     return TypePrecedence.Object;
 }
@@ -159,6 +166,8 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
             return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
         case "pipe":
             return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+        case "lazy":
+            return getOptionalInput(getLazyInner(type));
     }
 }
 
@@ -181,6 +190,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    let lazyDepth = 0;
     const keyAliases = new Map<string, KeyExpression>();
     let coercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
@@ -249,6 +259,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             return;
         }
         if (expandingTypes.has(identity)) {
+            // Unnamed recursion through z.lazy() (as in z.json()) is accepted, so leave only the repeated part open.
+            if (lazyDepth) return append("any");
             throw new Error("Recursive type reference detected in schema. Register the recursive type by name in the schema object to allow named type reference emission.");
         }
         expandingTypes.add(identity);
@@ -318,6 +330,15 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendType((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
             case "default":
                 return appendType((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
+            case "lazy": {
+                const inner = getLazyInner(type);
+                // A getter can build a new schema on every call, so expanding nested ones might never end.
+                if (lazyDepth && !namedTypes.has(getTypeIdentity(inner))) return append("any");
+                lazyDepth++;
+                appendType(inner);
+                lazyDepth--;
+                return;
+            }
         }
         append("any");
     }

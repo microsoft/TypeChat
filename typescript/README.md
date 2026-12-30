@@ -137,6 +137,10 @@ defaults and transforms. For example, `count: z.number().default(1)` becomes
 `.transform()`, while a required input stays required. Generating the schema
 does not run default factories or transforms; validation still uses Zod's output.
 
+A `z.lazy()` getter does run, because the schema it returns is needed for the text.
+Register a recursive schema by name so that it refers to itself. Without a name, the
+repeated part is emitted as `any`.
+
 ### Running the tests
 
 Run the test suite with `npm test`. Package tests verify named and default imports,

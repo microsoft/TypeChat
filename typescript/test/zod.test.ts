@@ -90,6 +90,58 @@ describe("getZodSchemaAsTypeScript", () => {
 
     });
 
+    describe("lazy schemas", () => {
+
+        it("emits a named reference for a recursive lazy schema", () => {
+            interface Comment { text: string; replies: Comment[]; }
+            const Comment: z.ZodType<Comment> = z.object({
+                text: z.string(),
+                replies: z.array(z.lazy(() => Comment))
+            });
+            assert.match(schemaOf("Comment", Comment), /replies: Comment\[\];/);
+        });
+
+        it("emits named references for mutually recursive lazy schemas", () => {
+            interface Folder { files: File[]; }
+            interface File { parent?: Folder | undefined; }
+            const Folder: z.ZodType<Folder> = z.object({ files: z.array(z.lazy(() => File)) });
+            const File: z.ZodType<File> = z.object({ parent: z.lazy(() => Folder).optional() });
+            const out = schemasOf({ Folder, File });
+            assert.match(out, /files: File\[\];/);
+            assert.match(out, /parent\?: Folder;/);
+        });
+
+        it("emits an unnamed lazy schema inline", () => {
+            const Order = z.object({
+                address: z.lazy(() => z.object({ city: z.string() })),
+                tags: z.array(z.lazy(() => z.union([z.string(), z.number()]))),
+                note: z.lazy(() => z.string().default("none"))
+            });
+            const out = schemaOf("Order", Order);
+            assert.match(out, /address: \{\s+city: string;\s+\};/);
+            assert.match(out, /tags: \(string \| number\)\[\];/);
+            assert.match(out, /note\?: string;/);
+            assert.ok(Order.safeParse({ address: { city: "Oslo" }, tags: [] }).success);
+        });
+
+        it("emits any only where an unnamed lazy schema repeats", () => {
+            interface Item { name: string; next: Item | null; }
+            const Item: z.ZodType<Item> = z.object({ name: z.string(), next: z.lazy(() => Item).nullable() });
+            const out = schemasOf({ List: z.object({ first: Item }), Data: z.object({ value: z.json() }) });
+            assert.match(out, /first: \{\s+name: string;\s+next: any \| null;\s+\};/);
+            assert.match(out, /value: string \| number \| boolean \| null \| any\[\] \| Record<string, any>;/);
+        });
+
+        it("terminates when a lazy getter builds a new schema on every call", () => {
+            const tree = (): z.ZodType => z.object({ value: z.string(), children: z.array(z.lazy(tree)) });
+            assert.match(
+                schemaOf("Tree", tree()),
+                /children: \{\s+value: string;\s+children: any\[\];\s+\}\[\];/
+            );
+        });
+
+    });
+
     describe("primitive types emit the correct TypeScript keyword", () => {
 
         it("z.string() → string", () => {
@@ -814,10 +866,8 @@ describe("getZodSchemaAsTypeScript", () => {
             const First = z.record(key, z.xor([text, z.undefined()]));
             const Last = z.record(key, z.xor([z.undefined(), text]));
             const Unique = z.record(key, z.xor([z.string(), z.undefined()]));
-            let calls = 0;
-            const Lazy = z.record(key, z.xor([z.lazy(() => { calls++; return z.undefined(); }), z.undefined()]));
+            const Lazy = z.record(key, z.xor([z.lazy(() => z.undefined()), z.undefined()]));
             const out = getZodSchemaAsTypeScript({ First, Last, Unique, Lazy });
-            assert.equal(calls, 0);
             assert.ok(!First.safeParse({}).success);
             assert.ok(!Last.safeParse({}).success);
             assert.ok(Unique.safeParse({}).success);
@@ -828,16 +878,16 @@ describe("getZodSchemaAsTypeScript", () => {
                 const first: First = {};
                 // @ts-expect-error Reordering the branches does not remove the second match.
                 const last: Last = {};
-                // @ts-expect-error A lazy branch cannot be ruled out without running it.
+                // @ts-expect-error A lazy branch is not proven to reject a missing value.
                 const lazy: Lazy = {};
                 const unique: Unique = {};
             `);
         });
 
-        it("inspects missing record values without invoking lazy schemas or default factories", () => {
+        it("inspects missing record values without invoking default factories", () => {
             let calls = 0;
             const key = z.enum(["a"]);
-            const Lazy = z.record(key, z.lazy(() => { calls++; return z.string(); }).optional());
+            const Lazy = z.record(key, z.lazy(() => z.string().default(() => { calls++; return "a"; })).optional());
             const Defaulted = z.record(key, z.string().default(() => { calls++; return "a"; }));
             schemasOf({ Lazy, Defaulted });
             assert.equal(calls, 0);
