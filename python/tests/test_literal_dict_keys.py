@@ -1182,3 +1182,28 @@ def test_unknown_default_that_the_keys_need_is_reported() -> None:
     exec("type Key[T = Missing] = T\nclass Target(TypedDict):\n    data: dict[Key, int]", namespace)
     result = python_type_to_typescript_schema(namespace["Target"])
     assert result.errors == ["Cannot resolve 'Missing', which the keys of 'dict[Key, int]' depend on."]
+
+
+def test_same_named_generics_with_different_arity_report_the_conflict() -> None:
+    namespace: dict[str, Any] = {"__name__": "alias_keys", "dataclass": dataclass, "Generic": Generic, "TypeVar": TypeVar}
+    exec(
+        """
+T = TypeVar('T')
+U = TypeVar('U')
+@dataclass
+class Box(Generic[T]):
+    pass
+@dataclass
+class Base:
+    value: Box[int]
+@dataclass
+class Box(Generic[T, U]):
+    pass
+@dataclass
+class Child(Base):
+    value: Box[int, str]
+""",
+        namespace,
+    )
+    result = python_type_to_typescript_schema(namespace["Child"])
+    assert any("Box" in error for error in result.errors)

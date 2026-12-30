@@ -1059,7 +1059,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 IdentifierNode(other_name), [*other_arguments]
             ) if name == other_name and isinstance(get_origin(referenced_types.get(ts_type_to_str(sources[0]))), type):
                 # An interface only uses its type parameters in properties, which can be narrowed.
-                return all(is_assignable(a, b) for a, b in zip(arguments, other_arguments, strict=True))
+                # Different classes can share a name and not the number of parameters.
+                return len(arguments) == len(other_arguments) and all(
+                    is_assignable(a, b) for a, b in zip(arguments, other_arguments)
+                )
             case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
                 cls, other_cls = (
                     get_origin(reference) or reference
