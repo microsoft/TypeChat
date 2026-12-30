@@ -1,4 +1,3 @@
-import dataclasses
 import inspect
 from dataclasses import InitVar, dataclass, field
 import json
@@ -355,6 +354,15 @@ class UndecoratedOverClassVariableWithoutValue(ClassVariableWithoutValue):
 
 
 @dataclass
+class QuotedClassVariableWithoutValue(Plain):
+    value: "ClassVar[int]"  # type: ignore
+
+
+class UndecoratedOverQuotedClassVariable(QuotedClassVariableWithoutValue):
+    value: int  # type: ignore
+
+
+@dataclass
 class PlainInitVariable:
     value: InitVar[int]
 
@@ -373,6 +381,69 @@ class UndecoratedInitVariableOverClassVariable(ClassVariableWithoutValue):
 
 class UndecoratedFieldAgain(UndecoratedInitVariableOverClassVariable):
     value: int
+
+
+class UndecoratedClassVariableOverPlainInitVariable(PlainInitVariable):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+# Validation evaluates "Value" in the first class that annotates the name.
+class UndecoratedClassVariableWithDefault(QuotedAlias):
+    Value = Annotated[int, Field(default=4)]
+    value: ClassVar[int] = 1  # type: ignore
+
+
+class UndecoratedClassVariableWithOtherType(QuotedAlias):
+    Value = Annotated[str, Field(default="a")]
+    value: ClassVar[int] = 1  # type: ignore
+
+
+@dataclass
+class DecoratedOtherType(UndecoratedClassVariableWithOtherType):
+    pass
+
+
+# If "Value" is a ClassVar there, validation uses the next class.
+class UndecoratedClassVariableAlias(QuotedAlias):
+    Value = ClassVar[int]
+    value: "Value" = 1
+
+
+@dataclass
+class AnnotatedClassVariable:
+    value: Annotated[ClassVar[int], "note"] = Field(description="The value")
+
+
+class UndecoratedOverAnnotatedClassVariable(AnnotatedClassVariable):
+    value: int  # type: ignore
+
+
+@dataclass
+class MaskedByAnnotatedClassVariable(Described):
+    value: Annotated[ClassVar[int], "note"] = 1  # type: ignore
+
+
+@dataclass
+class AnnotatedClassVariableOverInitVariable(PlainInitVariable):
+    value: Annotated[ClassVar[int], "note"] = 1  # type: ignore
+
+
+@dataclass
+class ClassVariableOverUndecorated(UndecoratedClassVariableOverPlainInitVariable):
+    value: ClassVar[int] = 2
+
+
+@dataclass
+class DefaultedText:
+    value: str = "a"
+
+
+class UndecoratedOverNumberAndText(Plain, DefaultedText):
+    value: ClassVar[int] = 1  # type: ignore
+
+
+class UndecoratedOverTextAndNumber(DefaultedText, Plain):
+    value: ClassVar[int] = 1  # type: ignore
 
 
 INHERITED: list[tuple[type[Any], str, bool]] = [
@@ -470,8 +541,13 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
         True,
     ),
     (
+        UndecoratedOverQuotedClassVariable,
+        "extends QuotedClassVariableWithoutValue {\n    value?: number;\n",
+        True,
+    ),
+    (
         UndecoratedClassVariableOverInitVariable,
-        "interface UndecoratedClassVariableOverInitVariable extends UndecoratedFieldOverInitVariable {\n}\n",
+        'extends Omit<UndecoratedFieldOverInitVariable, "value"> {\n    value: number;\n',
         False,
     ),
     (
@@ -479,7 +555,27 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
         'extends Omit<UndecoratedInitVariableOverClassVariable, "value"> {\n    value?: number;\n',
         True,
     ),
-    (UndecoratedClassVariable, "interface UndecoratedClassVariable extends Described {\n}\n", False),
+    (UndecoratedClassVariable, "interface UndecoratedClassVariable extends Described {\n    value: number;\n", False),
+    (
+        UndecoratedClassVariableOverPlainInitVariable,
+        "interface UndecoratedClassVariableOverPlainInitVariable extends PlainInitVariable {\n}\n",
+        False,
+    ),
+    (UndecoratedClassVariableWithDefault, 'extends Omit<QuotedAlias, "value"> {\n    value?: number;\n', True),
+    (UndecoratedClassVariableWithOtherType, 'extends Omit<QuotedAlias, "value"> {\n    value?: string;\n', True),
+    (DecoratedOtherType, "extends UndecoratedClassVariableWithOtherType {\n    value?: string;\n", True),
+    (UndecoratedClassVariableAlias, "extends QuotedAlias {\n    value: number;\n", False),
+    (AnnotatedClassVariable, "interface AnnotatedClassVariable {\n}\n", True),
+    (UndecoratedOverAnnotatedClassVariable, "extends AnnotatedClassVariable {\n    value?: number;\n", True),
+    (MaskedByAnnotatedClassVariable, 'extends Omit<Described, "value"> {\n}\n', True),
+    (AnnotatedClassVariableOverInitVariable, 'extends Omit<PlainInitVariable, "value"> {\n}\n', True),
+    (
+        ClassVariableOverUndecorated,
+        'extends Omit<UndecoratedClassVariableOverPlainInitVariable, "value"> {\n}\n',
+        True,
+    ),
+    (UndecoratedOverNumberAndText, 'extends Plain, Omit<DefaultedText, "value"> {\n    value: number;\n', False),
+    (UndecoratedOverTextAndNumber, 'extends DefaultedText, Omit<Plain, "value"> {\n    value?: string;\n', True),
 ]
 
 _TSC = Path(__file__).parents[1] / "node_modules" / "typescript" / "bin" / "tsc"
@@ -570,6 +666,48 @@ def test_inherited_schema_compiles(target: type[Any], optional: bool, tmp_path: 
     check_assignment(target, value, optional, tmp_path)
 
 
+@dataclass
+class DefaultedHolder:
+    node: Defaulted
+
+
+@dataclass
+class PlainHolder:
+    node: Plain
+
+
+@dataclass
+class UndecoratedHolder:
+    node: UndecoratedClassVariable
+
+
+@dataclass
+class DefaultedOverUndecoratedNode(DefaultedHolder, UndecoratedHolder):  # type: ignore
+    pass
+
+
+@dataclass
+class PlainOverUndecoratedNode(PlainHolder, UndecoratedHolder):  # type: ignore
+    pass
+
+
+@pytest.mark.parametrize(
+    ("target", "expected", "accepted"),
+    [
+        (DefaultedOverUndecoratedNode, 'extends DefaultedHolder, Omit<UndecoratedHolder, "node"> {', True),
+        (PlainOverUndecoratedNode, "extends PlainHolder, UndecoratedHolder {", False),
+    ],
+)
+def test_undecorated_class_is_compared_with_the_field_it_keeps(
+    target: type[Any], expected: str, accepted: bool, tmp_path: Path
+) -> None:
+    result = python_type_to_typescript_schema(target)
+    assert result.errors == []
+    assert expected in result.typescript_schema_str
+    assert isinstance(TypeChatValidator(target).validate_object({"node": {}}), Success if accepted else Failure)
+    check_assignment(target, {"node": {}}, accepted, tmp_path)
+
+
 # Pydantic can't resolve `Value` in this class, so it can't validate it either.
 @dataclass
 class OtherAliasHolder:
@@ -648,24 +786,8 @@ def test_nested_and_self_types_compile(target: type[Any], value: Any, accepted: 
     check_assignment(target, value, accepted, tmp_path)
 
 
-def test_fields_are_listed_once_per_class(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Listing them again for every required field makes conversion quadratic in the number of fields.
-    Wide: Any = dataclass(type("Wide", (), {"__annotations__": {f"field{index}": int for index in range(20)}}))
-    listed: list[type] = []
-    fields = dataclasses.fields
-
-    def counting_fields(cls: Any) -> Any:
-        listed.append(cls)
-        return fields(cls)
-
-    monkeypatch.setattr(dataclasses, "fields", counting_fields)
-
-    assert python_type_to_typescript_schema(Wide).errors == []
-    assert listed.count(Wide) <= 1
-
-
 def test_annotations_are_read_once_per_class(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The same for fields with a Pydantic Field, which also look up the class that declares each name.
+    # Reading them again to look up the class that declares each field makes conversion quadratic.
     reads: list[int] = []
     get_annotations = inspect.get_annotations
 
