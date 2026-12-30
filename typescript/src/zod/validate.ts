@@ -686,13 +686,15 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // Starting in Zod 4.5 an object can supply a key rejected by a record
         // on the other side. This applies even if the record has a named alias.
         if (def.type === "record" && sibling.type === "object" && type._zod.version.minor >= 5 &&
-            appendExclusiveStringRecord(def, sibling)) return;
+            appendExclusiveStringRecord(def, sibling, namedTypes.get(getTypeIdentity(type)))) return;
         appendType(type as z.ZodType, TypePrecedence.Intersection);
     }
 
     // Only infer overlap when every branch has a statically known set of string inputs.
     // Parsing candidate keys here could run user refinements or transforms.
-    function appendExclusiveStringRecord(record: z.core.$ZodRecordDef, sibling?: z.core.$ZodObjectDef): boolean {
+    function appendExclusiveStringRecord(
+        record: z.core.$ZodRecordDef, sibling?: z.core.$ZodObjectDef, name?: string
+    ): boolean {
         const key = record.keyType._zod.def as z.core.$ZodUnionDef;
         if (key.type !== "union" || key.inclusive !== false || key.checks?.length || record.mode === "loose") {
             return false;
@@ -715,19 +717,29 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             else return false;
         }
 
-        if (sibling && strings !== 1) return false;
+        const suppliedBySibling = (key: string) => sibling && Object.prototype.hasOwnProperty.call(sibling.shape, key);
         if (strings === 1) {
+            // The open record skips this own entry before checking the XOR.
+            counts.delete("__proto__");
             // Only drop exclusions for keys supplied by the other object.
-            const excluded = [...counts.keys()].filter(name => !sibling || !Object.prototype.hasOwnProperty.call(sibling.shape, name));
+            const excluded = [...counts.keys()].filter(key => !suppliedBySibling(key));
             if (sibling && excluded.length === counts.size) return false;
             stringRecordAlias ??= availableAlias(`${entries[0][0]}StringRecord`);
             // A string index cannot omit a literal. For a different sibling
             // schema, also allow its keys as a finite alternative. The sibling
             // checks their values, while the index checks other literal entries.
-            const supplied = sibling && [...counts.keys()].filter(name =>
-                Object.prototype.hasOwnProperty.call(sibling.shape, name) && sibling.shape[name] !== record.valueType);
+            const supplied = sibling && [...counts.keys()].filter(key => {
+                if (!suppliedBySibling(key)) return false;
+                const field = sibling.shape[key];
+                // An equivalent primitive still fits the index, even when built
+                // separately. Keep the index mandatory for indirect assignments.
+                return field !== record.valueType && !(isUnconstrainedPrimitive(field) &&
+                    isUnconstrainedPrimitive(record.valueType) && getTypeDef(field).type === getTypeDef(record.valueType).type);
+            });
             append(`(${stringRecordAlias}<`);
-            appendType(record.valueType as z.ZodType);
+            // Re-expanding an anonymous value can recurse back through this intersection.
+            if (name) append(`${name}[string]`);
+            else appendType(record.valueType as z.ZodType);
             if (sibling && supplied?.length) {
                 // A sibling property is exempt from the index only if the XOR
                 // rejected its key. All other named properties still need V.
@@ -740,7 +752,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append(")");
         }
         else if (strings > 1) {
-            append("globalThis.Record<string, never>");
+            // No key can match exactly one branch. The object checks its own keys.
+            append(sibling ? "object" : "globalThis.Record<string, never>");
         }
         else {
             // Since Zod 4.5 an exhaustive record skips __proto__ before
@@ -748,6 +761,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             const partial = isPartialRecord(record);
             // Partial records ignore this input even if it isn't a declared key.
             const skippedPrototype = (partial || record.keyType._zod.version.minor >= 5) && counts.delete("__proto__");
+            let reconciled = false;
+            for (const [key, count] of counts) {
+                if (count > 1 && suppliedBySibling(key)) {
+                    counts.delete(key);
+                    reconciled = true;
+                }
+            }
             const unique = [...counts.keys()].filter(key => counts.get(key) === 1);
             // Zod checks every declared key in an exhaustive record, even if
             // absent. One overlapping key therefore makes the record impossible.
@@ -755,14 +775,23 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append("never");
                 return true;
             }
-            if (!partial && !skippedPrototype) return false;
+            if (!partial && !skippedPrototype && !reconciled) return false;
 
             // Strings and arrays are iterable. Numbers can share methods such as
             // toFixed. Keep ordinary partial records weak so unrelated variables
             // still need at least one property in common.
             append("({ [globalThis.Symbol.iterator]?: never; __proto__?: unknown }");
             const inherited = [...counts.keys()].some(name => name in Object.prototype);
-            if (inherited) append(" & object");
+            if (inherited) {
+                // Intersecting with object disables TypeScript's weak type check
+                // for unrelated variables. A primitive's valueOf returns a primitive.
+                append(" & { valueOf?: (() => object)");
+                if (unique.includes("valueOf")) {
+                    append(" | ");
+                    appendType(record.valueType as z.ZodType);
+                }
+                append(" }");
+            }
             if (unique.length) {
                 append(" & ");
                 if (!inherited && unique.some(name => name in Number.prototype)) {

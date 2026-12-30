@@ -517,6 +517,43 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("T", z.record(z.string(), z.number())), /type T = Record<string, number>;/);
         });
 
+        it("checks recursive and sibling-supplied XOR keys against the installed Zod", () => {
+            const n = z.number();
+            const B = z.strictObject({ b: n });
+            const T = z.record(z.xor([z.string(), z.literal("b")]), z.object({
+                get child(): z.ZodType {
+                    return T.and(z.object({ b: z.number().optional() }));
+                }
+            }));
+            const cases = {
+                T,
+                Duplicate: z.record(z.xor([z.literal("b"), z.literal("b")]), n).and(B),
+                Strings: B.and(z.record(z.xor([z.string(), z.string()]), n)),
+                Fresh: z.record(z.xor([z.string(), z.literal("b")]), n).and(z.object({ b: z.number() })),
+                Method: z.partialRecord(z.xor([z.literal("a"), z.literal("toString")]), n),
+                Proto: z.record(z.xor([z.string(), z.literal("__proto__")]), n),
+            };
+            const checks = [
+                ["T", { a: { child: {} } }],
+                ["T", { a: { child: { b: 1 } } }],
+                ["Duplicate", { b: 1 }],
+                ["Strings", { b: 1 }],
+                ["Fresh", { b: 1, x: "bad" }],
+                ["Fresh", { b: 1, x: 2 }],
+                ["Method", { other: 1 }],
+                ["Method", { toString: 1 }],
+                ["Proto", { ["__proto__"]: 1 }],
+            ] as const;
+            const assignments = checks.map(([name, input], i) => {
+                const expected = cases[name].safeParse(input).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                const value = JSON.stringify(input).replace('"__proto__":', '["__proto__"]:');
+                return `const input${i} = ${value};\n${expected}const output${i}: ${name} = input${i};`;
+            });
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n");
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("matches exclusive string record keys against strict assignments", () => {
             const finite = z.xor([z.enum(["a", "b"]), z.literal(["b", "c"])]);
             const cases = {
