@@ -35,13 +35,12 @@ export function createZodJsonValidator<T extends Record<string, z.ZodType>, K ex
 // every case label in switch statements is a legitimate Zod type kind.
 type ZodTypeKind = z.core.$ZodTypeDef["type"];
 
-// Zod installs a guard even on unconditional length checks. Older v4 releases
-// create it per check, so compare with the installed built-in without calling it.
+// Built-in guards can have different identities across checks and ESM/CJS
+// builds. Compare against the installed implementation without executing it.
 const lengthGuard = z.minLength(0)._zod.def.when;
-const sharedLengthGuard = lengthGuard === z.minLength(1)._zod.def.when;
 
 function hasCustomLengthGuard(when: typeof lengthGuard) {
-    return when && when !== lengthGuard && (sharedLengthGuard || !lengthGuard ||
+    return when && when !== lengthGuard && (!lengthGuard ||
         Function.prototype.toString.call(when) !== Function.prototype.toString.call(lengthGuard));
 }
 
@@ -230,6 +229,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     case "min_length": if (length < rule.minimum) return "rejected"; break;
                     case "max_length": if (length > rule.maximum) return "rejected"; break;
                     case "length_equals": if (length !== rule.length) return "rejected"; break;
+                    // A format can reject the input but never replaces it.
+                    case "string_format": uncertain = true; break;
                     // An overwrite can change the length seen by subsequent checks.
                     default: return "unknown";
                 }
@@ -511,6 +512,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 if (input === "undefined") return missingValue(def.out);
                 const target = getTypeDef(def.out);
                 if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
+                if (isUnconstrainedPrimitive(def.out) &&
+                    ((input === "coercedString" && target.type === "string") ||
+                     (input === "coercedBoolean" && target.type === "boolean"))) return input;
                 // A replacement is not proof that a downstream literal or refinement will accept it.
                 const source = getTypeDef(def.in);
                 const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;
@@ -695,12 +699,22 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const missing = missingValue(def.valueType);
         if (missing !== "unknown" || !optionalKeys) return acceptsMissing(missing);
         let value = getTypeDef(def.valueType);
-        while ((value.type === "nullable" || value.type === "readonly") && !value.checks?.length) {
-            value = getTypeDef(value.innerType);
+        // A default can be a factory. Preserve its optional input for open
+        // records through compatible stages, without evaluating the default.
+        while (!value.checks?.length) {
+            if (value.type === "nullable" || value.type === "readonly") {
+                value = getTypeDef(value.innerType);
+            }
+            else if (value.type === "pipe") {
+                if (missingValue(value.in) === "defaulted") return true;
+                const previous = getTypeDef(value.in);
+                if (previous.type !== "pipe" || !isUnconstrainedPrimitive(value.out) ||
+                    getTypeDef(previous.out).type !== getTypeDef(value.out).type) break;
+                value = previous;
+            }
+            else break;
         }
-        // A default may come from a factory. Preserve the existing optional input
-        // for a defaulted pipe without invoking it or making finite keys optional.
-        return value.type === "pipe" && missingValue(value.in) === "defaulted";
+        return false;
     }
 
     function appendRecordType(recordType: z.ZodType) {

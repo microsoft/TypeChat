@@ -702,6 +702,39 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+        it("keeps decisive length checks across module formats and compatible pipe stages", async () => {
+            const key = z.enum(["a"]);
+            const checked = z.coerce.string().startsWith("u").min(10);
+            const mixed = z.union([z.literal("a"), z.string()]);
+            const { z: esm } = await import("zod");
+            const cases = {
+                Ordered: z.record(key, checked.or(z.undefined()).and(z.string().optional())),
+                Reversed: z.record(key, z.coerce.string().min(10).startsWith("u").or(z.undefined()).and(z.string().optional())),
+                Imported: esm.record(esm.enum(["a"]), esm.coerce.string().min(10).or(esm.undefined()).and(esm.string().optional())),
+                Wrapped: z.record(mixed, z.coerce.string().readonly().pipe(z.string())),
+                Chained: z.record(mixed, z.string().default("abc").pipe(z.string().min(1)).pipe(z.string())),
+                Numeric: z.record(mixed, z.number()),
+            };
+            for (const schema of [cases.Ordered, cases.Reversed, cases.Imported]) {
+                assert.ok(schema.safeParse({}).success);
+            }
+            for (const schema of [cases.Wrapped, cases.Chained]) {
+                assert.ok(schema.safeParse({ a: undefined }).success);
+            }
+            assert.ok(!cases.Numeric.safeParse({ a: undefined }).success);
+            const source = getZodSchemaAsTypeScript(cases) + `
+                const ordered: Ordered = {};
+                const reversed: Reversed = {};
+                const imported: Imported = {};
+                const wrapped: Wrapped = { a: undefined };
+                const chained: Chained = { a: undefined };
+                // @ts-expect-error A plain number value still rejects undefined.
+                const numeric: Numeric = { a: undefined };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("only adjusts partial records for keys that actually had literals", () => {
             const key = z.union([z.literal("a"), z.string()]);
             const pipeline = z.string().default("abc").pipe(z.literal("abc"));
