@@ -61,6 +61,23 @@ describe("processRequests with an input file", () => {
         assert.deepEqual(requests, ["first request", "second request"]);
     });
 
+    it("skips a comment after a byte order mark", async () => {
+        // Notepad and PowerShell 5 can save UTF-8 files with a byte order mark.
+        const { requests } = await run("\uFEFF# a comment\nfirst request\n");
+        assert.deepEqual(requests, ["first request"]);
+    });
+
+    it("drops a byte order mark before the first request", async () => {
+        const { requests, echoed } = await run("\uFEFFfirst request\nsecond request\n");
+        assert.deepEqual(requests, ["first request", "second request"]);
+        assert.deepEqual(echoed, ["> first request", "> second request"]);
+    });
+
+    it("keeps a byte order mark after the start of the file", async () => {
+        const { requests } = await run("first request\n\uFEFFsecond request\n");
+        assert.deepEqual(requests, ["first request", "\uFEFFsecond request"]);
+    });
+
     it("reads input files asynchronously without blocking the event loop", async () => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-interactive-"));
         const inputFile = path.join(dir, "input.txt");

@@ -12,7 +12,8 @@ import readline from "readline/promises";
 export async function processRequests(interactivePrompt: string, inputFileName: string | undefined, processRequest: (request: string) => Promise<void>) {
     if (inputFileName) {
         const content = await fs.promises.readFile(inputFileName, "utf-8");
-        const lines = content.split(/\r?\n/);
+        // Drop a byte order mark at the start of the file, so a first line such as "# ..." is still a comment.
+        const lines = content.replace(/^\uFEFF/, "").split(/\r?\n/);
         for (const line of lines) {
             if (line.trim().length && line !== "#" && !line.startsWith("# ")) {
                 console.log(interactivePrompt + line);

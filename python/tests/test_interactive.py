@@ -115,3 +115,43 @@ def test_interactive_input_skips_empty_lines(monkeypatch: pytest.MonkeyPatch):
     asyncio.run(process_requests("> ", None, handler))
 
     assert seen == ["one latte please"]
+
+
+def _write_bytes(tmp_path: Path, data: bytes) -> str:
+    path = tmp_path / "input.txt"
+    path.write_bytes(data)
+    return str(path)
+
+
+def test_skips_a_comment_after_a_byte_order_mark(tmp_path: Path):
+    # Notepad and PowerShell 5 can save UTF-8 files with a byte order mark.
+    input_file_name = _write_bytes(tmp_path, b"\xef\xbb\xbf# a comment\nfirst request\n")
+
+    assert _collect(input_file_name) == ["first request"]
+
+
+def test_drops_a_byte_order_mark_before_the_first_request(tmp_path: Path):
+    input_file_name = _write_bytes(tmp_path, b"\xef\xbb\xbffirst request\nsecond request\n")
+
+    assert _collect(input_file_name) == ["first request", "second request"]
+
+
+def test_skips_a_first_line_that_is_only_a_byte_order_mark(tmp_path: Path):
+    input_file_name = _write_bytes(tmp_path, b"\xef\xbb\xbf\nfirst request\n")
+
+    assert _collect(input_file_name) == ["first request"]
+
+
+def test_keeps_a_byte_order_mark_after_the_start_of_the_file(tmp_path: Path):
+    input_file_name = _write_bytes(tmp_path, "first request\n\ufeffsecond request\n".encode("utf-8"))
+
+    assert _collect(input_file_name) == ["first request", "\ufeffsecond request"]
+
+
+@pytest.mark.parametrize("data", [b"\xef", b"\xef\xbb"], ids=["one-byte", "two-bytes"])
+def test_reports_a_file_cut_off_inside_a_byte_order_mark(tmp_path: Path, data: bytes):
+    # Neither input is a complete byte order mark, so a damaged file must not look like an empty run.
+    input_file_name = _write_bytes(tmp_path, data)
+
+    with pytest.raises(UnicodeDecodeError):
+        _collect(input_file_name)
