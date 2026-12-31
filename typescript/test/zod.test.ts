@@ -1111,6 +1111,64 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /status: Status;/);
         });
 
+        it("distinguishes built-in types from later schema declarations with the same names", () => {
+            const Status = z.enum(["in progress", "done"]);
+            const Count = z.number();
+            const Label = z.string();
+            const Row = z.object({
+                counts: z.partialRecord(Status, Count),
+                lookup: z.record(z.string(), Status),
+                info: z.object({ label: Label }).readonly(),
+                at: z.date(),
+            });
+            const validator = createZodJsonValidator({ Row, Record: Status, Readonly: Count, Date: Label }, "Row");
+            const input = { counts: { done: 1 }, lookup: { task: "done" }, info: { label: "today" }, at: new Date(0) };
+            assert.ok(validator.validate(input).success);
+            assert.ok(!validator.validate({ ...input, at: "today" }).success);
+            const out = validator.getSchemaText();
+            assert.match(out, /counts: globalThis\.Partial<globalThis\.Record<Record, Readonly>>;/);
+            assert.match(out, /lookup: globalThis\.Record<string, Record>;/);
+            assert.match(out, /label: Date;/);
+            generatedSchemas.push(`${out}
+                const row: Row = { counts: { done: 1 }, lookup: { task: "done" }, info: { label: "today" }, at: new Date(0) };
+                // @ts-expect-error The partial record still restricts keys.
+                const other: Row["counts"] = { other: 1 };
+                // @ts-expect-error The built-in Readonly still prevents writes.
+                row.info.label = "tomorrow";
+                // @ts-expect-error The date field is not the user-defined string alias.
+                row.at = "today";
+            `);
+        });
+
+        it("qualifies Record for directly and conditionally empty key sets", () => {
+            const Empty = z.record(z.never(), z.number());
+            const Disjoint = z.record(z.intersection(z.enum(["a", "b"]), z.enum(["c", "d"])), z.number());
+            const out = getZodSchemaAsTypeScript({ Record: z.string(), Empty, Disjoint });
+            generatedSchemas.push(`${out}
+                const empty: Empty & Disjoint = {};
+                // @ts-expect-error Neither record accepts a property.
+                const invalid: Empty | Disjoint = { a: 1 };
+            `);
+        });
+
+        it("preserves Unicode type names, contextual identifiers and quoted property names", () => {
+            const Part = z.object({ "part-number": z.number() });
+            const name = "$\u0394\u0301_2";
+            const out = schemasOf({ [name]: Part, type: z.array(Part) });
+            assert.ok(out.includes(`type type = ${name}[];`));
+            assert.match(out, /"part-number": number;/);
+        });
+
+        it("reports invalid top-level names only when rendering schema text", () => {
+            const Item = z.object({ "part-number": z.number() });
+            for (const name of ["", "Bad-Name", "2nd", "a\nb", "class", "string", "keyof"]) {
+                assert.throws(() => getZodSchemaAsTypeScript({ Item, [name]: z.string() }), /Invalid TypeScript type name/);
+            }
+            const validator = createZodJsonValidator({ "Bad-Name": Item }, "Bad-Name");
+            assert.throws(() => validator.getSchemaText(), /Invalid TypeScript type name "Bad-Name"/);
+            assert.ok(validator.validate({ "part-number": 1 }).success);
+        });
+
     });
 
     // -----------------------------------------------------------------------
