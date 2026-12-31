@@ -10,6 +10,7 @@ import sys
 import tokenize
 import typing
 import typing_extensions
+import unicodedata
 from dataclasses import MISSING, Field, InitVar, dataclass
 from functools import cache
 from types import NoneType, UnionType
@@ -179,6 +180,36 @@ _DICT_TYPES: set[type] = {
     collections.abc.MutableMapping,
     collections.abc.Mapping,
 }
+
+
+# Names must work both in declarations in a strict module and as bare type references.
+_RESERVED_TYPE_NAMES = frozenset("""
+    await break case catch class const continue debugger default delete do else enum export extends
+    false finally for function if implements import in instanceof interface let new null package
+    private protected public return static super switch this throw true try typeof var void while with yield
+    any bigint boolean infer intrinsic keyof never number object readonly string symbol undefined unique unknown
+""".split())
+
+
+def _is_valid_type_name(name: str) -> bool:
+    if not name or name in _RESERVED_TYPE_NAMES:
+        return False
+    # ECMAScript uses Unicode ID_Start and ID_Continue, not Python's normalized XID rules.
+    # Include Other_ID_Start/Continue and exclude the Pattern_Syntax letter U+2E2F.
+    for index, char in enumerate(name):
+        category = unicodedata.category(char)
+        if char in "$_\u1885\u1886\u2118\u212e\u309b\u309c":
+            continue
+        if category in {"Lu", "Ll", "Lt", "Lm", "Lo", "Nl"} and char != "\u2e2f":
+            continue
+        if index and (
+            category in {"Mn", "Mc", "Nd", "Pc"}
+            or char in "\u00b7\u0387\u19da\u200c\u200d\u30fb\uff65"
+            or "\u1369" <= char <= "\u1371"
+        ):
+            continue
+        return False
+    return True
 
 
 # TypeScript gives every object these methods of `Object`, also when a type has a key with the same name.
@@ -549,7 +580,7 @@ def _order_independent_type_text(type_node: TypeNode) -> str:
     if isinstance(type_node, UnionTypeNode):
         return " | ".join(sorted({_order_independent_type_text(member) for member in _flattened_union_members(type_node)}))
     if isinstance(type_node, ArrayTypeNode):
-        return f"Array<{_order_independent_type_text(type_node.element_type)}>"
+        return f"globalThis.Array<{_order_independent_type_text(type_node.element_type)}>"
     if isinstance(type_node, TupleTypeNode):
         return f"[{', '.join(_order_independent_type_text(element) for element in type_node.element_types)}]"
     if isinstance(type_node, TypeReferenceNode) and type_node.type_arguments:
@@ -572,7 +603,7 @@ def _substitute_type_nodes(type_node: TypeNode, arguments: dict[str, TypeNode]) 
         case ArrayTypeNode(element_type):
             element_type = _substitute_type_nodes(element_type, arguments)
             if isinstance(element_type, UnionTypeNode):
-                return TypeReferenceNode(IdentifierNode("Array"), [element_type])
+                return TypeReferenceNode(IdentifierNode("globalThis.Array"), [element_type])
             return ArrayTypeNode(element_type)
         case _:
             return type_node
@@ -583,7 +614,7 @@ def _record_arguments(type_node: TypeNode) -> list[TypeNode] | None:
     match type_node:
         case TypeReferenceNode(IdentifierNode("globalThis.Partial"), [record]):
             return _record_arguments(record)
-        case TypeReferenceNode(IdentifierNode("Record"), [key, value]):
+        case TypeReferenceNode(IdentifierNode("globalThis.Record"), [key, value]):
             return [key, value]
         case _:
             return None
@@ -594,15 +625,13 @@ def _array_element_type(type_node: TypeNode) -> TypeNode | None:
     match type_node:
         case ArrayTypeNode(element_type):
             return element_type
-        case TypeReferenceNode(IdentifierNode("Array"), [element_type]):
+        case TypeReferenceNode(IdentifierNode("globalThis.Array"), [element_type]):
             return element_type
         case _:
             return None
 
 
 def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTranslationResult:
-    # TODO: handle conflicting names
-
     declared_types: OrderedDict[object, TopLevelDeclarationNode | None] = OrderedDict()
     undeclared_types: OrderedDict[object, object] = OrderedDict({root_py_type: root_py_type}) # just a set, really
     used_names: dict[str, type | TypeAliasType] = {}
@@ -613,8 +642,16 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     omit_context: str | None = None
     # The names of the type parameters of the declaration that is being written.
     type_parameter_names: set[str] = set()
+    # Keep built-ins distinct from user generics during inheritance checks. Share identifiers
+    # we can shorten once all declarations are known, except where a local parameter hides them.
+    builtin_names = {name: IdentifierNode(f"globalThis.{name}") for name in ("Record", "Array")}
     unspecialized_hints = cache(_input_type_hints)
     field_owners = cache(_field_owners)
+
+    def builtin_name(name: Literal["Record", "Array"]) -> IdentifierNode:
+        if name in type_parameter_names:
+            return IdentifierNode(f"globalThis.{name}")
+        return builtin_names[name]
 
     @cache
     def winning_hints(py_type: type) -> dict[str, Any]:
@@ -823,7 +860,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             if origin in _LIST_TYPES:
                 (type_arg,) = get_type_argument_nodes(py_type, 1, AnyTypeReferenceNode)
                 if isinstance(type_arg, UnionTypeNode):
-                    return TypeReferenceNode(IdentifierNode("Array"), [type_arg])
+                    return TypeReferenceNode(builtin_name("Array"), [type_arg])
                 return ArrayTypeNode(type_arg)
 
             if origin in _DICT_TYPES:
@@ -848,11 +885,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         value_type_arg = UnionTypeNode([value_type_arg, method])
                     # A dict does not have to contain every key that its type allows.
                     # `globalThis` is needed when the schema has its own type named `Partial`.
-                    record = TypeReferenceNode(IdentifierNode("Record"), [key_type_arg, value_type_arg])
+                    record = TypeReferenceNode(builtin_name("Record"), [key_type_arg, value_type_arg])
                     return TypeReferenceNode(IdentifierNode("globalThis.Partial"), [record])
                 if key_type_arg is not NumberTypeReferenceNode:
                     key_type_arg = StringTypeReferenceNode
-                return TypeReferenceNode(IdentifierNode("Record"), [key_type_arg, value_type_arg])
+                return TypeReferenceNode(builtin_name("Record"), [key_type_arg, value_type_arg])
 
             if origin is tuple:
                 # Note that when the type is `tuple[()]`,
@@ -876,7 +913,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
                     element_type = convert_to_type_node(type_args[0])
                     if isinstance(element_type, UnionTypeNode):
-                        return TypeReferenceNode(IdentifierNode("Array"), [element_type])
+                        return TypeReferenceNode(builtin_name("Array"), [element_type])
                     return ArrayTypeNode(element_type)
 
                 return TupleTypeNode([convert_to_type_node(py_type_arg) for py_type_arg in type_args])
@@ -1057,8 +1094,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 return targets[0] == TypeReferenceNode(IdentifierNode(kind))
             case TupleTypeNode(ones), TupleTypeNode(others):
                 return len(ones) == len(others) and all(is_assignable(a, b) for a, b in zip(ones, others))
-            case TypeReferenceNode(IdentifierNode("Record"), [_, value]), TypeReferenceNode(
-                IdentifierNode("Record"), [_, other_value]
+            case TypeReferenceNode(IdentifierNode("globalThis.Record"), [_, value]), TypeReferenceNode(
+                IdentifierNode("globalThis.Record"), [_, other_value]
             ):
                 # The keys are `string` or `number`, and TypeScript accepts either one for the other.
                 return is_assignable(value, other_value)
@@ -1194,6 +1231,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     def reserve_name(val: type | TypeAliasType):
         type_name = val.__name__
+        if not _is_valid_type_name(type_name):
+            errors.append(f"Invalid TypeScript type name {type_name!r}.")
         if type_name in used_names:
             errors.append(f"Cannot create a schema using two types with the same name. {type_name} conflicts between {val} and {used_names[type_name]}")
         else:
@@ -1292,13 +1331,27 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             return items
         return {name: _substitute_type_arguments(hint, type_arguments) for name, hint in items.items()}
 
+    def declare_parameters(owner: type | TypeAliasType) -> list[TypeParameterDeclarationNode]:
+        nonlocal type_parameter_names
+        type_parameter_names = set()
+        parameters = input_parameters(owner) if isinstance(owner, type) else owner.__type_params__
+        result: list[TypeParameterDeclarationNode] = []
+        for parameter in parameters:
+            name = parameter.__name__
+            if not _is_valid_type_name(name):
+                errors.append(f"Invalid TypeScript type parameter name {name!r} in {owner.__name__!r}.")
+            elif name in type_parameter_names:
+                errors.append(f"Duplicate TypeScript type parameter name {name!r} in {owner.__name__!r}.")
+            type_parameter_names.add(name)
+            result.append(TypeParameterDeclarationNode(name))
+        return result
+
     def declare_type(py_type: object):
-        nonlocal omit_context, type_parameter_names
+        nonlocal omit_context
         if (is_typeddict(py_type) or is_dataclass(py_type)) and isinstance(py_type, type):
             comment = py_type.__doc__ or ""
 
-            type_params = [TypeParameterDeclarationNode(param.__name__) for param in input_parameters(py_type)] or None
-            type_parameter_names = {parameter.name for parameter in type_params or []}
+            type_params = declare_parameters(py_type) or None
             # The merged annotations follow the MRO, but with multiple inheritance the
             # winning dataclass field can come from a class later in it.
             annotated_members = member_hints(py_type)
@@ -1512,8 +1565,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
             return InterfaceDeclarationNode(py_type.__name__, None, "", None, [])
         if is_type_alias_type(py_type):
-            type_params = [TypeParameterDeclarationNode(type_param.__name__) for type_param in py_type.__type_params__]
-            type_parameter_names = {parameter.name for parameter in type_params}
+            type_params = declare_parameters(py_type)
 
             reserve_name(py_type)
 
@@ -1561,6 +1613,10 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     type_declarations = cast(list[TopLevelDeclarationNode], list(declared_types.values()))
     assert None not in type_declarations
+
+    for name, identifier in builtin_names.items():
+        if name not in used_names:
+            identifier.text = name
 
     if omit_context and "Omit" in used_names:
         errors.append(
