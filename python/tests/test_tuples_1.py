@@ -1,6 +1,6 @@
 
 from dataclasses import dataclass
-from typing import Any, Literal, Tuple
+from typing import Any, Generic, Literal, Tuple, TypeVar
 
 from typechat import Failure, Success, TypeChatValidator, python_type_to_typescript_schema
 from .utilities import TypeScriptSchemaSnapshotExtension
@@ -74,3 +74,48 @@ def test_bare_typing_tuple_can_redeclare_an_empty_tuple():
     assert isinstance(validated, Success)
     assert validated.value == FlexibleStops(stops=("Lahore", "Multan"))
     assert isinstance(TypeChatValidator(EmptyStops).validate_object(data), Failure)
+
+
+@dataclass
+class Segment:
+    ends: tuple[int, int]
+
+
+@dataclass
+class Path(Segment):
+    ends: tuple[int, ...] # type: ignore
+
+
+def test_open_tuple_can_redeclare_a_fixed_length_tuple():
+    result = python_type_to_typescript_schema(Path)
+
+    assert result.errors == []
+    assert 'interface Path extends Omit<Segment, "ends"> {\n    ends: number[];\n}' in result.typescript_schema_str
+
+
+T = TypeVar("T")
+Omit = TypeVar("Omit")
+
+
+@dataclass
+class Box(Generic[T]):
+    value: T
+
+
+@dataclass
+class Wide:
+    box: Box[str | int]
+
+
+@dataclass
+class Narrow(Wide, Generic[Omit]):
+    box: Box[str] # type: ignore
+    own: Omit
+
+
+def test_compatible_redeclaration_keeps_a_plain_extends():
+    result = python_type_to_typescript_schema(Narrow)
+
+    # A projection would clash with the type parameter named `Omit`.
+    assert result.errors == []
+    assert "interface Narrow<Omit> extends Wide {\n    box: Box<string>;\n" in result.typescript_schema_str

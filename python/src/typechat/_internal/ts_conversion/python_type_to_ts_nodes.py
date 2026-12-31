@@ -870,6 +870,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         errors[error_count:] = [error for error in errors[error_count:] if error in cached_errors]
         return result
 
+    def is_open_tuple(hint: object) -> bool | None:
+        """Whether a tuple type has any length, or None if `hint` is not a tuple type."""
+        hint = skip_annotations(hint)
+        return hint is typing.Tuple or Ellipsis in get_args(hint) if get_origin(hint) is tuple else None
+
     def declare_property(name: str, py_annotation: type | TypeAliasType, is_typeddict_attribute: bool, optionality_default: bool, fallback_comment: str = ""):
         """
         Declare a property for a given type.
@@ -1078,13 +1083,11 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
                             projected_fields[attr_name] = None
-                    if not is_init_var and (owner is not py_type or not base_has_init_var):
+                    if not is_init_var and owner is not py_type:
                         # A field this class only inherits keeps the type of the winning field.
                         # With multiple inheritance, another base can declare the name with a
                         # field of its own, whose type the winning one need not satisfy, so
-                        # that base's declaration is projected away unless it does. The same
-                        # goes for a field this class redeclares with a type that does not
-                        # satisfy the base's. Redeclaring a base's InitVar is handled above.
+                        # that base's declaration is projected away unless it does.
                         declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
                         for index, (base, base_hints) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)
@@ -1103,6 +1106,12 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             if (base_optional or not optional) and satisfies(py_type, declared_type, base_type):
                                 continue
                             projected_fields_by_base[index][attr_name] = None
+                    elif not is_init_var and not base_has_init_var and is_open_tuple(annotated_members[attr_name]):
+                        # TypeScript never accepts an array where a base has a fixed-length tuple.
+                        for index, (base, base_hints) in enumerate(base_type_hints):
+                            base_field = _dataclass_fields(base).get(attr_name)
+                            if base_field and not _is_computed(base_field) and is_open_tuple(base_hints[attr_name]) is False:
+                                projected_fields_by_base[index][attr_name] = None
                     if is_init_var:
                         # An InitVar this class does not redeclare is left to the base interface,
                         # which already has it with the base's type arguments applied. When the
