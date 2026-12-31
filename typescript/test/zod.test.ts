@@ -1347,6 +1347,65 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /type With_field9 = Wide & \{/);
         });
 
+        describe("reads shared types a limited number of times", () => {
+            // Doubling the depth of a chain doubles the types, so linear work stays below a factor of three.
+            const chains: [string, z.ZodType, (previous: z.ZodType, i: number) => z.ZodType][] = [
+                ["an intersection without coercion", z.number(), previous => previous.and(previous)],
+                ["an intersection with coercion", z.coerce.number(), previous => previous.and(previous)],
+                ["a union", z.coerce.number(), previous => previous.or(previous)],
+                ["an object", z.object({ count: z.coerce.number() }), previous => z.object({ left: previous, right: previous })],
+            ];
+            function countReads(first: z.ZodType, next: (previous: z.ZodType, i: number) => z.ZodType, depth: number): number {
+                let reads = 0;
+                const schema: Record<string, z.ZodType> = { Type0: first };
+                for (let i = 1; i <= depth; i++) schema[`Type${i}`] = next(schema[`Type${i - 1}`], i);
+                schema.Target = schema[`Type${depth}`].and(z.record(z.string(), z.unknown()));
+                for (const type of Object.values(schema)) {
+                    const def = type._zod.def;
+                    Object.defineProperty(type._zod, "def", { configurable: true, get: () => { reads++; return def; } });
+                }
+                getZodSchemaAsTypeScript(schema);
+                return reads;
+            }
+            for (const [name, first, next] of chains) {
+                it(`in a chain of ${name}`, () => {
+                    const reads = countReads(first, next, 6), doubled = countReads(first, next, 12);
+                    assert.ok(doubled < 3 * reads, `${doubled} reads after ${reads}`);
+                });
+            }
+
+            it("where each path has another overlap", () => {
+                const entry = z.object({ count: z.coerce.number(), size: z.coerce.number() });
+                const next = (previous: z.ZodType, i: number) => z.union(["a", "b"].map(name =>
+                    previous.and(z.object({ [name + i]: z.string(), count: z.unknown() }))));
+                const reads = countReads(entry, next, 10), deeper = countReads(entry, next, 12);
+                assert.ok(deeper < 2 * reads, `${deeper} reads after ${reads}`);
+            });
+        });
+
+        it("keeps a coerced string input next to a custom check function", () => {
+            let calls = 0;
+            const count = z.coerce.number(), kept = z.unknown(), on = z.coerce.date(), iso = "2026-12-02T00:00:00.000Z";
+            const assign = (convert: (value: any) => unknown) => (payload: { value: unknown }) => { calls++; payload.value = convert(payload.value); };
+            const toText = assign(String), toNumber = assign(Number), toDate = assign(value => new Date(value));
+            const targets: [z.ZodType, unknown][] = [
+                [count.check(toText).and(kept), "9"], [count.superRefine((_, context) => toText(context)).and(kept), "9"],
+                [count.and(z.string().check(toNumber)), "9"], [on.and(z.string().check(toDate)), iso], [on.and(z.number().check(toDate)), 5],
+                [on.check(assign(value => value.toISOString())).and(z.string()), iso],
+                [z.object({ count: count.check(toText) }).and(z.record(z.string(), kept)), { count: "9" }],
+            ];
+            for (const [Target, input] of targets) {
+                const before = calls;
+                getZodSchemaAsTypeScript({ Target });
+                assert.equal(calls, before, "schema emission must not run user code");
+                assertIntersectionInputs({ Target }, [input], []);
+            }
+            for (const limited of [count.min(1).max(9), count.int(), count.multipleOf(3), count.refine(value => value > 0)]) {
+                assertIntersectionInputs({ Target: limited.and(kept) }, [9], ["9"]);
+            }
+            assertIntersectionInputs({ Target: count.and(z.string().min(1).regex(/9/)) }, [], ["9"]);
+        });
+
         it("keeps a coerced string input below an optional field with a check", () => {
             const Details = z.object({ count: z.coerce.number().optional() });
             const input = { details: { count: "9" } };

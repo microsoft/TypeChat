@@ -103,18 +103,20 @@ function isCoerced(type: z.ZodType): boolean {
 // The other branches of an intersection parse the same value. Each group supplies
 // one of their results, and any schema in the group can be the one that does.
 type Overlap = readonly (readonly z.core.$ZodType[])[];
+type GetOverlap = (type: z.core.$ZodType) => Overlap;
+type Part = readonly [type: z.core.$ZodType, overlap: Overlap];
 
 const unchanged = z.unknown();
 
 // A check can assign a new value or change an object in place, so a type with checks isn't statically clear.
-function getOverlap(type: z.core.$ZodType): Overlap {
+function findOverlap(type: z.core.$ZodType, getOverlap: GetOverlap): Overlap {
     const def = getTypeDef(type);
     if (!def.checks?.length) {
         switch (def.type) {
             case "unknown": case "any": return [[unchanged]];
             case "optional": case "nullable": case "default": case "readonly": return getOverlap(def.innerType);
-            case "intersection": return [...getOverlap(def.left), ...getOverlap(def.right)];
-            case "union": return [def.options.flatMap(option => getOverlap(option).flat())];
+            case "intersection": return [...new Set([...getOverlap(def.left), ...getOverlap(def.right)])];
+            case "union": return [[...new Set(def.options.flatMap(option => getOverlap(option).flat()))]];
         }
     }
     return [[type]];
@@ -143,15 +145,15 @@ function getProperty(type: z.core.$ZodType, key: string | undefined): z.core.$Zo
     return def.catchall ? [def.catchall, ...(key === undefined ? Object.values(def.shape) : [])] : [];
 }
 
-function getPropertyOverlap(overlap: Overlap, keys: (string | undefined)[]): Overlap {
+function getPropertyOverlap(overlap: Overlap, keys: (string | undefined)[], getOverlap: GetOverlap): Overlap {
     return overlap.map(group => {
         const properties = keys.flatMap(key => group.map(type => getProperty(type, key)));
-        return properties.every(property => property.length) ? properties.flat().flatMap(property => getOverlap(property).flat()) : [];
+        return properties.every(property => property.length) ? [...new Set(properties.flat().flatMap(property => getOverlap(property).flat()))] : [];
     }).filter(group => group.length);
 }
 
 // Returns the parts of a type that parse the same value or its properties, in the order in which they are emitted.
-function getParts(type: z.core.$ZodType, overlap: Overlap): [z.core.$ZodType, Overlap][] {
+function getParts([type, overlap]: Part, getOverlap: GetOverlap): Part[] {
     const def = getTypeDef(type);
     if (def.checks?.length) overlap = [];
     switch (def.type) {
@@ -160,30 +162,35 @@ function getParts(type: z.core.$ZodType, overlap: Overlap): [z.core.$ZodType, Ov
         case "object": return Object.entries(def.shape).map(([name, part]) => {
             // An optional property is emitted without its wrapper, so the checks of the wrapper count here.
             const isChecked = getTypeDef(part).type === "optional" && getTypeDef(part).checks?.length;
-            return [part, isChecked ? [] : getPropertyOverlap(overlap, [name])];
+            return [part, isChecked ? [] : getPropertyOverlap(overlap, [name], getOverlap)];
         });
-        case "record": return [[def.valueType, getPropertyOverlap(overlap, getRecordKeys(def))]];
+        case "record": return [[def.valueType, getPropertyOverlap(overlap, getRecordKeys(def), getOverlap)]];
         case "union": return def.options.map(option => [option, overlap]);
         case "optional": case "nullable": case "default": case "readonly": return [[def.innerType, overlap]];
     }
     return [];
 }
 
+// A custom check function, as in check() and superRefine(), can assign any value. A refinement has `fn` and only returns a result.
+function hasCheckFunction(type: z.core.$ZodType): boolean {
+    return !!getTypeDef(type).checks?.some(({ _zod: { def } }) => def.check === "custom" && !("fn" in def));
+}
+
 // Whether a schema can turn JSON input of another kind into a number or a date.
 function mayCoerce(type: z.core.$ZodType, kind: "number" | "date"): boolean {
     const def = getTypeDef(type);
     switch (def.type) {
-        case "number": case "date": return !!def.coerce && def.type === kind;
-        case "string": case "boolean": return false;
+        case "number": case "date": return !!def.coerce && def.type === kind || hasCheckFunction(type);
+        case "string": case "boolean": return hasCheckFunction(type);
         case "unknown": case "literal": case "enum": return !!def.checks?.length;
     }
     return true;
 }
 
 // Zod throws if one side of an intersection coerces an input and another side returns it as it is.
-function isUnmergeable(type: z.core.$ZodType, overlap: Overlap): boolean {
+function isUnmergeable([type, overlap]: Part): boolean {
     const def = getTypeDef(type);
-    return (def.type === "number" || def.type === "date") && !!def.coerce &&
+    return (def.type === "number" || def.type === "date") && !!def.coerce && !hasCheckFunction(type) &&
         overlap.some(group => !group.some(other => mayCoerce(other, def.type)));
 }
 
@@ -195,6 +202,21 @@ function memoizeByType<T>(compute: (type: z.core.$ZodType) => T) {
         const result = compute(type);
         cache.set(type, result);
         return result;
+    };
+}
+
+// Tells whether a node reaches a match. Each node is read once, also when it is shared or part of a cycle.
+function memoizeReach<T>(getNext: (node: T) => T[], isMatch: (node: T) => boolean) {
+    const known = new Map<T, boolean>();
+    return (root: T): boolean => {
+        const users = new Map<T, T[]>([[root, []]]);
+        for (const node of users.keys()) {
+            for (const next of known.has(node) ? [] : getNext(node)) users.set(next, [...users.get(next) ?? [], node]);
+        }
+        const reaching = new Set([...users.keys()].filter(node => known.get(node) ?? isMatch(node)));
+        for (const node of reaching) users.get(node)!.forEach(user => reaching.add(user));
+        for (const node of users.keys()) known.set(node, reaching.has(node));
+        return reaching.has(root);
     };
 }
 
@@ -278,6 +300,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const expandingTypes = new Set<object>();
     const generatedAliases = new Set<string>();
     const narrowedTypes = new Map<string, { name: string, alias: string, type: z.ZodType, overlap: Overlap }>();
+    const knownParts = new Map<string, Part>();
+    const forms = new Map<Part, string>();
+    const getOverlap: GetOverlap = memoizeByType(type => findOverlap(type, getOverlap));
+    const reachesCoercion = memoizeReach<z.core.$ZodType>(type => getParts([type, []], () => []).map(([part]) => part), type => isCoerced(type as z.ZodType));
+    const isNarrowed = memoizeReach(getKnownParts, isUnmergeable);
     const ids = new Map<unknown, number>();
     let partOverlaps: Iterator<Overlap> = [].values(); // of the parts of the type that is being emitted, in order
     const keyAliases = new Map<string, KeyExpression>();
@@ -350,7 +377,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
 
     function appendType(type: z.ZodType, minPrecedence = 0) {
         const overlap = partOverlaps.next().value ?? [];
-        if (isUnmergeable(type, overlap)) return append(getTypeKind(type) === "date" ? "Date" : "number");
+        if (isUnmergeable([type, overlap])) return append(getTypeKind(type) === "date" ? "Date" : "number");
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
         if (name) {
@@ -379,37 +406,35 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         return ids.get(value)!;
     }
 
-    // Identifies a type with its overlap, so that a walk can stop at recursive and repeated types.
-    function getState(type: z.core.$ZodType, overlap: Overlap): string {
-        const groups = overlap.map(group => [...new Set(group.map(getId))].sort().join());
-        return [getId(type), ...new Set(groups.sort())].join(";");
+    // Returns one object for each type with its overlap, so that shared and recursive types are analyzed once.
+    function getKnownPart(type: z.core.$ZodType, overlap: Overlap): Part {
+        const groups = new Map(overlap.map(group => [group.map(getId).sort().join(), group]));
+        const key = [getId(type), ...[...groups.keys()].sort()].join(";");
+        if (!knownParts.has(key)) knownParts.set(key, [type, [...groups.values()]]);
+        return knownParts.get(key)!;
     }
 
-    function isNarrowed(type: z.core.$ZodType, overlap: Overlap, seen = new Set<string>()): boolean {
-        if (isUnmergeable(type, overlap)) return true;
-        const state = getState(type, overlap);
-        if (seen.has(state)) return false;
-        seen.add(state);
-        return getParts(type, overlap).some(([part, partOverlap]) => isNarrowed(part, partOverlap, seen));
+    // Without a coerced type there is nothing to narrow, so no overlap is computed. The limit bounds the work
+    // where the overlap of a shared type is different on every path. Past it, a type keeps all its inputs.
+    function getKnownParts(part: Part): Part[] {
+        return reachesCoercion(part[0]) && knownParts.size < 10_000 ? getParts(part, getOverlap).map(child => getKnownPart(...child)) : [];
     }
 
     // Returns the same text for two overlaps that narrow the same parts of a type.
-    function getForm(type: z.core.$ZodType, overlap: Overlap, forms = new Map<string, string>()): string {
-        if (isUnmergeable(type, overlap)) return "narrowed";
-        if (!isNarrowed(type, overlap)) return "";
-        const state = getState(type, overlap);
-        if (!forms.has(state)) {
-            forms.set(state, `recursive ${state}`);
-            forms.set(state, `${getId(getParts(type, overlap).map(part => getForm(...part, forms)).join())}`);
+    function getForm(part: Part): string {
+        if (!isNarrowed(part)) return "";
+        if (!forms.has(part)) {
+            forms.set(part, `recursive ${getId(part)}`);
+            forms.set(part, `${getId(getKnownParts(part).map(getForm).join())}`);
         }
-        return forms.get(state)!;
+        return forms.get(part)!;
     }
 
     // A named type keeps its name. Where an overlap narrows it, each different form gets one declaration
     // of its own. The limit keeps the schema text small, because it becomes part of a prompt.
     function getNarrowedName(name: string, type: z.ZodType, overlap: Overlap): string {
-        const form = overlap.length ? getForm(type, overlap) : "";
-        if (!form || form === getForm(type, [])) return name;
+        const form = overlap.length ? getForm(getKnownPart(type, overlap)) : "";
+        if (!form || form === getForm(getKnownPart(type, []))) return name;
         const key = `${name} ${form}`;
         const known = narrowedTypes.get(key);
         if (known) return known.alias;
@@ -422,7 +447,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendTypeDefinition(type: z.ZodType, overlap: Overlap = []) {
-        const parts = overlap.length || getTypeKind(type) === "intersection" ? getParts(type, overlap) : [];
+        const parts = overlap.length || getTypeKind(type) === "intersection" ? getKnownParts([type, overlap]) : [];
         partOverlaps = parts.map(([, partOverlap]) => partOverlap).values();
         switch (getTypeKind(type)) {
             case "string":
