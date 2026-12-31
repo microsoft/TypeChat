@@ -53,3 +53,7 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
 - Zod prompt schemas preserve nullable values and show partial record keys
   and defaulted fields as optional without running transforms or default factories.
   [#560](https://github.com/microsoft/TypeChat/pull/560), [#573](https://github.com/microsoft/TypeChat/pull/573)
+- Zod prompt schemas show the input type of `.prefault()` fields instead of `any`
+  and mark them as optional. Tuple slots, `exactOptional()` inputs and discriminated
+  union tags now also follow what Zod accepts.
+  [#610](https://github.com/microsoft/TypeChat/pull/610)
