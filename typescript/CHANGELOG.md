@@ -15,6 +15,11 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
 
 ### Changed
 
+- **Breaking:** To avoid sending invalid TypeScript in prompts, the Zod
+  renderer now throws when a top-level name cannot be declared and referenced
+  as a type. Previously it emitted the name verbatim. Rename the schema key
+  and matching target (for example, `line-item` to `LineItem`). JSON property
+  names can stay as they are. [#628](https://github.com/microsoft/TypeChat/pull/628)
 - **Breaking:** To separate application instructions from user input, translators
   now send the schema and instructions in a system message. To keep the combined
   0.2 prompt or a `createRequestPrompt` hook for string requests, pass
@@ -41,6 +46,8 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
 
 ### Fixed
 
+- Zod schemas named `Record`, `Readonly`, or `Date` no longer shadow built-in
+  types in generated declarations. [#628](https://github.com/microsoft/TypeChat/pull/628)
 - Incomplete Responses API output now returns an error instead of passing
   partial text to the translator for repair. [#580](https://github.com/microsoft/TypeChat/pull/580)
 - Overflowing JSON numbers such as `1e400` now follow the normal repair path.
