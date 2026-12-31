@@ -54,6 +54,6 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
   and defaulted fields as optional without running transforms or default factories.
   [#560](https://github.com/microsoft/TypeChat/pull/560), [#573](https://github.com/microsoft/TypeChat/pull/573)
 - Zod prompt schemas show the input type of `.prefault()` fields instead of `any`
-  and mark them as optional. Tuple slots, `exactOptional()` inputs and discriminated
-  union tags now also follow what Zod accepts.
-  [#610](https://github.com/microsoft/TypeChat/pull/610)
+  and mark them as optional. Optional fields with `.nullable()`, tuple slots,
+  `exactOptional()` inputs and discriminated union tags now also follow what Zod
+  accepts. [#610](https://github.com/microsoft/TypeChat/pull/610)
