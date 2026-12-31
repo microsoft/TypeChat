@@ -29,6 +29,7 @@ IdOverSize = NewType("IdOverSize", Size)  # type: ignore
 Same = TypeAliasType("Same", T, type_params=(T,))
 Sizes = TypeAliasType("Sizes", Same[Literal["small", "large"]], type_params=(T,))
 Either = TypeAliasType("Either", Literal["small"] | T, type_params=(T,))
+Counts = TypeAliasType("Counts", dict[T, int], type_params=(T,))
 
 
 class Stock(TypedDict):
@@ -164,6 +165,7 @@ def test_recursive_key_alias_keeps_text_keys(source: str, argument: Any) -> None
         ("type Same[T] = T; type Loop[T] = Literal['small'] | Same[Loop[list[T]]]", int),
         # Both sides keep growing here.
         ("type Loop[T] = list[Loop[list[T]]]", None),
+        ("type Loop[Loop] = list[Again[list[Loop]]]; Again = Loop", None),
     ],
 )
 def test_comparing_a_growing_recursive_alias_ends(source: str, new_type: Any) -> None:
@@ -893,6 +895,16 @@ class MethodKeysClass(ParameterKeysClass[MethodName]):
     pass
 
 
+@dataclass
+class AliasedMethodKeys:
+    counts: Counts[MethodName]
+
+
+@dataclass
+class RedeclaredMethodKeys(AliasedMethodKeys):
+    counts: dict[MethodName, int]
+
+
 class ParameterAndMethodKeys(ParameterKeys[MethodName], TypedDict):
     counts: dict[Literal["small", "toString"], int]  # type: ignore
 
@@ -909,7 +921,9 @@ class InheritedParameterAndMethodKeys(MethodParameterKeys, TwoMethodKeys):
     pass
 
 
-@pytest.mark.parametrize("target", [MethodKeys, MethodKeysClass, ParameterAndMethodKeys, InheritedParameterAndMethodKeys])
+@pytest.mark.parametrize(
+    "target", [MethodKeys, MethodKeysClass, RedeclaredMethodKeys, ParameterAndMethodKeys, InheritedParameterAndMethodKeys]
+)
 def test_keys_named_like_methods_can_be_left_out(target: type[Any], tmp_path: Path) -> None:
     accepted: list[Any] = [{}, {"small": 1}, {"toString": 1}, {"small": 1, "toString": 2}]
     rejected: list[Any] = [{"toString": "a"}, {"small": 1, "toString": "a"}]
@@ -1060,6 +1074,22 @@ class Target(TypedDict):
             'data: globalThis.Partial<Record<"a", number>>;',
             False,
             id="hidden in the key",
+        ),
+        pytest.param(
+            """
+type Identity[Identity] = Identity
+type Keys[T] = Identity[T] | Literal["b"]
+@dataclass
+class Base:
+    data: dict[Keys[Literal["a"]], int]
+@dataclass
+class Target(Base):
+    data: dict[Literal["a"], int]
+""",
+            (3, 12),
+            "interface Target extends Base {",
+            False,
+            id="a parameter shadowing the alias is not recursion",
         ),
         pytest.param(
             """

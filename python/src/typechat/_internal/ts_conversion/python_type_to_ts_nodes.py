@@ -557,7 +557,7 @@ def _order_independent_type_text(type_node: TypeNode) -> str:
 
 
 def _substitute_type_nodes(type_node: TypeNode, arguments: dict[str, TypeNode]) -> TypeNode:
-    """Replace the type parameters in `type_node` by name, as TypeScript does for the type arguments of an interface."""
+    """Apply the type arguments of a TypeScript interface or alias to its declared type."""
     match type_node:
         case TypeReferenceNode(IdentifierNode(name), None):
             return arguments.get(name, type_node)
@@ -606,8 +606,8 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     used_names: dict[str, type | TypeAliasType] = {}
     errors: list[str] = []
     cached_errors: set[str] = set()
-    # Keep the arguments of each alias application when comparing inherited fields.
-    referenced_types: dict[str, TypeReferenceTarget] = {}
+    # Substituting TypeScript arguments can produce applications never seen as Python hints.
+    referenced_types: dict[str, type | TypeAliasType] = {}
     omit_context: str | None = None
     # The names of the type parameters of the declaration that is being written.
     type_parameter_names: set[str] = set()
@@ -756,20 +756,16 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         if is_generic(py_type):
             py_type_to_declare = get_origin(py_type)
 
-        if py_type_to_declare not in declared_types:
-            if is_python_type_or_alias(py_type_to_declare):
+        if is_python_type_or_alias(py_type_to_declare):
+            referenced_types[py_type_to_declare.__name__] = py_type_to_declare
+            if py_type_to_declare not in declared_types:
                 undeclared_types[py_type_to_declare] = py_type_to_declare
-            elif not isinstance(py_type, TypeVar):
-                errors.append(f"Invalid usage of '{py_type}' as a type annotation.")
-                return AnyTypeReferenceNode
+        elif not isinstance(py_type, TypeVar):
+            errors.append(f"Invalid usage of '{py_type}' as a type annotation.")
+            return AnyTypeReferenceNode
 
         if is_generic(py_type):
-            reference = generic_alias_to_type_reference(py_type)
-            referenced_types[ts_type_to_str(reference)] = py_type
-            return reference
-
-        if is_python_type_or_alias(py_type):
-            referenced_types[py_type.__name__] = py_type
+            return generic_alias_to_type_reference(py_type)
         return TypeReferenceNode(IdentifierNode(py_type.__name__))
 
     def generic_alias_to_type_reference(py_type: GenericAliasish) -> TypeReferenceNode:
@@ -932,6 +928,16 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
+    def convert_in_scope(owner: type | TypeAliasType, hint: object) -> TypeNode:
+        nonlocal type_parameter_names
+        parameters = input_parameters(owner) if isinstance(owner, type) else owner.__type_params__
+        outer_names = type_parameter_names
+        type_parameter_names = {param.__name__ for param in parameters}
+        try:
+            return convert_to_type_node(hint)
+        finally:
+            type_parameter_names = outer_names
+
     @cache
     def is_recursive_alias(alias: TypeAliasType) -> bool:
         """
@@ -939,35 +945,47 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
         This follows the converted types, so that it only evaluates what the schema needs anyway.
         """
-        pending = [convert_to_type_node(alias.__value__)]
+        pending = [(alias, convert_in_scope(alias, alias.__value__))]
         seen: set[object] = set()
         while pending:
-            match pending.pop():
+            owner, node = pending.pop()
+            match node:
                 case UnionTypeNode(nodes) | TupleTypeNode(nodes):
-                    pending.extend(nodes)
+                    pending.extend((owner, member) for member in nodes)
                 case ArrayTypeNode(element_type):
-                    pending.append(element_type)
-                case TypeReferenceNode(_, arguments) as node:
-                    pending.extend(arguments or [])
-                    reference = referenced_types.get(ts_type_to_str(node))
-                    origin = get_origin(reference) or reference
+                    pending.append((owner, element_type))
+                case TypeReferenceNode(IdentifierNode(name), arguments):
+                    pending.extend((owner, arg) for arg in arguments or [])
+                    origin = referenced_types.get(name)
+                    if not is_type_alias_type(origin):
+                        continue
+                    # Only a bare name can be the alias's own type parameter.
+                    if not arguments and any(param.__name__ == name for param in owner.__type_params__):
+                        continue
                     if origin is alias:
                         return True
-                    if is_type_alias_type(origin) and origin not in seen:
+                    if origin not in seen:
                         seen.add(origin)
-                        pending.append(convert_to_type_node(origin.__value__))
+                        pending.append((origin, convert_in_scope(origin, origin.__value__)))
                 case _:
                     pass
         return False
 
     def open_alias(node: TypeNode) -> TypeNode | None:
         """What `node` stands for if it is an alias, unless that is a recursive one whose arguments could keep growing."""
-        reference = referenced_types.get(ts_type_to_str(node))
-        alias = get_origin(reference) or reference
-        arguments = get_args(reference)
+        if not isinstance(node, TypeReferenceNode) or not isinstance(node.name, IdentifierNode):
+            return None
+        alias = referenced_types.get(node.name.text)
+        arguments = node.type_arguments
         if not is_type_alias_type(alias) or (arguments and is_recursive_alias(alias)):
             return None
-        return convert_to_type_node(_substitute_type_arguments(alias.__value__, dict(zip(alias.__type_params__, arguments))))
+        # In `type Counts<K> = Record<string, number>`, substituting K cannot recover a literal key.
+        body = convert_in_scope(alias, alias.__value__)
+        if not arguments:
+            return body
+        return _substitute_type_nodes(body, {
+            param.__name__: arg for param, arg in zip(alias.__type_params__, arguments)
+        })
 
     def unaliased_union_members(node: TypeNode) -> collections.abc.Iterator[TypeNode]:
         """Look through aliases and unions, but not into containers or recursive class fields."""
@@ -1057,17 +1075,14 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 return has_common_key and is_assignable(record[1], other_record[1])
             case TypeReferenceNode(IdentifierNode(name), [*arguments]), TypeReferenceNode(
                 IdentifierNode(other_name), [*other_arguments]
-            ) if name == other_name and isinstance(get_origin(referenced_types.get(ts_type_to_str(sources[0]))), type):
+            ) if name == other_name and isinstance(referenced_types.get(name), type):
                 # An interface only uses its type parameters in properties, which can be narrowed.
                 # Different classes can share a name and not the number of parameters.
                 return len(arguments) == len(other_arguments) and all(
                     is_assignable(a, b) for a, b in zip(arguments, other_arguments)
                 )
             case TypeReferenceNode(IdentifierNode(name), None), TypeReferenceNode(IdentifierNode(other_name), None):
-                cls, other_cls = (
-                    get_origin(reference) or reference
-                    for reference in (referenced_types.get(name), referenced_types.get(other_name))
-                )
+                cls, other_cls = referenced_types.get(name), referenced_types.get(other_name)
                 if not isinstance(cls, type) or not isinstance(other_cls, type):
                     return False
                 properties, other_properties = interface_properties(cls), interface_properties(other_cls)
@@ -1251,7 +1266,6 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
     def written_type(cls: type, name: str, type_arguments: dict[object, object]) -> TypeNode:
         """The type of the property `name` in the interface for `cls`, declared or inherited, with these type arguments."""
-        nonlocal type_parameter_names
         if is_typeddict(cls) and leaves_item_to_bases(cls, name):
             base, base_arguments = bases_with_item(cls, name)[0]
             node = written_type(base, name, base_arguments)
@@ -1260,10 +1274,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             if not is_typeddict(cls):
                 owner = field_owners(cls)[name][0]
                 hint = _substitute_type_arguments(hint, _inherited_type_arguments(cls).get(owner, {}))
-            outer_names = type_parameter_names
-            type_parameter_names = {parameter.__name__ for parameter in input_parameters(cls)}
-            node = convert_to_type_node(_item_type(hint))
-            type_parameter_names = outer_names
+            node = convert_in_scope(cls, _item_type(hint))
         return _substitute_type_nodes(node, {
             param.__name__: convert_to_type_node(type_arguments[param])
             for param in input_parameters(cls) if param in type_arguments
