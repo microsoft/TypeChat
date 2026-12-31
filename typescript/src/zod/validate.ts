@@ -75,8 +75,9 @@ function getUnionIdentity(def: UnionDef): object {
 // What the enclosing discriminated unions need from a tag so that Zod selects this branch. The branch accepts the
 // intersection of this and its own type for the tag, whether it is emitted inline or by name.
 interface TagRule {
-    // Any value but `undefined` when absent.
+    // Any value of `type` when absent, or any value but `undefined` when both are absent.
     values?: readonly z.core.util.Primitive[] | undefined;
+    type?: string;
     optional: boolean;
 }
 type TagRules = ReadonlyMap<string, TagRule>;
@@ -192,8 +193,8 @@ function getTagText(values: readonly z.core.util.Primitive[]): string {
     return getLiteralText(values) || "never";
 }
 
-function getTagProperty(tag: string, { values, optional }: TagRule): string {
-    return `${getPropertyName(tag)}${optional ? "?" : ""}: ${values ? getTagText(values) : "{} | null"};`;
+function getTagProperty(tag: string, { values, type = "{} | null", optional }: TagRule): string {
+    return `${getPropertyName(tag)}${optional ? "?" : ""}: ${values ? getTagText(values) : type};`;
 }
 
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
@@ -262,36 +263,43 @@ function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined):
 }
 
 // Whether the input type of a schema has room for a tag value. Like the emitted types, this leaves checks to Zod, and a
-// schema with an unknown input, like a lazy one, counts as accepting the value. It does not run user code.
-function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive): boolean {
+// schema with an unknown input, like a lazy one, counts as accepting the value. It does not run user code. With
+// `anyOfType`, the value stands for every value of its type, and a symbol for every value that is not a primitive.
+function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive, anyOfType = false): boolean {
+    const matches = (other: unknown) => other === value || (anyOfType && typeof other === typeof value);
     const def = getTypeDef(type);
     switch (def.type) {
         case "string": case "number": case "boolean": case "bigint":
             return !!def.coerce || typeof value === def.type;
         case "date":
-            return !!def.coerce;
+            return !!def.coerce || typeof value === "symbol";
         case "template_literal":
             return typeof value === "string";
         case "null":
             return value === null;
         case "literal":
-            return def.values.includes(value as z.core.util.Literal);
+            return def.values.some(matches);
         case "enum":
-            return z.core.util.getEnumValues(def.entries).includes(value as z.core.util.EnumValue);
+            return z.core.util.getEnumValues(def.entries).some(matches);
         case "nullable":
-            return value === null || mayAcceptValue(def.innerType, value);
-        case "optional": case "default": case "prefault": case "readonly":
-            return mayAcceptValue(def.innerType, value);
+            return value === null || mayAcceptValue(def.innerType, value, anyOfType);
+        case "optional":
+            return value === undefined || mayAcceptValue(def.innerType, value, anyOfType);
+        case "default": case "prefault": case "readonly":
+            return mayAcceptValue(def.innerType, value, anyOfType);
         case "pipe":
-            return mayAcceptValue(def.in, value);
+            return mayAcceptValue(def.in, value, anyOfType);
         case "union":
-            return def.options.some(option => mayAcceptValue(option, value));
+            return def.options.some(option => mayAcceptValue(option, value, anyOfType));
         case "intersection":
-            return mayAcceptValue(def.left, value) && mayAcceptValue(def.right, value);
-        // A rule never lists `undefined`, because that is a missing tag.
-        case "never": case "undefined": case "void": case "nan": case "symbol":
-        case "object": case "array": case "tuple": case "record": case "map": case "set": case "file": case "function":
+            return mayAcceptValue(def.left, value, anyOfType) && mayAcceptValue(def.right, value, anyOfType);
+        case "undefined": case "void":
+            return value === undefined;
+        case "never":
             return false;
+        case "nan": case "symbol":
+        case "object": case "array": case "tuple": case "record": case "map": case "set": case "file": case "function":
+            return typeof value === "symbol";
     }
     return true;
 }
@@ -308,21 +316,30 @@ function limitTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): TagRul
         case "object": {
             const { catchall } = def;
             if (!catchall || getOwn(def.shape, tag)) return rule;
-            if (!rule.values) return getTypeDef(catchall).type === "never" ? { ...rule, values: [] } : rule;
+            if (!rule.values) {
+                if (mayAcceptValue(catchall, Symbol(), true)) return rule;
+                const samples = ["", 0, false, BigInt(0), null].filter(sample => mayAcceptValue(catchall, sample, true));
+                return { ...rule, type: samples.map(sample => sample === null ? "null" : typeof sample).join(" | ") || "never" };
+            }
             return { ...rule, values: rule.values.filter(value => mayAcceptValue(catchall, value)) };
         }
     }
     return rule;
 }
 
-// Whether a branch rejects a tag that the rule leaves in. One rule next to the name of a union cannot express that.
+// Whether a branch rejects a tag that the rule leaves in. One rule next to the name of a union cannot express that,
+// and TypeScript can ignore a rule next to a tag of type `any`.
 function rejectsTag(type: z.core.$ZodType, tag: string, rule: TagRule, visited = new Set<z.core.$ZodType>()): boolean {
     if (visited.has(type)) return false;
     visited.add(type);
     const def = getTypeDef(type);
     switch (def.type) {
-        case "object":
-            return limitTagRule(type, tag, rule).values?.length !== rule.values?.length;
+        case "object": {
+            const field = getOwn(def.shape, tag);
+            if (field) return getTypeKind(getRequiredInput(field as z.ZodType)) === "any";
+            const limited = limitTagRule(type, tag, rule);
+            return limited.values?.length !== rule.values?.length || limited.type !== rule.type;
+        }
         case "readonly":
             return rejectsTag(def.innerType, tag, rule, visited);
         case "pipe":
@@ -345,7 +362,7 @@ function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule, visited
         case "object": {
             const field = getOwn(def.shape, tag);
             const values = getTagValues(type, tag);
-            const omittable = !field || !!getOptionalInput(field as z.ZodType) || !!values?.has(undefined);
+            const omittable = !field || !!getOptionalInput(field as z.ZodType) || (values ? values.has(undefined) : mayAcceptValue(field, undefined));
             return (omittable && !rule.optional) || (!!rule.values && !values);
         }
         case "readonly":
@@ -664,6 +681,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             const values = tagRequired ? type._zod.values : undefined;
             // Zod looks up an explicit `undefined` like a missing tag.
             if (values?.has(undefined)) append(getTagText(Array.from(values).filter(value => value !== undefined)));
+            else if (tagRules.has(name) && getTypeKind(getRequiredInput(type)) === "any") append("unknown");
             else appendType(type);
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
@@ -672,7 +690,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         indent--;
         append("}");
         // A tag like z.string() keeps its own type, so limit it in the same way as for a named object.
-        appendTagRules(Array.from(tagRules).filter(([tag, rule]) => rule.values && getOwn(shape, tag) && !getTagValues(objectType, tag)));
+        appendTagRules(Array.from(tagRules).filter(([tag, rule]) => {
+            const field = getOwn(shape, tag) as z.ZodType | undefined;
+            return field && !getTagValues(objectType, tag) && (rule.values || mayAcceptValue(getRequiredInput(field), undefined));
+        }));
     }
 
     function appendTagRules(tagRules: [string, TagRule][]) {

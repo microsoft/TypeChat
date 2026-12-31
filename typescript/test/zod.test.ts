@@ -868,8 +868,10 @@ describe("getZodSchemaAsTypeScript", () => {
                 [{ kind: "shape", ...square }, { kind: 1, type: "circle", r: 1 }], [{ kind: 1, ...square }, ...rejected]);
             assertInputs("Item", getSchemas(Circle, z.object({ kind: z.number().optional(), ...side })),
                 [{ kind: 1, ...square }], [{ kind: "shape", ...square }, ...rejected]);
-            assertInputs("Item", getSchemas(Circle, z.object({ kind: z.unknown(), ...side })),
-                [{ kind: "shape", ...square }, { kind: 1, ...square }], rejected);
+            for (const kind of [z.unknown(), z.any()]) {
+                assertInputs("Item", getSchemas(Circle, z.object({ kind, ...side })),
+                    [{ kind: "shape", ...square }, { kind: 1, ...square }], rejected);
+            }
 
             // A missing tag selects the nested union here, and any other tag still has to select it.
             const Untagged = z.object({ kind: z.literal("shape").optional(), ...circle });
@@ -946,6 +948,47 @@ describe("getZodSchemaAsTypeScript", () => {
                 // Without a branch for a missing tag, Zod tries all of them.
                 const Fallback = z.discriminatedUnion("kind", [asBranch(Shape), Text.required({ kind: true })], { unionFallback: true });
                 assertInputs("Fallback", [{ Fallback }, { Square, Fallback }], [square, { kind: "other", ...square }], [{ text: "x" }]);
+            }
+        });
+
+        it("limits an undeclared tag to the types of a catchall before the fallback", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const square = { type: "square", side: 1 };
+            const tags = ["other", 5, true, null, {}];
+            const check = (catchall: z.ZodType, accepted: unknown[]) => {
+                const Square = z.object({ type: z.literal("square"), side: z.number() }).catchall(catchall);
+                const Shape = z.discriminatedUnion("type", [Circle, asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), Text], { unionFallback: true });
+                assertInputs("Item", [{ Item }, { Square, Item }, { Shape, Item }, { Circle, Square, Shape, Text, Item }],
+                    [{ kind: "shape", type: "circle", r: 1 }, { text: "x" }, ...accepted.map(kind => ({ kind, ...square }))],
+                    [square, ...tags.filter(kind => !accepted.includes(kind)).map(kind => ({ kind, ...square }))]);
+            };
+            check(z.number(), [5]);
+            check(z.union([z.string().nullable(), z.boolean().default(true)]), ["other", true, null]);
+            check(z.undefined(), []);
+            // These catchalls have room for more than the primitive types, so the tag stays open.
+            check(z.unknown(), tags);
+            check(z.coerce.string(), tags);
+        });
+
+        it("rejects an explicit undefined in an open tag when a missing tag selects another branch", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            for (const kind of [z.unknown(), z.any(), z.unknown().optional(), z.union([z.string().optional(), z.number()]), z.union([z.string(), z.undefined()])]) {
+                const Square = z.object({ kind, type: z.literal("square"), side: z.number() });
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                const Item = z.discriminatedUnion("kind", [Shape, Text], { unionFallback: true });
+                assert.equal(Item.safeParse({ kind: undefined, type: "square", side: 1 }).success, false);
+                assert.equal(Item.safeParse({ kind: "other", type: "square", side: 1 }).success, true);
+                const schemas: Record<string, z.ZodType>[] = [{ Item }, { Square, Item }, { Shape, Item }, { Circle, Square, Shape, Text, Item }];
+                for (const schema of schemas) {
+                    generatedSchemas.push(`${getZodSchemaAsTypeScript(schema)}
+                        const other: Item = { kind: "other", type: "square", side: 1 };
+                        // @ts-expect-error An explicit undefined selects Text.
+                        const missing: Item = { kind: undefined, type: "square", side: 1 };
+                    `);
+                }
             }
         });
 
