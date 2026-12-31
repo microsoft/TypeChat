@@ -378,6 +378,8 @@ def _can_refer_to_aliases(type_hint: object, type_parameter_names: set[str]) -> 
 
 
 def _mentions_self(type_hint: object) -> bool:
+    if is_new_type(type_hint):
+        return _mentions_self(type_hint.__supertype__)
     return type_hint is Self or any(_mentions_self(argument) for argument in get_args(type_hint))
 
 

@@ -634,6 +634,30 @@ class QuotedSelfFieldChild(QuotedSelfField):
     counts: dict[Literal["b"], int]  # type: ignore
 
 
+SelfRef = NewType("SelfRef", Self)  # type: ignore
+NestedSelfRef = NewType("NestedSelfRef", SelfRef)
+
+
+@dataclass
+class WrappedSelfBase:
+    counts: dict[Literal["a"], int]
+    child: SelfRef | None = None
+
+
+@dataclass
+class WrappedSelfChild(WrappedSelfBase):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
+class WrappedSelfTypedDict(TypedDict):
+    counts: dict[Literal["a"], int]
+    child: NotRequired[NestedSelfRef | None]
+
+
+class WrappedSelfTypedDictChild(WrappedSelfTypedDict):
+    counts: dict[Literal["b"], int]  # type: ignore
+
+
 class SelfTypedDict(TypedDict):
     counts: dict[Literal["a"], int]
     child: NotRequired[Annotated[Self | None, "The next one"]]
@@ -666,6 +690,8 @@ class SelfTwoTypedDicts(SelfTypedDict, SelfOtherTypedDict):  # type: ignore
         (PartlyQuotedSelfInitVariableChild, 'extends Omit<PartlyQuotedSelfInitVariable, "counts" | "child"> {'),
         (RedeclaredQuotedSelfInitVariable, 'extends Omit<QuotedSelfInitVariable, "child" | "counts"> {'),
         (QuotedSelfFieldChild, 'extends Omit<QuotedSelfField, "counts" | "child"> {'),
+        (WrappedSelfChild, 'extends Omit<WrappedSelfBase, "counts" | "child"> {'),
+        (WrappedSelfTypedDictChild, 'extends Omit<WrappedSelfTypedDict, "counts" | "child"> {'),
         (SelfTypedDictChild, 'extends Omit<SelfTypedDict, "counts" | "child"> {'),
         (SelfTypedDictGrandchild, "interface SelfTypedDictGrandchild extends SelfTypedDictChild {"),
         (SelfTwoTypedDicts, 'extends Omit<SelfTypedDict, "counts" | "child">, SelfOtherTypedDict {'),
