@@ -474,10 +474,12 @@ test("published package works for a clean TypeScript 7 consumer", () => {
             stdio: "ignore",
             timeout: 120_000,
         });
-        assert.equal(
-            readFileSync(path.join(consumerPackage, "metadata.md"), "utf8"),
-            readFileSync(path.join(packageRoot, "metadata.md"), "utf8")
-        );
+        for (const file of ["metadata.md", "CHANGELOG.md"]) {
+            assert.equal(
+                readFileSync(path.join(consumerPackage, file), "utf8"),
+                readFileSync(path.join(packageRoot, file), "utf8")
+            );
+        }
         const readme = readFileSync(path.join(consumerPackage, "README.md"), "utf8");
         assert.equal(
             readme.match(/\[response metadata guide\]\(([^)]+)\)/)?.[1],

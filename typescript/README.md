@@ -27,6 +27,9 @@ Install TypeChat:
 npm install typechat
 ```
 
+See the [TypeScript changelog](https://github.com/microsoft/TypeChat/blob/main/typescript/CHANGELOG.md)
+for notable changes and migration guidance.
+
 TypeChat supports both native ECMAScript modules (ESM) and CommonJS. Use `import`
 in an ESM application:
 

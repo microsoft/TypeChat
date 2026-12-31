@@ -266,8 +266,10 @@ environment configuration is needed. The supplied instance owns authentication,
 base URL, API version, transport limits, retries, and cleanup. Exceptions and
 cancellation propagate unchanged; TypeChat adds no client retries or timeouts.
 
-Both paths send `input`, `model`, and `stream=False`, not Chat Completions'
-`messages`, `temperature`, or `n`. String prompts and tagged text parts work in
+Both paths send `input`, `model`, and `stream=False`, not `messages` or `n`.
+They omit `temperature` unless you [set a numeric value](#configuring-temperature).
+
+String prompts and tagged text parts work in
 system/user/assistant sections; image parts work only in user sections. Use the
 same public `text` and `image_url` prompt types shown in
 [text and image prompts](#text-and-image-prompts). Responses models map user/system
@@ -354,10 +356,12 @@ reasoning effort, infer capabilities from names, switch APIs, or silently retry
 after removing a rejected temperature. Other client settings, ownership,
 authentication, retries, validation, and repair remain unchanged.
 
-**Compatibility note:** Responses previously ignored explicit numeric
-temperatures. It now honors them. Calls without this option still omit it; remove
-the option or pass `None` if you previously passed a number while relying on
-omission.
+**Responses migration:** Source builds before [#551](https://github.com/microsoft/TypeChat/pull/551)
+ignored `temperature` for Responses. Since TypeChat 0.3.0, the HTTP and
+configured-client adapters send explicit numbers, including `0.0`. A provider
+may sample differently or reject the request. If you relied on omission, remove
+the argument or pass `temperature=None`. For Chat Completions, leaving out the
+argument still sends `0.0`; pass `temperature=None` to omit the field.
 
 #### Using OpenAI-compatible gateways
 
