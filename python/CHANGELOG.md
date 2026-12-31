@@ -19,6 +19,20 @@ and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/
 
 ### Changed
 
+- **Breaking:** For Chat Completions over HTTP, a `null` `message.content` now
+  returns `Failure` instead of `Success("")`, matching the configured-client
+  adapter. TypeChat no longer requests JSON repair when the provider returns
+  no text. If you relied on that extra call, handle `Failure` explicitly.
+  An actual empty string (`""`) still counts as text and can trigger repair.
+  [#616](https://github.com/microsoft/TypeChat/pull/616)
+- **Breaking:** The Responses API previously required `status: "completed"` on
+  the response and each assistant message. To support providers that omit
+  status, both HTTP and configured-client adapters now accept missing or `null`
+  statuses on otherwise valid replies. Non-null statuses must still be
+  `completed`, and a non-null `error` or `incomplete_details` still causes
+  failure. If you require explicit completion, check both levels in your
+  client wrapper or gateway before passing the reply to TypeChat.
+  [#616](https://github.com/microsoft/TypeChat/pull/616)
 - **Breaking:** To avoid sending blank credentials, `create_language_model`
   treats empty or whitespace-only settings as unset. An empty `OPENAI_API_KEY`
   previously selected OpenAI but can now select Azure OpenAI if configured.
