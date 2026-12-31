@@ -203,6 +203,20 @@ accessibility, image counts, detail support, and size/resolution limits depend o
 your provider and model. No image-processing or provider SDK dependency is added.
 See [text and image usage](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#text-and-image-prompts)
 for the complete prompt type definitions and limitations.
+
+## Schema names
+
+Use class, type alias, and type parameter names that can be declared and
+referenced in a TypeScript module. For example, use `LineItem` instead of
+`Line-Item` for a `TypedDict` name. JSON keys such as `"part-number"` do not
+need to change. Invalid names appear in `TypeScriptSchemaConversionResult.errors`
+and cause `TypeChatJsonTranslator` construction to raise `ValueError` by default.
+
+You can still name an application type or parameter `Record` or `Array`.
+Where that name hides a built-in, TypeChat qualifies only the built-in.
+For example, `dict[str, Record]` becomes `globalThis.Record<string, Record>`.
+This affects the prompt, not Pydantic validation.
+
 ## Documenting schema fields
 
 Trailing Python comments on directly declared `TypedDict` and dataclass fields become

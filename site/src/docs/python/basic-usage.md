@@ -619,6 +619,13 @@ A dictionary whose keys are string literals lists those keys in the schema:
 `dict[Literal["small", "large"], int]` becomes `globalThis.Partial<Record<"small" | "large", number>>`.
 `Partial` is there because validation accepts a dictionary that leaves some of the keys out.
 
+Class, alias, and type parameter names must work as TypeScript type names.
+For example, `TypedDict("LineItem", {"part-number": int})` can use a hyphen
+in the JSON key but not in the type name. Invalid names are reported during
+schema conversion, before a translator calls the model. If you name a type or
+parameter `Record` or `Array`, TypeChat uses `globalThis.Record` or
+`globalThis.Array` for the built-in type where needed.
+
 TypeChat omits dataclass fields declared with `field(init=False)` and no default or
 default factory, including inherited fields. Their annotations and generic arguments
 used only by those fields need no TypeScript representation, even when passed
