@@ -53,3 +53,7 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
 - Zod prompt schemas preserve nullable values and show partial record keys
   and defaulted fields as optional without running transforms or default factories.
   [#560](https://github.com/microsoft/TypeChat/pull/560), [#573](https://github.com/microsoft/TypeChat/pull/573)
+- Zod prompt schemas show the JSON input of coerced fields: numeric strings for
+  `z.coerce.number()`, and date text or timestamps for `z.coerce.date()`. An
+  intersection leaves out inputs that Zod is known to be unable to merge.
+  [#619](https://github.com/microsoft/TypeChat/pull/619)
