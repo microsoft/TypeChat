@@ -20,6 +20,12 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
   0.2 prompt or a `createRequestPrompt` hook for string requests, pass
   `{ promptLayout: "legacy" }`. Otherwise, move instructions to `createSystemPrompt`
   and pass history as a preamble. [#540](https://github.com/microsoft/TypeChat/pull/540)
+- **Breaking:** Missing or malformed JSON used to fail immediately. Both
+  `schema-first` and `legacy` now make one extra model call by default to
+  repair it. Custom `createRepairPrompt` hooks now receive parsing diagnostics
+  as well as validation errors. To avoid the extra cost and latency, set
+  `translator.attemptRepair = false`. This also disables repair of validation
+  failures. [#540](https://github.com/microsoft/TypeChat/pull/540)
 - **Breaking:** To avoid sending blank credentials, `createLanguageModel`
   treats whitespace-only settings as unset. A whitespace-only `OPENAI_API_KEY`
   can now select Azure OpenAI instead of OpenAI. If your application requires
