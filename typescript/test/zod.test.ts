@@ -966,6 +966,7 @@ describe("getZodSchemaAsTypeScript", () => {
             };
             check(z.number(), [5]);
             check(z.union([z.string().nullable(), z.boolean().default(true)]), ["other", true, null]);
+            check(z.union([z.number(), z.nan()]), [5]);
             check(z.undefined(), []);
             // These catchalls have room for more than the primitive types, so the tag stays open.
             check(z.unknown(), tags);
@@ -975,7 +976,7 @@ describe("getZodSchemaAsTypeScript", () => {
         it("rejects an explicit undefined in an open tag when a missing tag selects another branch", () => {
             const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
             const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
-            for (const kind of [z.unknown(), z.any(), z.unknown().optional(), z.union([z.string().optional(), z.number()]), z.union([z.string(), z.undefined()])]) {
+            for (const kind of [z.unknown(), z.any(), z.any().nullable(), z.any().pipe(z.unknown()), z.union([z.any(), z.string()]), z.unknown().optional(), z.union([z.string().optional(), z.number()]), z.union([z.string(), z.undefined()])]) {
                 const Square = z.object({ kind, type: z.literal("square"), side: z.number() });
                 const Shape = z.discriminatedUnion("type", [Circle, Square]);
                 const Item = z.discriminatedUnion("kind", [Shape, Text], { unionFallback: true });

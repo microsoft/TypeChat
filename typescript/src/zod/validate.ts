@@ -263,8 +263,8 @@ function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined):
 }
 
 // Whether the input type of a schema has room for a tag value. Like the emitted types, this leaves checks to Zod, and a
-// schema with an unknown input, like a lazy one, counts as accepting the value. It does not run user code. With
-// `anyOfType`, the value stands for every value of its type, and a symbol for every value that is not a primitive.
+// schema with an unknown input, like a lazy one, counts as accepting the value. No user code runs. With `anyOfType`, the
+// value stands for its whole type, and a symbol for all but strings, numbers, booleans, bigints, null and undefined.
 function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive, anyOfType = false): boolean {
     const matches = (other: unknown) => other === value || (anyOfType && typeof other === typeof value);
     const def = getTypeDef(type);
@@ -299,7 +299,7 @@ function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive, any
             return false;
         case "nan": case "symbol":
         case "object": case "array": case "tuple": case "record": case "map": case "set": case "file": case "function":
-            return typeof value === "symbol";
+            return typeof value === (anyOfType && def.type === "nan" ? "number" : "symbol");
     }
     return true;
 }
@@ -327,6 +327,12 @@ function limitTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): TagRul
     return rule;
 }
 
+// Whether the emitted input type is `any`, also behind a wrapper or in a union.
+function isAnyInput(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    return def.type === "any" || (def.type === "union" ? def.options.some(isAnyInput) : "innerType" in def ? isAnyInput(def.innerType) : def.type === "pipe" && isAnyInput(def.in));
+}
+
 // Whether a branch rejects a tag that the rule leaves in. One rule next to the name of a union cannot express that,
 // and TypeScript can ignore a rule next to a tag of type `any`.
 function rejectsTag(type: z.core.$ZodType, tag: string, rule: TagRule, visited = new Set<z.core.$ZodType>()): boolean {
@@ -336,7 +342,7 @@ function rejectsTag(type: z.core.$ZodType, tag: string, rule: TagRule, visited =
     switch (def.type) {
         case "object": {
             const field = getOwn(def.shape, tag);
-            if (field) return getTypeKind(getRequiredInput(field as z.ZodType)) === "any";
+            if (field) return isAnyInput(field);
             const limited = limitTagRule(type, tag, rule);
             return limited.values?.length !== rule.values?.length || limited.type !== rule.type;
         }
@@ -681,7 +687,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             const values = tagRequired ? type._zod.values : undefined;
             // Zod looks up an explicit `undefined` like a missing tag.
             if (values?.has(undefined)) append(getTagText(Array.from(values).filter(value => value !== undefined)));
-            else if (tagRules.has(name) && getTypeKind(getRequiredInput(type)) === "any") append("unknown");
+            else if (tagRules.has(name) && isAnyInput(type)) append("unknown");
             else appendType(type);
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
