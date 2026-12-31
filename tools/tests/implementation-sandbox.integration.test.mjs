@@ -10,15 +10,25 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { blobHash, requiredChecks } from "../issue-implementation.mjs";
-import { runIsolatedChecks } from "../implementation-sandbox.mjs";
+import { runIsolatedChecks, sandboxArchive } from "../implementation-sandbox.mjs";
+
+const repository = fileURLToPath(new URL("../../", import.meta.url));
+const git = args => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8", maxBuffer: 1048576 });
+
+test("the sandbox archive includes the shared Retry-After cases from the source commit", () => {
+    const source = git(["rev-parse", "HEAD"]).trim();
+    const fixture = "testdata/retry-after.json";
+    const archived = execFileSync("tar", ["-xOf", "-", fixture], {
+        input: sandboxArchive(repository, source), encoding: "utf8",
+    });
+    assert.deepEqual(JSON.parse(archived), JSON.parse(git(["show", `${source}:${fixture}`])));
+});
 
 test("real TypeScript and Python checks run without host credentials or network access", {
     skip: process.env.TYPECHAT_SANDBOX_SMOKE !== "true", timeout: 80 * 60 * 1000,
 }, t => {
-    const repository = fileURLToPath(new URL("../../", import.meta.url));
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-sandbox-smoke-"));
     t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
-    const git = args => execFileSync("git", ["-C", repository, ...args], { encoding: "utf8", maxBuffer: 1048576 });
     const source = git(["rev-parse", "HEAD"]).trim();
     const filename = "typescript/tests/model.test.mjs";
     const previous = git(["show", `${source}:${filename}`]);

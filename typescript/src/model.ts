@@ -549,17 +549,17 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 
 /**
  * Returns the number of milliseconds to wait before the next retry attempt.
- * A `Retry-After` header (seconds or an HTTP-date) overrides the default pause.
+ * A `Retry-After` header (whole seconds or an HTTP-date) overrides the default pause.
  * `maxMs` (`retryPauseMs * retryMaxAttempts`) caps each such delay independently,
  * not the total time spent waiting across retries. Missing or unrecognized values
  * use the default pause.
  */
 function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): number {
-    const retryAfter = response.headers.get("retry-after");
+    const retryAfter = response.headers.get("retry-after")?.replace(/^[ \t]+|[ \t]+$/g, "");
     if (retryAfter) {
-        const seconds = parseInt(retryAfter, 10);
-        if (Number.isFinite(seconds) && seconds >= 0) {
-            return Math.min(seconds * 1000, maxMs);
+        if (/^[0-9]+$/.test(retryAfter)) {
+            // Very long digit strings can overflow to Infinity; the same cap still applies.
+            return Math.min(Number(retryAfter) * 1000, maxMs);
         }
 
         const retryAt = parseHttpDate(retryAfter);

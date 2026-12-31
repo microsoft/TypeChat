@@ -266,8 +266,10 @@ environment configuration is needed. The supplied instance owns authentication,
 base URL, API version, transport limits, retries, and cleanup. Exceptions and
 cancellation propagate unchanged; TypeChat adds no client retries or timeouts.
 
-Both paths send `input`, `model`, and `stream=False`, not Chat Completions'
-`messages`, `temperature`, or `n`. String prompts and tagged text parts work in
+Both paths send `input`, `model`, and `stream=False`, not `messages` or `n`.
+They omit `temperature` unless you [set a numeric value](#configuring-temperature).
+
+String prompts and tagged text parts work in
 system/user/assistant sections; image parts work only in user sections. Use the
 same public `text` and `image_url` prompt types shown in
 [text and image prompts](#text-and-image-prompts). Responses models map user/system
@@ -303,6 +305,23 @@ Completions mode for services that do not support Responses.
 
 See the [runnable Responses example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py)
 for a standalone HTTP call and a function accepting an application-owned client.
+
+<h4 id="http-retries">HTTP retries</h4>
+
+For Chat Completions and Responses, built-in HTTP models retry transport failures
+and HTTP 429, 500, 502, 503, and 504 up to `max_retry_attempts` times after the
+initial request (default: 3). Configured clients manage their own retries.
+
+On those responses, `Retry-After` can specify whole seconds (one or more ASCII
+digits) or an HTTP-date (IMF-fixdate, RFC 850, or asctime). Only surrounding
+spaces and horizontal tabs are ignored. Dates must have a matching weekday and a
+year of 1900 or later. RFC 850 dates cannot be more than 50 years ahead.
+Only recorded leap seconds at `23:59:60` UTC are accepted.
+
+`0` or a current or past date means no wait. Each header delay is capped
+independently at `retry_pause_seconds * max_retry_attempts` (3 seconds by default).
+For transport failures or missing or invalid headers (such as `0.5` or `10abc`),
+the delay is `retry_pause_seconds` (1 second by default).
 
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
@@ -341,10 +360,12 @@ reasoning effort, infer capabilities from names, switch APIs, or silently retry
 after removing a rejected temperature. Other client settings, ownership,
 authentication, retries, validation, and repair remain unchanged.
 
-**Compatibility note:** Responses previously ignored explicit numeric
-temperatures. It now honors them. Calls without this option still omit it; remove
-the option or pass `None` if you previously passed a number while relying on
-omission.
+**Responses migration:** Source builds before [#551](https://github.com/microsoft/TypeChat/pull/551)
+ignored `temperature` for Responses. Since TypeChat 0.3.0, the HTTP and
+configured-client adapters send explicit numbers, including `0.0`. A provider
+may sample differently or reject the request. If you relied on omission, remove
+the argument or pass `temperature=None`. For Chat Completions, leaving out the
+argument still sends `0.0`; pass `temperature=None` to omit the field.
 
 #### Using OpenAI-compatible gateways
 
@@ -376,8 +397,8 @@ The HTTP models returned by `create_language_model`,
 `create_openai_language_model`, and `create_azure_openai_language_model` have a
 few writable attributes you might find useful:
 
-- `max_retry_attempts`
-- `retry_pause_seconds`
+- `max_retry_attempts`: maximum retries after the initial request
+- `retry_pause_seconds`: pause in seconds unless a valid `Retry-After` overrides it
 - `timeout_seconds`
 - `max_response_bytes`
 
@@ -594,6 +615,10 @@ a concrete type, redeclare the key on the child, for example `value: ReadOnly[in
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
+A dictionary whose keys are string literals lists those keys in the schema:
+`dict[Literal["small", "large"], int]` becomes `globalThis.Partial<Record<"small" | "large", number>>`.
+`Partial` is there because validation accepts a dictionary that leaves some of the keys out.
+
 TypeChat omits dataclass fields declared with `field(init=False)` and no default or
 default factory, including inherited fields. Their annotations and generic arguments
 used only by those fields need no TypeScript representation, even when passed
@@ -602,7 +627,8 @@ optional.
 
 The prompt uses a subclass's own annotations for inherited inputs. If you
 narrow a field, decorate the subclass with `@dataclass` too; otherwise
-Pydantic may still validate against the base field's type.
+Pydantic may still validate against the base field's type. If the new type cannot
+extend the inherited one, the schema removes the inherited property with `Omit`.
 
 Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
 `ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared
@@ -774,9 +800,7 @@ async def request_handler(message: str):
 ```
 
 We're calling the `translate` method on each string and getting a response.
-If something goes wrong, TypeChat will retry requests up to a maximum
-specified by `retry_max_attempts` on our `model`.
-However, if the initial request as well as all retries fail, `result` will be
+If the built-in HTTP model exhausts its [retries](#http-retries), `result` will be
 a `typechat.Failure` and we'll be able to grab a `message` explaining what
 went wrong.
 
