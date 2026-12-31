@@ -652,16 +652,96 @@ describe("getZodSchemaAsTypeScript", () => {
                 // Here a missing tag selects the nested union, and the square accepts that.
                 assertInputs("Item", nest(Square, Circle.partial({ kind: true })), [circle, square], [taggedSquare]);
             }
-            for (const Square of [z.object(side), z.looseObject(side), z.object(side).catchall(z.string())]) {
+            const kind = z.string().min(1);
+            for (const Square of [
+                z.object(side), z.looseObject(side),
+                ...[z.string(), kind, kind.default("x"), kind.transform(value => value), z.union([z.number(), kind]), z.lazy(() => kind)]
+                    .map(catchall => z.object(side).catchall(catchall)),
+            ]) {
                 assertInputs("Item", nest(Square), [circle, taggedSquare], [square, { ...taggedSquare, kind: "text" }]);
             }
 
+            // Like in every emitted type, a check is not visible here.
+            assert.match(schemaOf("Item", nest(z.object(side).catchall(kind.min(10)))[0].Item), /kind: "shape";\s+type: "square";/);
+            assert.match(schemasOf(nest(strict)[1]), /Square & \{ kind: never; \}/);
+        });
+
+        it("does not run the catchall of a branch", () => {
             let calls = 0;
-            const Checked = z.object(side).catchall(z.string().refine(() => { calls++; return true; }));
-            for (const schema of nest(Checked)) {
-                assert.match(schemasOf(schema), /kind: never;/);
+            const called = <T>(value: T): T => { calls++; return value; };
+            const catchalls = [
+                z.string().refine(() => called(true)),
+                z.string().transform(value => called(value)),
+                z.string().default(() => called("x")),
+                z.lazy(() => called(z.string())),
+                z.union([z.number({ error: () => called("not a number") }), z.boolean()]),
+            ];
+            for (const catchall of catchalls) {
+                const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle") });
+                const Square = z.object({ type: z.literal("square") }).catchall(catchall);
+                const Shape = z.discriminatedUnion("type", [Circle, asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), z.object({ kind: z.literal("text") })]);
+                for (const schema of [{ Item }, { Square, Item }, { Shape, Item }] as Record<string, z.ZodType>[]) {
+                    schemasOf(schema);
+                }
             }
-            assert.equal(calls, 0, "schema emission must not run the refinement of a catchall");
+            assert.equal(calls, 0);
+        });
+
+        it("renders a recursive branch that rejects the outer tag with any choice of names", () => {
+            const Leaf = z.object({ group: z.literal("node"), type: z.literal("leaf"), v: z.number() });
+            const Folder = z.strictObject({ type: z.literal("folder"), get items(): z.ZodType { return z.array(Item); } });
+            const Node = z.discriminatedUnion("type", [Leaf, asBranch(Folder)]);
+            const Item: z.ZodType = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("note") })]);
+            const leaf = { group: "node", type: "leaf", v: 1 };
+            const folder = (...items: unknown[]) => ({ type: "folder", items });
+            const valid = [folder(), folder(leaf, { group: "note" })];
+            const invalid = [folder(folder()), folder({ group: "other" })];
+            assertInputs("Folder", [{ Folder }, { Folder, Item }, { Folder, Node }, { Folder, Node, Item }],
+                valid, [...invalid, folder({ group: "node", ...folder() })]);
+            // The name of the nested union stays when its text leads back to a type without a name.
+            assertInputs("Node", [{ Node }, { Leaf, Node }, { Node, Item }, { Leaf, Folder, Node, Item }], [leaf, ...valid], invalid);
+            assert.match(schemasOf({ Node }), /Node & \{ group: "node"; \}/);
+        });
+
+        it("finds the way back to a type without a name through every kind of field", () => {
+            const fields: ((item: z.ZodType) => z.ZodType)[] = [
+                item => z.array(item), item => z.tuple([item]), item => z.tuple([]).rest(item), item => z.record(z.string(), item),
+                item => z.map(z.string(), item), item => z.map(item, z.string()), item => z.set(item), item => z.object({ item }),
+                item => z.union([item, z.null()]), item => z.intersection(item, z.object({})), item => z.intersection(z.object({}), item),
+                item => item.optional(), item => item.nullable(), item => item.readonly(), item => item.transform(value => value),
+                item => item.default({}), item => item.prefault({}),
+            ];
+            for (const field of fields) {
+                const Leaf = z.object({ group: z.literal("node"), type: z.literal("leaf") });
+                const Folder = z.strictObject({ type: z.literal("folder"), get content(): z.ZodType { return field(Item); } });
+                const Node = z.discriminatedUnion("type", [Leaf, asBranch(Folder)]);
+                const Item: z.ZodType = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("note") })]);
+                assert.match(schemasOf({ Box: z.object({ item: Item }), Node }), /Node & \{ group: "node"; \}/);
+            }
+        });
+
+        it("renders three types that lead to each other through branches that reject the outer tag", () => {
+            const types: Record<string, z.ZodType> = {};
+            for (const [name, next] of [["A", "B"], ["B", "C"], ["C", "A"]]) {
+                const Leaf = z.object({ group: z.literal("in"), type: z.literal("leaf") });
+                const Step = z.strictObject({ type: z.literal(name), get next(): z.ZodType { return z.array(types[`Item${next}`]); } });
+                const Node = z.discriminatedUnion("type", [Leaf, asBranch(Step)]);
+                const Item = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("end") })]);
+                Object.assign(types, { [`Step${name}`]: Step, [`Node${name}`]: Node, [`Item${name}`]: Item });
+            }
+            const step = (type: string, ...next: unknown[]) => ({ type, next });
+            const schemas = ["StepA", "StepB", "NodeA", "NodeB", "ItemA", "ItemB"].map(name => ({ [name]: types[name], NodeA: types.NodeA }));
+            assertInputs("NodeA", [...schemas, types], [step("A", { group: "in", type: "leaf" }, { group: "end" })], [step("A", step("B")), step("B")]);
+        });
+
+        it("reads the values of a union only for a tag", () => {
+            let reads = 0;
+            const Size = z.union([z.literal("small"), z.literal("large")]);
+            const values = Size._zod.values;
+            Object.defineProperty(Size._zod, "values", { get: () => { reads++; return values; } });
+            schemasOf({ Order: z.object({ size: Size, sizes: z.array(Size) }) });
+            assert.equal(reads, 0);
         });
 
         it("rejects an explicit undefined tag when Zod does", () => {

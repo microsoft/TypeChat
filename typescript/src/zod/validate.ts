@@ -261,32 +261,58 @@ function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined):
     return new Map(tagRules).set(tag, { values: rule.values ?? outer?.values, optional: rule.optional && outer?.optional !== false });
 }
 
-// Whether a schema is so simple that running it cannot run user code, like a refinement or a transform.
-function isBuiltIn(type: z.core.$ZodType): boolean {
+// Whether the input type of a schema has room for a tag value. Like the emitted types, this leaves checks to Zod, and a
+// schema with an unknown input, like a lazy one, counts as accepting the value. It does not run user code.
+function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive): boolean {
     const def = getTypeDef(type);
-    if ("format" in def || def.checks?.length) return false;
     switch (def.type) {
-        case "string": case "number": case "boolean": case "bigint": case "null": case "undefined":
-        case "literal": case "enum": case "any": case "unknown": case "never":
-            return true;
-        case "optional": case "nullable": case "readonly":
-            return isBuiltIn(def.innerType);
+        case "string": case "number": case "boolean": case "bigint":
+            return !!def.coerce || typeof value === def.type;
+        case "date":
+            return !!def.coerce;
+        case "template_literal":
+            return typeof value === "string";
+        case "null":
+            return value === null;
+        case "literal":
+            return def.values.includes(value as z.core.util.Literal);
+        case "enum":
+            return z.core.util.getEnumValues(def.entries).includes(value as z.core.util.EnumValue);
+        case "nullable":
+            return value === null || mayAcceptValue(def.innerType, value);
+        case "optional": case "default": case "prefault": case "readonly":
+            return mayAcceptValue(def.innerType, value);
+        case "pipe":
+            return mayAcceptValue(def.in, value);
         case "union":
-            return def.options.every(isBuiltIn);
+            return def.options.some(option => mayAcceptValue(option, value));
+        case "intersection":
+            return mayAcceptValue(def.left, value) && mayAcceptValue(def.right, value);
+        // A rule never lists `undefined`, because that is a missing tag.
+        case "never": case "undefined": case "void": case "nan": case "symbol":
+        case "object": case "array": case "tuple": case "record": case "map": case "set": case "file": case "function":
+            return false;
     }
-    return false;
+    return true;
 }
 
-// Limits the tag of an object that does not declare it. z.object() drops an unknown key, but z.strictObject() rejects
-// it and a catchall checks its value. A catchall that could run user code is not run and counts as rejecting the tag.
-function applyCatchall({ catchall }: z.core.$ZodObjectDef, rule: TagRule): TagRule {
-    if (!catchall) return rule;
-    if (!rule.values) return getTypeDef(catchall).type === "never" ? { ...rule, values: [] } : rule;
-    const values = rule.values.filter(value => {
-        const result = isBuiltIn(catchall) && catchall._zod.run({ value, issues: [] }, { async: false });
-        return result && "issues" in result && !result.issues.length;
-    });
-    return { ...rule, values };
+// Limits the rule for an object that does not declare the tag. z.object() drops an unknown key, but z.strictObject()
+// rejects it and a catchall limits its type.
+function limitTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): TagRule {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "readonly":
+            return limitTagRule(def.innerType, tag, rule);
+        case "pipe":
+            return limitTagRule(def.in, tag, rule);
+        case "object": {
+            const { catchall } = def;
+            if (!catchall || getOwn(def.shape, tag)) return rule;
+            if (!rule.values) return getTypeDef(catchall).type === "never" ? { ...rule, values: [] } : rule;
+            return { ...rule, values: rule.values.filter(value => mayAcceptValue(catchall, value)) };
+        }
+    }
+    return rule;
 }
 
 // Whether a branch rejects a tag that the rule leaves in. One rule next to the name of a union cannot express that.
@@ -296,7 +322,7 @@ function rejectsTag(type: z.core.$ZodType, tag: string, rule: TagRule, visited =
     const def = getTypeDef(type);
     switch (def.type) {
         case "object":
-            return !getOwn(def.shape, tag) && applyCatchall(def, rule).values?.length !== rule.values?.length;
+            return limitTagRule(type, tag, rule).values?.length !== rule.values?.length;
         case "readonly":
             return rejectsTag(def.innerType, tag, rule, visited);
         case "pipe":
@@ -465,11 +491,16 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function appendType(type: z.ZodType, minPrecedence = 0, tagRules = noTagRules) {
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
-        if (name && !Array.from(tagRules).some(([tag, rule]) => rejectsTag(type, tag, rule))) {
-            append(name);
+        if (name) {
             // The declaration can also be used outside the union, so limit the tag only here.
-            appendTagRules(Array.from(tagRules).filter(([tag, rule]) => needsTagRule(type, tag, rule)));
-            return;
+            const rules = Array.from(tagRules, ([tag, rule]): [string, TagRule] => [tag, limitTagRule(type, tag, rule)]);
+            // The branches of a union can need different limits, so write those in place. A union that leads back to a
+            // type without a name keeps its own name instead, and is then wider than Zod.
+            if (!rules.some(([tag, rule]) => rejectsTag(type, tag, rule)) || reachesExpandingType(type)) {
+                append(name);
+                appendTagRules(rules.filter(([tag, rule]) => needsTagRule(type, tag, rule)));
+                return;
+            }
         }
         if (expandingTypes.has(identity)) {
             throw new Error("Recursive type reference detected in schema. Register the recursive type by name in the schema object to allow named type reference emission.");
@@ -484,6 +515,37 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         finally {
             expandingTypes.delete(identity);
         }
+    }
+
+    // Whether the text of a type, written in place, comes back to a type without a name that is being written.
+    function reachesExpandingType(type: z.core.$ZodType, visited = new Set<object>()): boolean {
+        const identity = getTypeIdentity(type);
+        if (visited.has(identity) || (visited.size && namedTypes.has(identity))) return false;
+        if (expandingTypes.has(identity)) return true;
+        visited.add(identity);
+        const reaches = (inner: z.core.$ZodType) => reachesExpandingType(inner, visited);
+        const def = getTypeDef(type);
+        switch (def.type) {
+            case "object":
+                return Object.values(def.shape).some(reaches);
+            case "array":
+                return reaches(def.element);
+            case "tuple":
+                return def.items.some(reaches) || (!!def.rest && reaches(def.rest));
+            case "map":
+                return reaches(def.keyType) || reaches(def.valueType);
+            case "record": case "set":
+                return reaches(def.valueType);
+            case "union":
+                return def.options.some(reaches);
+            case "intersection":
+                return reaches(def.left) || reaches(def.right);
+            case "pipe":
+                return reaches(def.in);
+            case "optional": case "nullable": case "default": case "prefault": case "readonly":
+                return reaches(def.innerType);
+        }
+        return false;
     }
 
     function appendTypeDefinition(type: z.ZodType, tagRules = noTagRules) {
@@ -571,11 +633,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("{");
         appendNewLine();
         indent++;
-        const objectDef = objectType._zod.def as z.core.$ZodObjectDef;
-        const shape = objectDef.shape;
+        const shape = (objectType._zod.def as z.core.$ZodObjectDef).shape;
         for (const [tag, rule] of tagRules) {
             if (getOwn(shape, tag)) continue;
-            append(getTagProperty(tag, applyCatchall(objectDef, rule)));
+            append(getTagProperty(tag, limitTagRule(objectType, tag, rule)));
             appendNewLine();
         }
         for (let [name, type] of Object.entries(shape) as [string, z.ZodType][]) {
@@ -616,9 +677,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append(propertyName);
             }
             append(": ");
-            const { values } = type._zod;
+            // Reading the values of a union builds them, so do that only for a tag.
+            const values = tagRequired ? type._zod.values : undefined;
             // Zod looks up an explicit `undefined` like a missing tag.
-            if (tagRequired && values?.has(undefined)) append(getTagText(Array.from(values).filter(value => value !== undefined)));
+            if (values?.has(undefined)) append(getTagText(Array.from(values).filter(value => value !== undefined)));
             else appendType(type);
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
