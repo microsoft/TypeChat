@@ -75,7 +75,7 @@ function getUnionIdentity(def: UnionDef): object {
 // What the enclosing discriminated unions need from a tag so that Zod selects this branch. The branch accepts the
 // intersection of this and its own type for the tag, whether it is emitted inline or by name.
 interface TagRule {
-    // Any value when absent.
+    // Any value but `undefined` when absent.
     values?: readonly z.core.util.Primitive[] | undefined;
     optional: boolean;
 }
@@ -151,14 +151,14 @@ const enum TypePrecedence {
     Object = 2
 }
 
-function getTypePrecedence(type: z.ZodType): TypePrecedence {
+function getTypePrecedence(type: z.ZodType, addsUndefined: (type: z.core.$ZodType) => boolean): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
         case "nullable": // emitted as `T | null`
         case "union": // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3)
             return TypePrecedence.Union;
-        case "optional": // emitted as `T | undefined`, and exactOptional as `T`
-            return isExactOptional(type) ? getTypePrecedence((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType) : TypePrecedence.Union;
+        case "optional": // emitted as `T | undefined`, or as `T` for most exactOptional schemas
+            return addsUndefined(type) ? TypePrecedence.Union : getTypePrecedence((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, addsUndefined);
         case "literal": // a multi-value literal is emitted as a union of its values
             return (type._zod.def as z.core.$ZodLiteralDef<z.core.util.Literal>).values.length > 1 ? TypePrecedence.Union : TypePrecedence.Object;
         case "intersection":
@@ -168,10 +168,10 @@ function getTypePrecedence(type: z.ZodType): TypePrecedence {
             return values.length > 1 ? TypePrecedence.Union : TypePrecedence.Object;
         }
         case "pipe":
-            return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
+            return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, addsUndefined);
         case "default":
         case "prefault":
-            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
+            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType, addsUndefined);
     }
     return TypePrecedence.Object;
 }
@@ -193,7 +193,7 @@ function getTagText(values: readonly z.core.util.Primitive[]): string {
 }
 
 function getTagProperty(tag: string, { values, optional }: TagRule): string {
-    return `${getPropertyName(tag)}${optional ? "?" : ""}: ${values ? getTagText(values) : "unknown"};`;
+    return `${getPropertyName(tag)}${optional ? "?" : ""}: ${values ? getTagText(values) : "{} | null"};`;
 }
 
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
@@ -203,8 +203,9 @@ function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
         case "default":
         case "prefault":
             return type;
+        case "nullable":
         case "readonly":
-            return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
+            return getOptionalInput((type._zod.def as z.core.$ZodNullableDef | z.core.$ZodReadonlyDef).innerType as z.ZodType);
         case "pipe":
             return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType);
     }
@@ -260,6 +261,52 @@ function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined):
     return new Map(tagRules).set(tag, { values: rule.values ?? outer?.values, optional: rule.optional && outer?.optional !== false });
 }
 
+// Whether a schema is so simple that running it cannot run user code, like a refinement or a transform.
+function isBuiltIn(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    if ("format" in def || def.checks?.length) return false;
+    switch (def.type) {
+        case "string": case "number": case "boolean": case "bigint": case "null": case "undefined":
+        case "literal": case "enum": case "any": case "unknown": case "never":
+            return true;
+        case "optional": case "nullable": case "readonly":
+            return isBuiltIn(def.innerType);
+        case "union":
+            return def.options.every(isBuiltIn);
+    }
+    return false;
+}
+
+// Limits the tag of an object that does not declare it. z.object() drops an unknown key, but z.strictObject() rejects
+// it and a catchall checks its value. A catchall that could run user code is not run and counts as rejecting the tag.
+function applyCatchall({ catchall }: z.core.$ZodObjectDef, rule: TagRule): TagRule {
+    if (!catchall) return rule;
+    if (!rule.values) return getTypeDef(catchall).type === "never" ? { ...rule, values: [] } : rule;
+    const values = rule.values.filter(value => {
+        const result = isBuiltIn(catchall) && catchall._zod.run({ value, issues: [] }, { async: false });
+        return result && "issues" in result && !result.issues.length;
+    });
+    return { ...rule, values };
+}
+
+// Whether a branch rejects a tag that the rule leaves in. One rule next to the name of a union cannot express that.
+function rejectsTag(type: z.core.$ZodType, tag: string, rule: TagRule, visited = new Set<z.core.$ZodType>()): boolean {
+    if (visited.has(type)) return false;
+    visited.add(type);
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "object":
+            return !getOwn(def.shape, tag) && applyCatchall(def, rule).values?.length !== rule.values?.length;
+        case "readonly":
+            return rejectsTag(def.innerType, tag, rule, visited);
+        case "pipe":
+            return rejectsTag(def.in, tag, rule, visited);
+        case "union":
+            return def.options.some(option => rejectsTag(option, tag, rule, visited));
+    }
+    return false;
+}
+
 // Whether the text emitted for a branch of a discriminated union accepts a tag that the rule does not.
 function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule, visited = new Map<z.core.$ZodType, Set<string>>()): boolean {
     // Unions can share options, so check each schema once for each kind of rule.
@@ -271,8 +318,9 @@ function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule, visited
     switch (def.type) {
         case "object": {
             const field = getOwn(def.shape, tag);
-            const omittable = !field || !!getOptionalInput(field as z.ZodType);
-            return (omittable && !rule.optional) || (!!rule.values && !getTagValues(type, tag));
+            const values = getTagValues(type, tag);
+            const omittable = !field || !!getOptionalInput(field as z.ZodType) || !!values?.has(undefined);
+            return (omittable && !rule.optional) || (!!rule.values && !values);
         }
         case "readonly":
             return needsTagRule(def.innerType, tag, rule, visited);
@@ -292,12 +340,24 @@ function needsTagRule(type: z.core.$ZodType, tag: string, rule: TagRule, visited
     return false;
 }
 
-// Whether Zod can leave the value out of its output. This is unknown for a lazy schema, and Zod's own `optout` runs
-// its factory.
+// Whether the schema accepts every value of its input type, such as the value of a prefault.
+function acceptsEveryInput(type: z.core.$ZodType): boolean {
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "literal": case "enum":
+            return !def.checks?.length;
+        case "nullable": case "readonly":
+            return !def.checks?.length && acceptsEveryInput(def.innerType);
+    }
+    return isUnconstrainedPrimitive(type);
+}
+
+// Whether Zod can leave the value out of its output. This is unknown for a lazy schema, because Zod's own `optout`
+// runs its factory, so do not count on it.
 const mayOmitOutput = memoizeByType((type): boolean => {
     const def = getTypeDef(type);
     switch (def.type) {
-        case "optional": case "lazy":
+        case "optional":
             return true;
         case "nullable": case "readonly": case "catch":
             return mayOmitOutput(def.innerType);
@@ -310,9 +370,17 @@ const mayOmitOutput = memoizeByType((type): boolean => {
 });
 
 function getRequiredInput(type: z.ZodType): z.ZodType {
-    const optionalInput = getOptionalInput(type);
-    if (!optionalInput) return type;
-    return getRequiredInput((optionalInput._zod.def as z.core.$ZodOptionalDef | z.core.$ZodDefaultDef | z.core.$ZodPrefaultDef).innerType as z.ZodType);
+    if (!getOptionalInput(type)) return type;
+    const def = getTypeDef(type);
+    switch (def.type) {
+        case "nullable":
+            return z.nullable(getRequiredInput(def.innerType as z.ZodType));
+        case "optional": case "default": case "prefault": case "readonly":
+            return getRequiredInput(def.innerType as z.ZodType);
+        case "pipe":
+            return getRequiredInput(def.in as z.ZodType);
+    }
+    return type;
 }
 
 // Every line terminator TypeScript recognizes, so no part of a description escapes its `//` comment
@@ -397,7 +465,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function appendType(type: z.ZodType, minPrecedence = 0, tagRules = noTagRules) {
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
-        if (name) {
+        if (name && !Array.from(tagRules).some(([tag, rule]) => rejectsTag(type, tag, rule))) {
             append(name);
             // The declaration can also be used outside the union, so limit the tag only here.
             appendTagRules(Array.from(tagRules).filter(([tag, rule]) => needsTagRule(type, tag, rule)));
@@ -408,7 +476,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
         expandingTypes.add(identity);
         try {
-            const parenthesize = getTypePrecedence(type) < minPrecedence;
+            const parenthesize = getTypePrecedence(type, addsUndefined) < minPrecedence;
             if (parenthesize) append("(");
             appendTypeDefinition(type, tagRules);
             if (parenthesize) append(")");
@@ -464,7 +532,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 // Zod 4.6. `_zod.values` leaves them out, but Zod 4.4 clears it on the key schema of a partial record.
                 return append(z.core.util.getEnumValues((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | ") || "never");
             case "optional":
-                if (isExactOptional(type)) return appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType);
+                if (!addsUndefined(type)) return appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType);
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
             case "nullable":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodNullableDef).innerType as z.ZodType, z.null()], TypePrecedence.Union);
@@ -503,16 +571,17 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("{");
         appendNewLine();
         indent++;
-        const shape = (objectType._zod.def as z.core.$ZodObjectDef).shape;
+        const objectDef = objectType._zod.def as z.core.$ZodObjectDef;
+        const shape = objectDef.shape;
         for (const [tag, rule] of tagRules) {
             if (getOwn(shape, tag)) continue;
-            append(getTagProperty(tag, rule));
+            append(getTagProperty(tag, applyCatchall(objectDef, rule)));
             appendNewLine();
         }
         for (let [name, type] of Object.entries(shape) as [string, z.ZodType][]) {
             const propertyName = getPropertyName(name);
             const optionalInput = getOptionalInput(type);
-            const tagRule = tagRules.get(name);
+            const tagRequired = tagRules.get(name)?.optional === false;
             let inlineComment: string | undefined;
             if (optionalInput) {
                 const wrapperDescription = type.description ?? optionalInput.description;
@@ -523,7 +592,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     }
                 }
                 append(propertyName);
-                if (tagRule && !tagRule.optional) {
+                if (tagRequired) {
                     type = getRequiredInput(type);
                 }
                 else {
@@ -547,7 +616,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append(propertyName);
             }
             append(": ");
-            appendType(type);
+            const { values } = type._zod;
+            // Zod looks up an explicit `undefined` like a missing tag.
+            if (tagRequired && values?.has(undefined)) append(getTagText(Array.from(values).filter(value => value !== undefined)));
+            else appendType(type);
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
             appendNewLine();
@@ -584,7 +656,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         let dropped = true;
         while (omittable > 0 && getOptionalInput(items[omittable - 1])) {
             dropped &&= mayOmitOutput(items[omittable - 1]);
-            if (!dropped && missingValue(items[omittable - 1]) === "rejected") break;
+            if (!dropped && !fillsSlot(items[omittable - 1])) break;
             omittable--;
         }
         for (let [index, type] of items.entries()) {
@@ -609,6 +681,31 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             append("[]");
         }
         append("]");
+    }
+
+    // exactOptional passes an explicit `undefined` to its inner schema, which can replace it with a default.
+    function addsUndefined(optionalType: z.core.$ZodType): boolean {
+        if (!isExactOptional(optionalType)) return true;
+        const inner = missingValue((optionalType._zod.def as z.core.$ZodOptionalDef).innerType);
+        // The type of an inner schema that keeps `undefined` includes it already.
+        return acceptsMissing(inner) && inner !== "undefined";
+    }
+
+    // Whether Zod is sure to accept `undefined` for a tuple slot that it cannot drop. Running a default factory, a
+    // refinement or a lazy schema could answer more cases, but those are user code, so such a slot counts as rejected.
+    function fillsSlot(type: z.core.$ZodType): boolean {
+        const def = getTypeDef(type);
+        const result = missingValue(type);
+        if (result !== "unknown" || def.checks?.length) return acceptsMissing(result);
+        switch (def.type) {
+            case "optional": case "nullable": case "readonly":
+                return fillsSlot(def.innerType);
+            case "prefault":
+                return acceptsEveryInput(def.innerType);
+            case "pipe":
+                return getTypeDef(def.out).type === "transform" && fillsSlot(def.in);
+        }
+        return false;
     }
 
     // For an absent enumerated key, Zod parses the value undefined. This is
