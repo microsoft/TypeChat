@@ -3,6 +3,12 @@
 This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
 and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/0.3.0/).
 
+> **Responses migration:** Source builds before [#551](https://github.com/microsoft/TypeChat/pull/551)
+> ignored `temperature` for Responses. TypeChat 0.3.0 already sends explicit
+> numeric values, including `0.0`, over HTTP and through configured clients.
+> This can change sampling or cause a provider error. To keep the field out of
+> Responses requests, omit the argument or pass `temperature=None`.
+
 ## Unreleased
 
 ### Added

@@ -117,8 +117,12 @@ the configured client's or service's default.
 
 Support depends on the model and reasoning mode, not the API variant. TypeChat
 does not guess capabilities, disable reasoning, or silently retry without a
-rejected parameter. Previously Responses ignored explicit numeric temperatures;
-it now honors them. Remove the option or pass `None` if you relied on omission.
+rejected parameter.
+
+**Responses migration:** TypeChat 0.3.0 and later forward explicit temperatures,
+including `0.0`, over HTTP and through configured clients. If you relied on an earlier
+source build ignoring this option, remove it or pass `temperature=None` to
+avoid changing sampling or sending a parameter your model rejects.
 See the [temperature guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#configuring-temperature).
 
 ## Text and image prompts
