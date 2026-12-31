@@ -148,7 +148,7 @@ when the other side is known to keep it unchanged, because Zod can't merge the t
 results: `z.coerce.number().and(z.unknown())` becomes `number & unknown`. This also
 covers the fields of objects, records and named types, but arrays, tuples and some
 other cases still show both inputs. A named type keeps its declaration, and the
-intersection refers to a second one with only the inputs that fit, such as
+intersection can refer to a second one that narrows some fields, such as
 `EntryParsed` for `Entry`.
 
 ### Running the tests
