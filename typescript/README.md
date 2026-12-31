@@ -145,9 +145,11 @@ becomes ``number | `${number}` `` and `z.coerce.date()` becomes `string | number
 which is date text or a timestamp in milliseconds. Text like `"nine"` or
 `"not a date"` still fails Zod validation. In an intersection, an input is left out
 when the other side is known to keep it unchanged, because Zod can't merge the two
-results: `z.coerce.number().and(z.unknown())` becomes `number & unknown`. A named
-type keeps its declaration, and the intersection refers to a second one with only
-the inputs that fit, such as `EntryParsed` for `Entry`.
+results: `z.coerce.number().and(z.unknown())` becomes `number & unknown`. This also
+covers the fields of objects, records and named types, but arrays, tuples and some
+other cases still show both inputs. A named type keeps its declaration, and the
+intersection refers to a second one with only the inputs that fit, such as
+`EntryParsed` for `Entry`.
 
 ### Running the tests
 

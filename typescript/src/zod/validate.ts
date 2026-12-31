@@ -157,7 +157,11 @@ function getParts(type: z.core.$ZodType, overlap: Overlap): [z.core.$ZodType, Ov
     switch (def.type) {
         case "intersection":
             return [[def.left, [...overlap, ...getOverlap(def.right)]], [def.right, [...overlap, ...getOverlap(def.left)]]];
-        case "object": return Object.entries(def.shape).map(([name, part]) => [part, getPropertyOverlap(overlap, [name])]);
+        case "object": return Object.entries(def.shape).map(([name, part]) => {
+            // An optional property is emitted without its wrapper, so the checks of the wrapper count here.
+            const isChecked = getTypeDef(part).type === "optional" && getTypeDef(part).checks?.length;
+            return [part, isChecked ? [] : getPropertyOverlap(overlap, [name])];
+        });
         case "record": return [[def.valueType, getPropertyOverlap(overlap, getRecordKeys(def))]];
         case "union": return def.options.map(option => [option, overlap]);
         case "optional": case "nullable": case "default": case "readonly": return [[def.innerType, overlap]];

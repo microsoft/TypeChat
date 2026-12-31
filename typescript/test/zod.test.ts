@@ -1347,6 +1347,19 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /type With_field9 = Wide & \{/);
         });
 
+        it("keeps a coerced string input below an optional field with a check", () => {
+            const Details = z.object({ count: z.coerce.number().optional() });
+            const input = { details: { count: "9" } };
+            assertIntersectionInputs({ Target: z.object({ details: Details.optional() }).and(z.unknown()) }, [], [input]);
+            for (const details of [
+                Details.optional().overwrite(() => ({})), Details.optional().refine(value => { delete value?.count; return true; }),
+            ]) {
+                const Target = z.object({ details }).and(z.unknown());
+                assertIntersectionInputs({ Target }, [input], []);
+                assert.doesNotMatch(assertIntersectionInputs({ Details, Target }, [input], []), /DetailsParsed/);
+            }
+        });
+
         it("keeps a coerced string input where the parsed values can be equal", () => {
             let calls = 0;
             const count = z.coerce.number(), entry = z.object({ count }), kept = z.unknown(), bag = z.record(z.string(), kept);

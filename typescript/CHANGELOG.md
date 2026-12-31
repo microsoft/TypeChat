@@ -55,5 +55,6 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
   [#560](https://github.com/microsoft/TypeChat/pull/560), [#573](https://github.com/microsoft/TypeChat/pull/573)
 - Zod prompt schemas show the JSON input of coerced fields: numeric strings for
   `z.coerce.number()`, and date text or timestamps for `z.coerce.date()`. An
-  intersection leaves out inputs that Zod is known to be unable to merge.
+  intersection leaves out inputs in objects and records that Zod is known to be
+  unable to merge.
   [#619](https://github.com/microsoft/TypeChat/pull/619)
