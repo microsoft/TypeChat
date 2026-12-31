@@ -219,6 +219,27 @@ and explicit documentation without inline comments. If available source cannot b
 the problem is reported in `TypeScriptSchemaConversionResult.errors` rather than silently
 discarding the comments.
 
+## String-valued enums
+
+Use an `Enum` or `StrEnum` with string values to constrain a field to named choices.
+
+```python
+from enum import Enum
+from typing_extensions import TypedDict
+
+class Status(Enum):
+    PENDING = "in progress"
+    COMPLETE = "done"
+
+class Ticket(TypedDict):
+    status: Status
+```
+
+The prompt schema declares `type Status = "in progress" | "done"`. A JSON response
+like `{"status": "in progress"}` validates to a ticket whose status is
+`Status.PENDING`. Aliases contribute one entry per distinct value. The enum
+must have at least one member and all values must be strings.
+
 ## Read-only TypedDict fields
 
 `ReadOnly` affects mutation, not JSON input. TypeChat keeps the field's type

@@ -11,6 +11,7 @@ import tokenize
 import typing
 import typing_extensions
 from dataclasses import MISSING, Field, InitVar, dataclass
+from enum import Enum
 from functools import cache
 from types import NoneType, UnionType
 from typing_extensions import (
@@ -1140,6 +1141,15 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
             reserve_name(py_type)
             return InterfaceDeclarationNode(py_type.__name__, type_params, comment, bases, properties)
+        if isinstance(py_type, type) and issubclass(py_type, Enum):
+            # Iteration skips aliases. JSON carries the values, not the Python member names.
+            values = [member.value for member in py_type]
+            if values and all(isinstance(value, str) for value in values):
+                reserve_name(py_type)
+                return TypeAliasDeclarationNode(
+                    py_type.__name__, None, "", UnionTypeNode([LiteralTypeNode(value) for value in values])
+                )
+
         if isinstance(py_type, type):
             errors.append(f"{py_type.__name__} was not a TypedDict, dataclass, or type alias, and cannot be translated.")
 
