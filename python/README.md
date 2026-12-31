@@ -32,6 +32,9 @@ Install TypeChat:
 pip install typechat
 ```
 
+See the [Python changelog](https://github.com/microsoft/TypeChat/blob/main/python/CHANGELOG.md)
+for notable changes and migration guidance.
+
 To use TypeChat in an existing backend without an interactive chat loop, follow the
 [non-interactive Python quickstart](https://microsoft.github.io/TypeChat/docs/python/non-interactive/).
 It includes a [standalone sentiment example](https://github.com/microsoft/TypeChat/blob/main/python/examples/sentiment/non_interactive.py) and an async function you can call from application code.
@@ -103,6 +106,11 @@ Existing calls still use Chat Completions. Endpoint paths do not select an API,
 and automatic Responses-to-Chat fallback is deferred. Both APIs preserve
 TypeChat's schema validation and bounded repair.
 
+Responses and their output items may omit `status` or set it to `null`. Any
+other status must be `completed`. Chat Completions requires string content:
+`null` is a provider failure, not an empty string. These failures do not trigger
+retries or JSON repair.
+
 See the [Responses API guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#using-the-responses-api)
 and [minimal HTTP/client example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py).
 
@@ -114,8 +122,12 @@ the configured client's or service's default.
 
 Support depends on the model and reasoning mode, not the API variant. TypeChat
 does not guess capabilities, disable reasoning, or silently retry without a
-rejected parameter. Previously Responses ignored explicit numeric temperatures;
-it now honors them. Remove the option or pass `None` if you relied on omission.
+rejected parameter.
+
+**Responses migration:** TypeChat 0.3.0 and later forward explicit temperatures,
+including `0.0`, over HTTP and through configured clients. If you relied on an earlier
+source build ignoring this option, remove it or pass `temperature=None` to
+avoid changing sampling or sending a parameter your model rejects.
 See the [temperature guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#configuring-temperature).
 
 ## Text and image prompts
@@ -252,7 +264,8 @@ optional, and types used by inputs must still resolve and be supported.
 
 The prompt uses a subclass's own annotations for inherited inputs. If you
 narrow a field, decorate the subclass with `@dataclass` too; otherwise
-Pydantic may still validate against the base field's type.
+Pydantic may still validate against the base field's type. If the new type cannot
+extend the inherited one, the schema removes the inherited property with `Omit`.
 
 When multiple dataclass bases declare the same input, the schema follows the
 field selected by `@dataclass`. It uses `Omit` to remove incompatible inherited
