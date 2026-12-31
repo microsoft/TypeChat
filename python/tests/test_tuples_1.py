@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 from typing import Any, Literal, Tuple
 
-from typechat import Success, TypeChatValidator, python_type_to_typescript_schema
+from typechat import Failure, Success, TypeChatValidator, python_type_to_typescript_schema
 from .utilities import TypeScriptSchemaSnapshotExtension
 
 @dataclass
@@ -49,3 +49,28 @@ def test_bare_typing_tuple_is_any_length():
     validated = TypeChatValidator(BareTupleContainer).validate_object({"bare": [1, "a"], "nested": [[2]], "empty": []})
     assert isinstance(validated, Success)
     assert validated.value == BareTupleContainer(bare=(1, "a"), nested=[(2,)], empty=())
+
+
+@dataclass
+class EmptyStops:
+    stops: tuple[()]
+
+
+@dataclass
+class FlexibleStops(EmptyStops):
+    stops: Tuple # type: ignore
+
+
+def test_bare_typing_tuple_can_redeclare_an_empty_tuple():
+    result = python_type_to_typescript_schema(FlexibleStops)
+
+    assert result.errors == []
+    # `any[]` is not assignable to `[]`, so the inherited declaration has to be projected away.
+    assert 'interface FlexibleStops extends Omit<EmptyStops, "stops"> {\n    stops: any[];\n}' in result.typescript_schema_str
+    assert "interface EmptyStops {\n    stops: [];\n}" in result.typescript_schema_str
+
+    data: dict[str, object] = {"stops": ["Lahore", "Multan"]}
+    validated = TypeChatValidator(FlexibleStops).validate_object(data)
+    assert isinstance(validated, Success)
+    assert validated.value == FlexibleStops(stops=("Lahore", "Multan"))
+    assert isinstance(TypeChatValidator(EmptyStops).validate_object(data), Failure)

@@ -1078,11 +1078,13 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                             # Python overrides need not be TypeScript subtypes. Project the
                             # inherited input away and declare the winning constructor type.
                             projected_fields[attr_name] = None
-                    if not is_init_var and owner is not py_type:
+                    if not is_init_var and (owner is not py_type or not base_has_init_var):
                         # A field this class only inherits keeps the type of the winning field.
                         # With multiple inheritance, another base can declare the name with a
                         # field of its own, whose type the winning one need not satisfy, so
-                        # that base's declaration is projected away unless it does.
+                        # that base's declaration is projected away unless it does. The same
+                        # goes for a field this class redeclares with a type that does not
+                        # satisfy the base's. Redeclaring a base's InitVar is handled above.
                         declared_type = _substitute_type_arguments(type_hint, inherited_type_arguments.get(owner, {}))
                         for index, (base, base_hints) in enumerate(base_type_hints):
                             base_field = _dataclass_fields(base).get(attr_name)
