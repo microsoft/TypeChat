@@ -34,9 +34,11 @@ describe("processRequests with an input file", () => {
         assert.deepEqual(echoed, ["> first request", "> second request"]);
     });
 
-    it("skips blank lines", async () => {
-        const { requests } = await run("\nfirst request\n\n\nsecond request\n\n");
-        assert.deepEqual(requests, ["first request", "second request"]);
+    it("skips blank lines without trimming requests or their echoes", async () => {
+        const request = "  # still a request\t";
+        const { requests, echoed } = await run(`\n${request}\n\n \t \nquit\n\n`);
+        assert.deepEqual(requests, [request, "quit"]);
+        assert.deepEqual(echoed, [`> ${request}`, "> quit"]);
     });
 
     it("skips comment lines", async () => {

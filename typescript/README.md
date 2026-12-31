@@ -27,6 +27,9 @@ Install TypeChat:
 npm install typechat
 ```
 
+See the [TypeScript changelog](https://github.com/microsoft/TypeChat/blob/main/typescript/CHANGELOG.md)
+for notable changes and migration guidance.
+
 TypeChat supports both native ECMAScript modules (ESM) and CommonJS. Use `import`
 in an ESM application:
 
@@ -166,8 +169,9 @@ unless `TYPECHAT_LIVE_TESTS` is exactly `1`, even when credentials are available
 Live requests may incur provider charges; do not enable them in ordinary CI.
 
 Configure either `OPENAI_API_KEY` and `OPENAI_MODEL`, or `AZURE_OPENAI_API_KEY`
-and `AZURE_OPENAI_ENDPOINT`. OpenAI configuration takes precedence if both keys
-are set. `OPENAI_ENDPOINT` is optional and supports OpenAI-compatible servers;
+and `AZURE_OPENAI_ENDPOINT`. Empty or whitespace-only provider settings count as
+unset. OpenAI takes precedence if both keys are set.
+`OPENAI_ENDPOINT` is optional and supports OpenAI-compatible servers;
 an endpoint whose path ends in `/responses` selects the Responses API.
 Tests read the process environment directly and do not load `.env` files.
 
@@ -217,14 +221,19 @@ To learn more about TypeChat, visit the [documentation](https://microsoft.github
 
 ## Reusing model authentication
 
-The HTTP model factories accept a synchronous or asynchronous `tokenProvider` option
-with `undefined` for the API key. Existing string-key and environment-based calls are
-unchanged. For an already configured OpenAI/AzureOpenAI or compatible client, use
+`createLanguageModel` checks `OPENAI_API_KEY` first. If it is missing, empty,
+or contains only whitespace, TypeChat uses Azure OpenAI when configured.
+
+For keyless authentication, call `createAzureOpenAILanguageModel` or
+`createOpenAILanguageModel` directly with `undefined` for the API key and a
+synchronous or asynchronous `tokenProvider` in the options.
+
+For an already configured OpenAI/AzureOpenAI or compatible client, use
 `createOpenAILanguageModelFromClient`, optionally with `{ useResponsesApi: true }`.
 
 These paths add no SDK dependency to TypeChat. See the
-[token-provider example](../site/src/docs/typescript/basic-usage.md#using-a-bearer-token-provider)
-and [configured-client example](../site/src/docs/typescript/basic-usage.md#reusing-a-configured-client)
+[token-provider example](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#using-a-bearer-token-provider)
+and [configured-client example](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#reusing-a-configured-client)
 for multimodal prompts, network-control ownership, and error behavior.
 
 ## Accessing failed output

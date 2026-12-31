@@ -80,7 +80,10 @@ export function createCompiler(host: CompilerHost): TypeScriptCompiler {
                 return success([]);
             }
             const aliases = new Set<string>();
-            let querySchema = schema;
+            // Work backwards to keep both source offsets and alias allocation stable.
+            // Slice the original schema once per span and join the pieces at the end.
+            const pieces: string[] = [];
+            let endOfSlice = schema.length;
             for (const { end, enumName, properties } of probes.sort((a, b) => b.end - a.end)) {
                 let name = `__TypeChatEnumValues${aliases.size}`;
                 while (identifiers.has(name)) {
@@ -91,9 +94,11 @@ export function createCompiler(host: CompilerHost): TypeScriptCompiler {
                 // Preserve lexical scope and limit merged namespaces to their actual enum members.
                 const keys = `keyof { ${properties.join("; ")} }`;
                 const insertion = `\ntype ${name} = \`\${(typeof ${enumName})[${keys}]}\`;\n`;
-                querySchema = querySchema.slice(0, end) + insertion + querySchema.slice(end);
+                pieces.push(schema.slice(end, endOfSlice), insertion);
+                endOfSlice = end;
             }
-            host.writeFile(schemaFileName, querySchema);
+            pieces.push(schema.slice(0, endOfSlice));
+            host.writeFile(schemaFileName, pieces.reverse().join(""));
             try {
                 const queryProject = host.update([schemaFileName]);
                 return queryProject

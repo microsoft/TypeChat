@@ -106,36 +106,35 @@ interface InternalModelOptions extends LanguageModelOptions {
 }
 
 /**
- * Creates a language model encapsulation of an OpenAI or Azure OpenAI REST API endpoint
- * chosen by environment variables.
+ * Creates an OpenAI or Azure OpenAI language model from environment variables.
+ * Empty or whitespace-only provider settings are treated as unset. Other values are passed through unchanged.
  *
- * If an `OPENAI_API_KEY` environment variable exists, the `createOpenAILanguageModel` function
- * is used to create the instance. The `OPENAI_ENDPOINT` and `OPENAI_MODEL` environment variables
- * must also be defined or an exception will be thrown.
+ * `OPENAI_API_KEY` takes precedence and requires `OPENAI_MODEL`. `OPENAI_ENDPOINT` defaults
+ * to the OpenAI Chat Completions endpoint.
  * To use the OpenAI Responses API, set `OPENAI_ENDPOINT` to a URL whose path ends with `/responses`
  * (e.g. `https://api.openai.com/v1/responses`); otherwise the Chat Completions API is used.
  *
- * If an `AZURE_OPENAI_API_KEY` environment variable exists, the `createAzureOpenAILanguageModel` function
- * is used to create the instance. The `AZURE_OPENAI_ENDPOINT` environment variable must also be defined
- * or an exception will be thrown.
+ * If `OPENAI_API_KEY` is unset, `AZURE_OPENAI_API_KEY` and `AZURE_OPENAI_ENDPOINT` are required.
+ * Missing required settings cause an exception.
  *
- * If none of these key variables are defined, an exception is thrown.
+ * For bearer-token authentication, pass `undefined` for the API key and supply a
+ * `tokenProvider` directly to {@link createOpenAILanguageModel} or {@link createAzureOpenAILanguageModel}.
  * @returns An instance of `TypeChatLanguageModel`.
  */
 export function createLanguageModel(env: Record<string, string | undefined>, options?: Pick<LanguageModelOptions, "temperature">): TypeChatLanguageModel {
     const proxy = proxySettingsFromEnv(env);
     const modelOptions: InternalModelOptions = { ...options, ...(proxy ? { proxy } : {}) };
-    if (env.OPENAI_API_KEY) {
-        const apiKey = env.OPENAI_API_KEY ?? missingEnvironmentVariable("OPENAI_API_KEY");
-        const model = env.OPENAI_MODEL ?? missingEnvironmentVariable("OPENAI_MODEL");
-        const org = env.OPENAI_ORGANIZATION ?? "";
-        const endPoint = env.OPENAI_ENDPOINT || "https://api.openai.com/v1/chat/completions";
-        return createOpenAILanguageModel(apiKey, model, endPoint, org, modelOptions);
+    const openAIKey = nonBlank(env.OPENAI_API_KEY);
+    if (openAIKey) {
+        const model = nonBlank(env.OPENAI_MODEL) ?? missingEnvironmentVariable("OPENAI_MODEL");
+        const org = nonBlank(env.OPENAI_ORGANIZATION);
+        const endPoint = nonBlank(env.OPENAI_ENDPOINT);
+        return createOpenAILanguageModel(openAIKey, model, endPoint, org, modelOptions);
     }
-    if (env.AZURE_OPENAI_API_KEY) {
-        const apiKey = env.AZURE_OPENAI_API_KEY ?? missingEnvironmentVariable("AZURE_OPENAI_API_KEY");
-        const endPoint = env.AZURE_OPENAI_ENDPOINT ?? missingEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
-        return createAzureOpenAILanguageModel(apiKey, endPoint, modelOptions);
+    const azureKey = nonBlank(env.AZURE_OPENAI_API_KEY);
+    if (azureKey) {
+        const endPoint = nonBlank(env.AZURE_OPENAI_ENDPOINT) ?? missingEnvironmentVariable("AZURE_OPENAI_ENDPOINT");
+        return createAzureOpenAILanguageModel(azureKey, endPoint, modelOptions);
     }
     missingEnvironmentVariable("OPENAI_API_KEY or AZURE_OPENAI_API_KEY");
 }
@@ -550,20 +549,90 @@ async function readModelResponse(response: Response, maxBytes: number, responses
 
 /**
  * Returns the number of milliseconds to wait before the next retry attempt.
- * When the response carries a `Retry-After` header (sent by servers on 429 Too Many Requests
- * and 503 Service Unavailable), its value (in seconds) is used as the delay, capped at
- * `maxMs` to avoid waiting longer than the configured total retry budget.
- * For all other transient errors the default pause is returned.
+ * A `Retry-After` header (whole seconds or an HTTP-date) overrides the default pause.
+ * `maxMs` (`retryPauseMs * retryMaxAttempts`) caps each such delay independently,
+ * not the total time spent waiting across retries. Missing or unrecognized values
+ * use the default pause.
  */
 function getRetryDelayMs(response: Response, defaultMs: number, maxMs: number): number {
-    const retryAfter = response.headers.get("retry-after");
+    const retryAfter = response.headers.get("retry-after")?.replace(/^[ \t]+|[ \t]+$/g, "");
     if (retryAfter) {
-        const seconds = parseInt(retryAfter, 10);
-        if (Number.isFinite(seconds) && seconds >= 0) {
-            return Math.min(seconds * 1000, maxMs);
+        if (/^[0-9]+$/.test(retryAfter)) {
+            // Very long digit strings can overflow to Infinity; the same cap still applies.
+            return Math.min(Number(retryAfter) * 1000, maxMs);
+        }
+
+        const retryAt = parseHttpDate(retryAfter);
+        if (retryAt !== undefined) {
+            return Math.min(Math.max(0, retryAt - Date.now()), maxMs);
         }
     }
     return defaultMs;
+}
+
+// HTTP-date accepts IMF-fixdate and the two obsolete formats in RFC 9110 section 5.6.7.
+function parseHttpDate(value: string): number | undefined {
+    const imf = /^(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(value);
+    const rfc850 = /^(\w+), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/.exec(value);
+    const asctime = /^(\w{3}) (\w{3}) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/.exec(value);
+    const match = imf ?? rfc850 ?? asctime;
+    if (!match) return undefined;
+
+    const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+    const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const weekday = weekdays.findIndex(day => (rfc850 ? day : day.slice(0, 3)) === match[1]);
+    const month = months.indexOf(asctime ? match[2] : match[3]);
+    const day = Number(asctime ? match[3] : match[2]);
+    let year = Number(asctime ? match[7] : match[4]);
+    const hour = Number(asctime ? match[4] : match[5]);
+    const minute = Number(asctime ? match[5] : match[6]);
+    const second = Number(asctime ? match[6] : match[7]);
+    if (weekday < 0 || month < 0 || day < 1 || hour > 23 || minute > 59 || second > 60) return undefined;
+
+    if (rfc850) {
+        const now = new Date(Date.now());
+        const currentYear = now.getUTCFullYear();
+        year += Math.floor(currentYear / 100) * 100;
+        if (year < currentYear - 50) year += 100;
+        const candidate = new Date(0);
+        candidate.setUTCFullYear(year, month, day);
+        // At the lower boundary, the weekday can identify the next century.
+        if (year === currentYear - 50 && (candidate.getUTCFullYear() !== year ||
+            candidate.getUTCMonth() !== month || candidate.getUTCDate() !== day || candidate.getUTCDay() !== weekday)) {
+            year += 100;
+            candidate.setUTCFullYear(year, month, day);
+        }
+        // Compare UTC fields in order: adding 50 years to February 29 would roll the cutoff into March.
+        const cutoffComparison = year - (currentYear + 50) ||
+            month - now.getUTCMonth() || day - now.getUTCDate() ||
+            hour - now.getUTCHours() || minute - now.getUTCMinutes() || second - now.getUTCSeconds();
+        if (cutoffComparison > 0) {
+            year -= 100;
+        } else if (year === currentYear + 50 && (candidate.getUTCFullYear() !== year ||
+            candidate.getUTCMonth() !== month || candidate.getUTCDate() !== day || candidate.getUTCDay() !== weekday)) {
+            // At the upper boundary, the weekday can identify the previous century.
+            year -= 100;
+        }
+    }
+
+    if (year < 1900) return undefined;
+
+    if (second === 60) {
+        // Positive leap seconds recorded by NIST. Update when a new one is announced.
+        // https://www.nist.gov/pml/time-and-frequency-division/time-realization/leap-seconds
+        const juneYears = [1972, 1981, 1982, 1983, 1985, 1992, 1993, 1994, 1997, 2012, 2015];
+        const decemberYears = [1972, 1973, 1974, 1975, 1976, 1977, 1978, 1979, 1987, 1989, 1990, 1995, 1998, 2005, 2008, 2016];
+        const validDate = month === 5 && day === 30 && juneYears.includes(year) ||
+            month === 11 && day === 31 && decemberYears.includes(year);
+        if (hour !== 23 || minute !== 59 || !validDate) return undefined;
+    }
+
+    const date = new Date(0);
+    date.setUTCFullYear(year, month, day);
+    date.setUTCHours(hour, minute, Math.min(second, 59), 0);
+    if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month ||
+        date.getUTCDate() !== day || date.getUTCDay() !== weekday) return undefined;
+    return date.getTime() + (second === 60 ? 1000 : 0);
 }
 
 /**
@@ -652,8 +721,20 @@ function getErrorMessage(e: unknown): string {
 /**
  * Sleeps for the given number of milliseconds.
  */
-function sleep(ms: number): Promise<void> {
-    return new Promise((resolve) => setTimeout(resolve, ms));
+async function sleep(ms: number): Promise<void> {
+    const maxTimerMs = 2_147_483_647;
+    if (Number.isFinite(ms) && ms > maxTimerMs) {
+        // Integer arithmetic avoids rounding away intervals for very large delays.
+        let remaining = BigInt(Math.floor(ms));
+        const fraction = ms % 1;
+        const maxInterval = BigInt(maxTimerMs);
+        while (remaining > maxInterval || (remaining === maxInterval && fraction > 0)) {
+            await new Promise<void>(resolve => setTimeout(resolve, maxTimerMs));
+            remaining -= maxInterval;
+        }
+        ms = Number(remaining) + fraction;
+    }
+    await new Promise<void>(resolve => setTimeout(resolve, ms));
 }
 
 /**
@@ -731,6 +812,10 @@ async function resolveProxyDispatcher(proxy: ProxySettings | undefined): Promise
         ...(proxy.noProxy ? { noProxy: proxy.noProxy } : {})
     };
     return new EnvHttpProxyAgent(envOptions) as unknown as RequestInit["dispatcher"];
+}
+
+function nonBlank(value: string | undefined): string | undefined {
+    return value?.trim() ? value : undefined;
 }
 
 /**

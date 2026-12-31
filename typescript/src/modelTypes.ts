@@ -66,7 +66,8 @@ export interface TypeChatLanguageModel {
      */
     retryMaxAttempts?: number;
     /**
-     * Optional property that specifies the delay before retrying in milliseconds (the default is 1000ms).
+     * Retry pause in milliseconds (default: 1000). Built-in HTTP models honor a valid
+     * `Retry-After` header, capped at `retryPauseMs * retryMaxAttempts` for each retry.
      */
     retryPauseMs?: number;
     /**

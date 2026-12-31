@@ -48,7 +48,8 @@ export interface TypeChatLanguageModel {
      */
     retryMaxAttempts?: number;
     /**
-     * Optional property that specifies the delay before retrying in milliseconds (the default is 1000ms).
+     * Retry pause in milliseconds (default: 1000). Built-in HTTP models honor a valid
+     * `Retry-After` header, capped at `retryPauseMs * retryMaxAttempts` for each retry.
      */
     retryPauseMs?: number;
     /**
@@ -88,8 +89,38 @@ export function createLanguageModel(
 ): TypeChatLanguageModel
 ```
 
-With `createLanguageModel`, you can populate your environment variables and pass them in.
-Based on whether `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY` is set, you'll get a model of the appropriate type.
+`createLanguageModel(process.env)` treats empty or whitespace-only provider settings as unset.
+It passes nonblank values through without trimming them.
+
+- **OpenAI:** If `OPENAI_API_KEY` is set, it takes precedence and `OPENAI_MODEL` is required.
+  `OPENAI_ENDPOINT` defaults to `https://api.openai.com/v1/chat/completions`.
+  Set it to a URL whose path ends in `/responses` to use the Responses API.
+- **Azure OpenAI:** If `OPENAI_API_KEY` is missing or blank, TypeChat checks
+  `AZURE_OPENAI_API_KEY` instead. Supply the full deployment URL in `AZURE_OPENAI_ENDPOINT`.
+
+The factory throws before sending a request if neither key is set or a required setting
+is missing. For keyless authentication, use a [bearer-token provider](#using-a-bearer-token-provider).
+
+<h4 id="http-retries">HTTP retries</h4>
+
+For Chat Completions and Responses, built-in HTTP models retry transport failures
+and HTTP 429, 500, 502, 503, and 504 up to `retryMaxAttempts` times after the
+initial request (default: 3). Configured clients manage their own retries.
+
+On those responses, `Retry-After` can specify whole seconds (one or more ASCII
+digits) or an HTTP-date (IMF-fixdate, RFC 850, or asctime). Only surrounding
+spaces and horizontal tabs are ignored. Dates must have a matching weekday and a
+year of 1900 or later. RFC 850 dates cannot be more than 50 years ahead.
+Only recorded leap seconds at `23:59:60` UTC are accepted.
+
+`0` or a current or past date means no wait. Each header delay is capped
+independently at `retryPauseMs * retryMaxAttempts` (3 seconds by default).
+Missing or invalid headers and transport failures use `retryPauseMs` (1000 ms
+by default).
+
+**Compatibility note:** JavaScript no longer uses `parseInt` to accept numeric
+prefixes. Values such as `0.5`, `10abc`, `+10`, and `0x10` now use the configured
+pause instead.
 
 <h4 id="configuring-temperature">Configuring temperature</h4>
 
@@ -127,12 +158,17 @@ capabilities from names, change reasoning effort, or silently retry without a
 rejected parameter. Authentication, API selection, retries, validation, and repair
 otherwise remain unchanged. No new environment-variable names are required.
 
-#### Using a bearer-token provider
+<h4 id="using-a-bearer-token-provider">Using a bearer-token provider</h4>
 
-Pass `undefined` for the API key and supply your existing synchronous or asynchronous
-token provider in the options:
+For keyless Azure OpenAI access, call `createAzureOpenAILanguageModel` directly.
+You can read the endpoint from the environment, but pass your application's
+synchronous or asynchronous `tokenProvider` in code and use `undefined` for the API key:
 
 ```ts
+const endpoint = process.env.AZURE_OPENAI_ENDPOINT;
+if (!endpoint) {
+    throw new Error("Missing environment variable: AZURE_OPENAI_ENDPOINT");
+}
 const model = createAzureOpenAILanguageModel(undefined, endpoint, {
     tokenProvider
 });
@@ -165,10 +201,9 @@ const model = createOpenAILanguageModel(undefined, deployment, responsesEndpoint
 
 The HTTP factories retain their proxy, timeout, response-size, and retry controls.
 The HTTP request timeout does not bound credential acquisition inside your provider.
-Existing string-key calls, environment handling, defaults, and legacy headers are unchanged;
-`AZURE_OPENAI_API_KEY=identity` does not activate a provider.
+`AZURE_OPENAI_API_KEY=identity` passes the literal string `identity` as the API key.
 
-#### Reusing a configured client
+<h4 id="reusing-a-configured-client">Reusing a configured client</h4>
 
 Adapt an existing OpenAI/AzureOpenAI SDK client, or a structurally compatible asynchronous
 client, without importing an SDK into TypeChat:
@@ -567,7 +602,13 @@ Input strings will be read from this file on a per-line basis.
 If the file name was `undefined`, `processRequests` will work on standard input and provide an interactive prompt.
 Using `process.argv[2]` makes our program interactive by default unless the person running the program provided an input file as a command line argument (e.g. `node ./dist/main.js inputFile.txt`).
 
+Both modes skip empty lines and lines containing only whitespace.
+In files, `processRequests` also skips lines that are just `#` or start with `#` followed by a space.
+For example, `#latte` is a request, not a comment.
+In interactive mode, `quit` and `exit` end the session regardless of case or surrounding whitespace.
+
 Finally, there's the request handler.
+It receives each request without its line ending but with all other whitespace intact.
 We'll fill that in next.
 
 ## Translating Requests
@@ -587,8 +628,7 @@ typechat.processRequests("😀> ", process.argv[2], async (request) => {
 ```
 
 We're calling the `translate` method on each string and getting a response.
-If something goes wrong, TypeChat will retry requests up to a maximum specified by `retryMaxAttempts` on our `model`.
-However, if the initial request as well as all retries fail, `response.success` will be `false` and we'll be able to grab a `message` explaining what went wrong.
+If the built-in HTTP model exhausts its [retries](#http-retries), `response.success` will be `false` and we'll be able to grab a `message` explaining what went wrong.
 
 In the ideal case, `response.success` will be `true` and we'll be able to access our well-typed `data` property!
 
