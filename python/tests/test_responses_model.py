@@ -361,6 +361,17 @@ def test_present_empty_text_is_not_missing_text(use_client: bool, mock_client: M
     assert _complete(model) == typechat.Success("")
 
 
+@pytest.mark.parametrize("use_client", [False, True])
+@pytest.mark.parametrize("status", [{}, {"status": None}], ids=["omitted", "null"])
+def test_optional_status_on_otherwise_valid_responses(
+    use_client: bool, status: dict[str, object], mock_client: MockClient,
+):
+    message = {"type": "message", "role": "assistant", "content": [_text("hello")], **status}
+    model, requests = _model([{"output": [message], **status}], use_client, mock_client)
+    assert _complete(model) == typechat.Success("hello")
+    assert len(requests) == 1
+
+
 _INVALID_OUTPUTS: list[object] = [
     None,
     [],
@@ -368,11 +379,12 @@ _INVALID_OUTPUTS: list[object] = [
     {"output_text": "not a canonical envelope"},
     {"status": "completed", "output_text": "not canonical"},
     *[{**_response(), "status": status} for status in [
-        None, "failed", "incomplete", "cancelled", "in_progress", "queued", "unknown",
+        "", False, "failed", "incomplete", "cancelled", "in_progress", "queued", "unknown",
     ]],
     {**_response(), "error": {"message": "provider-payload-marker"}},
     {**_response(), "error": {}},
     {**_response(), "incomplete_details": {"reason": "content_filter"}},
+    {"output": [_message([_text("partial")])], "incomplete_details": False},
     {**_response(), "output": None},
     {**_response(), "output": {}},
     {**_response(), "output": "not a list"},
@@ -382,7 +394,7 @@ _INVALID_OUTPUTS: list[object] = [
     {**_response(), "output": [_message(None)]},
     {**_response(), "output": [_message([])]},
     {**_response(), "output": [_message({})]},
-    {**_response(), "output": [_message([_text("partial")], status=None)]},
+    {**_response(), "output": [_message([_text("partial")], status="")]},
     {**_response(), "output": [_message([_text("partial")], status="incomplete")]},
     {**_response(), "output": [_message([_text("partial")], status="in_progress")]},
     {**_response(), "output": [_message([_text("partial")], role="user")]},

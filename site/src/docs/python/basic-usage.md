@@ -279,8 +279,11 @@ message/part order, and caller-owned data. They validate prompts before
 authentication or dispatch. Tools, streaming, and remote conversation-state
 management remain outside this integration.
 
-Responses must have a completed canonical envelope and completed assistant
-messages. Ordered `output_text` parts are concatenated; known reasoning items
+Responses must have a canonical envelope and assistant messages. For compatible
+providers, the response and its output items may omit `status` or set it to
+`null`. Any non-null status must be `completed`. A non-null `error` or
+`incomplete_details` still fails the request even without a status.
+Ordered `output_text` parts are concatenated; known reasoning items
 do not contribute text. An explicitly empty text string is allowed, but missing
 or malformed content, refusals/blocking, incomplete/failed/nonterminal responses,
 and unsupported output (including tool calls) return a fixed, payload-free
@@ -292,8 +295,9 @@ HTTP models retain three retries, a one-second retry pause, a ten-second timeout
 and a 100 MiB response limit by default, including incremental response-size
 checks. These controls remain configurable. Token providers run afresh on each
 attempt; cancellation propagates. HTTP failures do not expose raw provider
-payloads, and malformed Responses or Chat Completions output does not cause a
-retry.
+payloads. Malformed provider replies do not cause a retry or a JSON repair.
+In Chat Completions, `message.content` must be a string. An empty string is
+text, but an explicit `null` now returns a `Failure` instead of empty text.
 
 Automatic Responses-to-Chat fallback is deferred: there is no switch, URL
 inference, capability cache, or extra fallback request. Keep using default Chat

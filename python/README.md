@@ -106,6 +106,11 @@ Existing calls still use Chat Completions. Endpoint paths do not select an API,
 and automatic Responses-to-Chat fallback is deferred. Both APIs preserve
 TypeChat's schema validation and bounded repair.
 
+Responses and their output items may omit `status` or set it to `null`. Any
+other status must be `completed`. Chat Completions requires string content:
+`null` is a provider failure, not an empty string. These failures do not trigger
+retries or JSON repair.
+
 See the [Responses API guide](https://microsoft.github.io/TypeChat/docs/python/basic-usage/#using-the-responses-api)
 and [minimal HTTP/client example](https://github.com/microsoft/TypeChat/blob/main/python/examples/responses/demo.py).
 
