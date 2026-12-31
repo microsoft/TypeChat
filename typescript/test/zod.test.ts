@@ -1159,6 +1159,18 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /"part-number": number;/);
         });
 
+        it("allows await as a property but not as a type name in a module", () => {
+            // Unlike a script, each generated schema is compiled as a module with `export {}`.
+            for (const inner of [z.object({ value: z.string() }), z.string()]) {
+                const Wrapper = z.object({ await: inner });
+                assert.match(schemasOf({ Await: inner, Wrapper }), /await: Await;/);
+                assert.throws(
+                    () => getZodSchemaAsTypeScript({ await: inner, Wrapper }),
+                    /Invalid TypeScript type name "await"/
+                );
+            }
+        });
+
         it("reports invalid top-level names only when rendering schema text", () => {
             const Item = z.object({ "part-number": z.number() });
             for (const name of ["", "Bad-Name", "2nd", "a\nb", "class", "string", "keyof"]) {
