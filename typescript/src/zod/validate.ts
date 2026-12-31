@@ -2,6 +2,15 @@ import { z } from "zod";
 import { success, error } from '../result.js';
 import { TypeChatJsonValidator } from '../typechat.js';
 
+/** Options for generating TypeScript source text from a Zod schema. */
+export interface ZodSchemaTextOptions {
+    /**
+     * Whether to run `z.lazy()` getters to find the types they return. Each getter runs at most once per call, and its
+     * result is not stored in the Zod schema. By default no getter runs and a lazy type is emitted as `any`.
+     */
+    evaluateLazy?: boolean;
+}
+
 /**
  * Returns a JSON validator for a given Zod schema. The schema is supplied as an object where each property provides
  * a name for an associated Zod type. The `validate` method of the returned object validates a JSON object against the
@@ -9,12 +18,13 @@ import { TypeChatJsonValidator } from '../typechat.js';
  * the `getTypeName` method obtains the name of the given target type in the schema.
  * @param schema A schema object where each property provides a name for an associated Zod type.
  * @param targetType The name in the schema of the target type for JSON validation.
+ * @param options Options for the schema text. They do not affect validation.
  * @returns A `TypeChatJsonValidator<z.infer<T[K]> & object>`, where T is the schema and K is the target type name.
  */
-export function createZodJsonValidator<T extends Record<string, z.ZodType>, K extends keyof T & string>(schema: T, typeName: K): TypeChatJsonValidator<z.infer<T[K]> & object> {
+export function createZodJsonValidator<T extends Record<string, z.ZodType>, K extends keyof T & string>(schema: T, typeName: K, options?: ZodSchemaTextOptions): TypeChatJsonValidator<z.infer<T[K]> & object> {
     let schemaText: string;
     const validator: TypeChatJsonValidator<z.infer<T[K]> & object> = {
-        getSchemaText: () => schemaText ??= getZodSchemaAsTypeScript(schema),
+        getSchemaText: () => schemaText ??= getZodSchemaAsTypeScript(schema, options),
         getTypeName: () => typeName,
         validate
     };
@@ -120,13 +130,8 @@ const enum TypePrecedence {
     Object = 2
 }
 
-// Zod caches the schema a lazy getter returns, so each call gives the same instance.
-function getLazyInner(type: z.ZodType): z.ZodType {
-    return (type as z.ZodLazy<z.ZodType>)._zod.innerType;
-}
-
 // Follow only one lazy level, as in the emitted text. A getter can return itself or a new schema on every call.
-function getTypePrecedence(type: z.ZodType, inLazy = false): TypePrecedence {
+function getTypePrecedence(type: z.ZodType, getLazyInner: (type: z.ZodType) => z.ZodType | undefined): TypePrecedence {
     switch (getTypeKind(type)) {
         case "enum":
         case "optional": // emitted as `T | undefined`
@@ -144,11 +149,13 @@ function getTypePrecedence(type: z.ZodType, inLazy = false): TypePrecedence {
         case "optional":
             return TypePrecedence.Union;
         case "pipe":
-            return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, inLazy);
+            return getTypePrecedence((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, getLazyInner);
         case "default":
-            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType, inLazy);
-        case "lazy":
-            return inLazy ? TypePrecedence.Object : getTypePrecedence(getLazyInner(type), true);
+            return getTypePrecedence((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType, getLazyInner);
+        case "lazy": {
+            const inner = getLazyInner(type);
+            return inner ? getTypePrecedence(inner, () => undefined) : TypePrecedence.Object;
+        }
     }
     return TypePrecedence.Object;
 }
@@ -157,20 +164,9 @@ function isValidPropertyName(name: string): boolean {
     return /^[a-zA-Z_$][0-9a-zA-Z_$]*$/.test(name);
 }
 
-// Inspect the input side only. Calling isOptional() can run default factories and transforms.
-function getOptionalInput(type: z.ZodType, inLazy = false): z.ZodType | undefined {
-    switch (getTypeKind(type)) {
-        case "optional":
-        case "default":
-            return type;
-        case "readonly":
-            return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, inLazy);
-        case "pipe":
-            return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, inLazy);
-        case "lazy":
-            return inLazy ? undefined : getOptionalInput(getLazyInner(type), true);
-    }
-}
+// A getter can build a new schema each time, so limit how many unnamed objects one lazy type expands to.
+const maxLazyObjectDepth = 10;
+const maxLazyObjects = 100;
 
 // Every line terminator TypeScript recognizes, so no part of a description escapes its `//` comment
 const lineTerminator = /\r\n|[\r\n\u2028\u2029]/;
@@ -182,20 +178,25 @@ const lineTerminator = /\r\n|[\r\n\u2028\u2029]/;
  * declaration for the associated type and is referenced by that name in the emitted type declarations. Other types
  * are emitted structurally, except that shared record-key expressions can receive aliases to avoid repeated expansion.
  * @param schema A schema object where each property provides a name for an associated Zod type.
+ * @param options Options for the generated text.
  * @returns The TypeScript source code corresponding to the schema.
  */
-export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): string {
+export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, options: ZodSchemaTextOptions = {}): string {
     let result = "";
     let startOfLine = true;
     let indent = 0;
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    const lazyInners = new Map<z.ZodType, z.ZodType>();
     let lazyDepth = 0;
+    let lazyObjectDepth = 0;
+    let lazyObjects = 0;
     // The type whose alias is being written, except inside an object, where TypeScript allows any reference to it.
     let declaredAlias: object | undefined;
     const keyAliases = new Map<string, KeyExpression>();
     let coercedNumberRecordAlias: string | undefined;
+    let recursiveCoercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
@@ -241,7 +242,43 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(`type ${coercedNumberRecordAlias}<K extends string | number, V> = globalThis.Record<K, V> & { ""?: V };`);
         appendNewLine();
     }
+    if (recursiveCoercedNumberRecordAlias) {
+        // Unlike the arguments of a type alias, those of an interface can refer back to the type being declared.
+        appendNewLine();
+        append(`interface ${recursiveCoercedNumberRecordAlias}<V> { [key: number]: V; [key: \`\${number}\`]: V; ""?: V; }`);
+        appendNewLine();
+    }
     return result;
+
+    // Inspect the input side only. Calling isOptional() can run default factories and transforms.
+    function getOptionalInput(type: z.ZodType, inLazy = false): z.ZodType | undefined {
+        switch (getTypeKind(type)) {
+            case "optional":
+            case "default":
+                return type;
+            case "readonly":
+                return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, inLazy);
+            case "pipe":
+                // Behind a lazy type, keep the property required unless the whole pipe is known to accept a missing value.
+                if (inLazy && !acceptsMissing(missingValue(type))) return undefined;
+                return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, inLazy);
+            case "lazy": {
+                const inner = inLazy ? undefined : getLazyInner(type);
+                return inner && getOptionalInput(inner, true);
+            }
+        }
+    }
+
+    // Call the getter directly. Zod stores the result when `_zod.innerType` is read, which could change later parsing.
+    function getLazyInner(type: z.ZodType): z.ZodType | undefined {
+        if (!options.evaluateLazy) return undefined;
+        let inner = lazyInners.get(type);
+        if (!inner) {
+            inner = (type._zod.def as z.core.$ZodLazyDef).getter() as z.ZodType;
+            lazyInners.set(type, inner);
+        }
+        return inner;
+    }
 
     function append(s: string) {
         if (startOfLine) {
@@ -270,7 +307,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
         expandingTypes.add(identity);
         try {
-            const parenthesize = getTypePrecedence(type) < minPrecedence;
+            const parenthesize = getTypePrecedence(type, getLazyInner) < minPrecedence;
             if (parenthesize) append("(");
             appendTypeDefinition(type);
             if (parenthesize) append(")");
@@ -304,7 +341,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "map":
                 return appendMapType(type);
             case "object":
-                return appendObjectType(type);
+                if (!lazyDepth) return appendObjectType(type);
+                if (lazyObjectDepth >= maxLazyObjectDepth || lazyObjects >= maxLazyObjects) return append("any");
+                lazyObjects++;
+                lazyObjectDepth++;
+                appendObjectType(type);
+                lazyObjectDepth--;
+                return;
             case "union": { // covers both z.union() and z.discriminatedUnion() — Zod v4 merged discriminated unions into the regular union type kind ("ZodDiscriminatedUnion" in v3); both have an `options` array
                 const unionDef = type._zod.def as z.core.$ZodDiscriminatedUnionDef | z.core.$ZodUnionDef;
                 return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union);
@@ -337,15 +380,19 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendType((type._zod.def as z.core.$ZodDefaultDef).innerType as z.ZodType);
             case "lazy": {
                 const inner = getLazyInner(type);
-                // A getter can build a new schema on every call, so expanding nested ones might never end.
-                if (lazyDepth && !namedTypes.has(getTypeIdentity(inner))) return append("any");
-                lazyDepth++;
-                appendType(inner);
-                lazyDepth--;
-                return;
+                return appendLazyInner(inner, () => appendType(inner!));
             }
         }
         append("any");
+    }
+
+    function appendLazyInner(inner: z.ZodType | undefined, appendInner: () => void) {
+        // A getter can build a new schema on every call, so expanding nested ones might never end.
+        if (!inner || (lazyDepth && !namedTypes.has(getTypeIdentity(inner)))) return append("any");
+        if (!lazyDepth) lazyObjects = 0;
+        lazyDepth++;
+        appendInner();
+        lazyDepth--;
     }
 
     function appendArrayType(arrayType: z.ZodType) {
@@ -530,7 +577,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) ||
+            alias === coercedNumberRecordAlias || alias === recursiveCoercedNumberRecordAlias) {
             alias = `${base}${nextAlias++}`;
         }
         return alias;
@@ -663,7 +711,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "readonly": return refers(def.innerType, true);
             case "lazy": {
                 const inner = getLazyInner(type as z.ZodType);
-                return (!inLazy || namedTypes.has(getTypeIdentity(inner))) && refers(inner, inReadonly, true);
+                return !!inner && (!inLazy || namedTypes.has(getTypeIdentity(inner))) && refers(inner, inReadonly, true);
             }
             case "record": return throughRecords && refers(def.valueType, false);
             case "array": return inReadonly && refers(def.element, false);
@@ -700,22 +748,28 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // the ordinary projected key and the value type are each emitted once.
         const coercedNumber = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(inputKey);
         if (recursive) {
-            append(coercedNumber ? "({ [" : "{ [");
-            if (key.expression === "string") {
-                append("key: string");
+            // Like an object, these forms allow any reference to the alias inside the value.
+            const outerAlias = declaredAlias;
+            declaredAlias = undefined;
+            if (coercedNumber) {
+                append((recursiveCoercedNumberRecordAlias ??= availableAlias("TypeChatRecursiveCoercedNumberRecord")) + "<");
+                appendType(valueType as z.ZodType);
+                append(">");
             }
             else {
-                append(`${availableAlias("K")} in `);
-                appendKey(key.expression);
-            }
-            append(partial ? "]?: " : "]: ");
-            appendType(valueType as z.ZodType);
-            append(" }");
-            if (coercedNumber) {
-                append(` & { ""?: `);
+                append("{ [");
+                if (key.expression === "string") {
+                    append("key: string");
+                }
+                else {
+                    append(`${availableAlias("K")} in `);
+                    appendKey(key.expression);
+                }
+                append(partial ? "]?: " : "]: ");
                 appendType(valueType as z.ZodType);
-                append(" })");
+                append(" }");
             }
+            declaredAlias = outerAlias;
         }
         else {
             const record = coercedNumber ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord")) : "Record";
@@ -753,11 +807,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "pipe": return appendReadonlyInput(def.in, path);
             case "lazy": {
                 const inner = getLazyInner(type as z.ZodType);
-                if (lazyDepth && !namedTypes.has(getTypeIdentity(inner))) return append("any");
-                lazyDepth++;
-                appendReadonlyInput(inner, path);
-                lazyDepth--;
-                return;
+                return appendLazyInner(inner, () => appendReadonlyInput(inner!, path));
             }
             case "optional": case "nullable":
                 append("(");

@@ -137,9 +137,17 @@ defaults and transforms. For example, `count: z.number().default(1)` becomes
 `.transform()`, while a required input stays required. Generating the schema
 does not run default factories or transforms; validation still uses Zod's output.
 
-A `z.lazy()` getter does run, because the schema it returns is needed for the text.
-Register a recursive schema by name so that it refers to itself. Without a name, the
-repeated part is emitted as `any`.
+Generating the schema does not run `z.lazy()` getters either, so a lazy type is emitted
+as `any`. Pass `evaluateLazy` to run them and emit the types they return:
+
+```ts
+const validator = createZodJsonValidator({ Comment }, "Comment", { evaluateLazy: true });
+```
+
+Each getter runs at most once per generated text, and the result does not affect
+validation. Register a recursive schema by name so that it refers to itself. Without a
+name, the repeated part is emitted as `any`. Unnamed objects nested very deeply inside
+one lazy type are also cut off with `any`, because a getter can build new ones forever.
 
 ### Running the tests
 

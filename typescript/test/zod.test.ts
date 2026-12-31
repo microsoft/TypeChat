@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { createJsonTranslator, typeChatSchemaValidation } from "../dist/index.js";
-import { createZodJsonValidator, getZodSchemaAsTypeScript } from "../dist/zod/index.js";
+import { createZodJsonValidator, getZodSchemaAsTypeScript, type ZodSchemaTextOptions } from "../dist/zod/index.js";
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -19,8 +19,8 @@ function schemaOf<T extends z.ZodType>(name: string, type: T): string {
 
 const generatedSchemas: string[] = [];
 
-function schemasOf(schema: Record<string, z.ZodType>): string {
-    const text = getZodSchemaAsTypeScript(schema);
+function schemasOf(schema: Record<string, z.ZodType>, options?: ZodSchemaTextOptions): string {
+    const text = getZodSchemaAsTypeScript(schema, options);
     generatedSchemas.push(text);
     return text;
 }
@@ -92,13 +92,110 @@ describe("getZodSchemaAsTypeScript", () => {
 
     describe("lazy schemas", () => {
 
+        const lazySchemasOf = (schema: Record<string, z.ZodType>) => schemasOf(schema, { evaluateLazy: true });
+        const lazySchemaOf = (name: string, type: z.ZodType) => lazySchemasOf({ [name]: type });
+
+        it("does not run lazy getters by default", () => {
+            let calls = 0;
+            const Name = z.lazy(() => { calls++; return z.string().optional(); });
+            const Row = z.object({
+                name: Name, names: z.array(Name), byId: z.record(z.string(), Name), byNumber: z.record(z.coerce.number(), Name),
+                frozen: Name.readonly(), either: z.union([z.number(), Name]), piped: z.string().optional().pipe(Name)
+            });
+            const out = schemasOf({ Row });
+            const text = createZodJsonValidator({ Row }, "Row").getSchemaText();
+            assert.equal(calls, 0);
+            assert.equal(text, out);
+            assert.match(out, /name: any;/);
+            assert.match(out, /names: any\[\];/);
+        });
+
+        it("evaluates lazy getters for a validator when asked", () => {
+            const Comment: z.ZodType = z.object({ replies: z.array(z.lazy(() => Comment)) });
+            const validator = createZodJsonValidator({ Comment }, "Comment", { evaluateLazy: true });
+            assert.match(validator.getSchemaText(), /replies: Comment\[\];/);
+            assert.ok(validator.validate({ replies: [{ replies: [] }] }).success);
+        });
+
+        it("does not change what a lazy schema accepts later", () => {
+            let current: z.ZodType = z.string();
+            const L = z.lazy(() => current);
+            const Row = z.object({ value: L, values: z.record(z.string(), L.readonly()) });
+            const control = z.lazy(() => current);
+            assert.match(lazySchemasOf({ L, Row }), /type L = string;/);
+            current = z.literal("ready");
+            for (const type of [L, control]) {
+                assert.ok(!type.safeParse("other").success);
+                assert.ok(type.safeParse("ready").success);
+            }
+        });
+
+        it("runs each lazy getter once per call", () => {
+            let calls = 0;
+            const Name = z.lazy(() => { calls++; return z.string(); });
+            lazySchemaOf("Row", z.object({ a: Name, b: z.array(Name), c: z.record(z.string(), Name) }));
+            assert.equal(calls, 1);
+        });
+
+        it("terminates when an object getter builds a new schema on every call", () => {
+            const make = (): z.ZodType => z.object({ get children() { return z.array(make()); } });
+            const Tree = z.lazy(make);
+            const out = lazySchemasOf({ Tree });
+            assert.match(out, /children: any\[\];/);
+            assert.ok(Tree.safeParse({ children: [] }).success);
+
+            const wide = (): z.ZodType => z.object({ get a() { return wide(); }, get b() { return wide(); }, get c() { return wide(); } });
+            const Wide = lazySchemaOf("Wide", z.lazy(wide));
+            assert.ok(Wide.length < 20_000, `${Wide.length} characters`);
+        });
+
+        it("requires a lazy property unless a missing value is known to be accepted", () => {
+            const Row = z.object({
+                piped: z.lazy(() => z.string().optional().pipe(z.string())),
+                filled: z.lazy(() => z.string().default("none").pipe(z.string())),
+                mapped: z.lazy(() => z.string().optional().transform(value => value ?? "none"))
+            });
+            const out = lazySchemasOf({ Row });
+            assert.match(out, /piped: string \| undefined;/);
+            assert.match(out, /filled\?: string;/);
+            assert.match(out, /mapped\?: string \| undefined;/);
+            assert.ok(!Row.safeParse({}).success);
+            assert.ok(Row.safeParse({ piped: "a" }).success);
+        });
+
+        it("keeps the value type of a recursive record of readonly values", () => {
+            const D: z.ZodType = z.record(z.string(), z.lazy(() => D).readonly());
+            const N: z.ZodType = z.union([z.string(), z.record(z.coerce.number(), z.lazy(() => N).readonly())]);
+            const out = lazySchemasOf({ D, N });
+            assert.match(out, /type D = \{ \[key: string\]: Readonly<D> \};/);
+            assertSchemasCompile([`${out}
+const good: D = { child: { child: {} } };
+const numbers: N = { 1: { "2": "a", "": "b" } };
+// @ts-expect-error
+const badValue: D = { child: 42 };
+// @ts-expect-error
+const badNumber: N = { 1: 42 };
+// @ts-expect-error
+const badKey: N = { a: "b" };`]);
+            assert.ok(!D.safeParse({ child: 42 }).success);
+        });
+
+        it("keeps nested recursive records with coerced keys short", () => {
+            const lengthOf = (levels: number) => {
+                const Tree: z.ZodType = z.union([z.string(), Array.from({ length: levels }).reduce<z.ZodType>(
+                    type => z.record(z.coerce.number(), type), z.lazy(() => Tree))]);
+                return lazySchemasOf({ Tree }).length;
+            };
+            assert.equal(lengthOf(24) - lengthOf(12), 2 * (lengthOf(12) - lengthOf(6)));
+        });
+
         it("emits a named reference for a recursive lazy schema", () => {
             interface Comment { text: string; replies: Comment[]; }
             const Comment: z.ZodType<Comment> = z.object({
                 text: z.string(),
                 replies: z.array(z.lazy(() => Comment))
             });
-            assert.match(schemaOf("Comment", Comment), /replies: Comment\[\];/);
+            assert.match(lazySchemaOf("Comment", Comment), /replies: Comment\[\];/);
         });
 
         it("emits named references for mutually recursive lazy schemas", () => {
@@ -106,7 +203,7 @@ describe("getZodSchemaAsTypeScript", () => {
             interface File { parent?: Folder | undefined; }
             const Folder: z.ZodType<Folder> = z.object({ files: z.array(z.lazy(() => File)) });
             const File: z.ZodType<File> = z.object({ parent: z.lazy(() => Folder).optional() });
-            const out = schemasOf({ Folder, File });
+            const out = lazySchemasOf({ Folder, File });
             assert.match(out, /files: File\[\];/);
             assert.match(out, /parent\?: Folder;/);
         });
@@ -117,7 +214,7 @@ describe("getZodSchemaAsTypeScript", () => {
                 tags: z.array(z.lazy(() => z.union([z.string(), z.number()]))),
                 note: z.lazy(() => z.string().default("none"))
             });
-            const out = schemaOf("Order", Order);
+            const out = lazySchemaOf("Order", Order);
             assert.match(out, /address: \{\s+city: string;\s+\};/);
             assert.match(out, /tags: \(string \| number\)\[\];/);
             assert.match(out, /note\?: string;/);
@@ -127,7 +224,7 @@ describe("getZodSchemaAsTypeScript", () => {
         it("emits any only where an unnamed lazy schema repeats", () => {
             interface Item { name: string; next: Item | null; }
             const Item: z.ZodType<Item> = z.object({ name: z.string(), next: z.lazy(() => Item).nullable() });
-            const out = schemasOf({ List: z.object({ first: Item }), Data: z.object({ value: z.json() }) });
+            const out = lazySchemasOf({ List: z.object({ first: Item }), Data: z.object({ value: z.json() }) });
             assert.match(out, /first: \{\s+name: string;\s+next: any \| null;\s+\};/);
             assert.match(out, /value: string \| number \| boolean \| null \| any\[\] \| Record<string, any>;/);
         });
@@ -135,7 +232,7 @@ describe("getZodSchemaAsTypeScript", () => {
         it("terminates when a lazy getter builds a new schema on every call", () => {
             const tree = (): z.ZodType => z.object({ value: z.string(), children: z.array(z.lazy(tree)) });
             assert.match(
-                schemaOf("Tree", tree()),
+                lazySchemaOf("Tree", tree()),
                 /children: \{\s+value: string;\s+children: any\[\];\s+\}\[\];/
             );
         });
@@ -145,8 +242,8 @@ describe("getZodSchemaAsTypeScript", () => {
             const rebuilt = (): z.ZodType => z.lazy(rebuilt);
             const defaulted = (): z.ZodType => z.lazy(() => defaulted().default("none"));
             for (const type of [cyclic, rebuilt(), defaulted()]) {
-                assert.match(schemaOf("List", z.array(type)), /type List = any\[\];/);
-                assert.match(schemaOf("Box", z.object({ value: type })), /value\??: any;/);
+                assert.match(lazySchemaOf("List", z.array(type)), /type List = any\[\];/);
+                assert.match(lazySchemaOf("Box", z.object({ value: type })), /value\??: any;/);
             }
         });
 
@@ -157,12 +254,13 @@ describe("getZodSchemaAsTypeScript", () => {
             const K: z.ZodType = z.union([z.string(), z.partialRecord(z.enum(["a", "b"]), z.lazy(() => K))]);
             const Count: z.ZodType = z.union([z.string(), z.record(z.coerce.number(), z.lazy(() => Count))]);
             const Twice: z.ZodType = z.union([z.string(), z.record(z.string(), z.lazy(() => z.lazy(() => Twice)))]);
-            const out = schemasOf({ Json, Tree, Node, K, Count, Twice });
+            const out = lazySchemasOf({ Json, Tree, Node, K, Count, Twice });
             assert.match(out, /type Twice = string \| \{ \[key: string\]: Twice \};/);
             assert.match(out, /type Json = string \| number \| boolean \| null \| Json\[\] \| \{ \[key: string\]: Json \};/);
             assert.match(out, /type Tree = \{ \[key: string\]: Node \};/);
             assert.match(out, /type K = string \| \{ \[K2 in "a" \| "b"\]\?: K \};/);
-            assert.match(out, /type Count = string \| \(\{ \[\w+ in number \| `\$\{number\}`\]: Count \} & \{ ""\?: Count \}\);/);
+            assert.match(out, /type Count = string \| TypeChatRecursiveCoercedNumberRecord<Count>;/);
+            assert.match(out, /interface TypeChatRecursiveCoercedNumberRecord<V> \{ \[key: number\]: V; \[key: `\$\{number\}`\]: V; ""\?: V; \}/);
         });
 
         it("emits recursive readonly types in a form that TypeScript accepts", () => {
@@ -177,7 +275,7 @@ describe("getZodSchemaAsTypeScript", () => {
                 z.string(),
                 z.intersection(z.array(z.lazy(() => Both)), z.array(z.unknown())).readonly()
             ]);
-            const out = schemasOf({ List, Pair, Frozen, Items, Row, Rows, Wrapped, Both });
+            const out = lazySchemasOf({ List, Pair, Frozen, Items, Row, Rows, Wrapped, Both });
             assert.match(out, /type Both = string \| \(\(readonly \(Both\)\[\]\) & Readonly<unknown\[\]>\);/);
             assert.match(out, /type List = string \| \(readonly \(List\)\[\]\);/);
             assert.match(out, /type Pair = string \| \(readonly \[Pair, string\]\);/);
@@ -189,7 +287,7 @@ describe("getZodSchemaAsTypeScript", () => {
         it("keeps Record for a record that is not recursive or is inside an object", () => {
             const Word = z.string();
             const Menu: z.ZodType = z.union([Word, z.object({ items: z.record(z.string(), z.lazy(() => Menu)) })]);
-            const out = schemasOf({ Word, Words: z.record(z.string(), Word), Menu });
+            const out = lazySchemasOf({ Word, Words: z.record(z.string(), Word), Menu });
             assert.match(out, /type Words = Record<string, Word>;/);
             assert.match(out, /items: Record<string, Menu>;/);
         });
@@ -920,8 +1018,10 @@ describe("getZodSchemaAsTypeScript", () => {
             const First = z.record(key, z.xor([text, z.undefined()]));
             const Last = z.record(key, z.xor([z.undefined(), text]));
             const Unique = z.record(key, z.xor([z.string(), z.undefined()]));
-            const Lazy = z.record(key, z.xor([z.lazy(() => z.undefined()), z.undefined()]));
+            let calls = 0;
+            const Lazy = z.record(key, z.xor([z.lazy(() => { calls++; return z.undefined(); }), z.undefined()]));
             const out = getZodSchemaAsTypeScript({ First, Last, Unique, Lazy });
+            assert.equal(calls, 0);
             assert.ok(!First.safeParse({}).success);
             assert.ok(!Last.safeParse({}).success);
             assert.ok(Unique.safeParse({}).success);
@@ -932,16 +1032,16 @@ describe("getZodSchemaAsTypeScript", () => {
                 const first: First = {};
                 // @ts-expect-error Reordering the branches does not remove the second match.
                 const last: Last = {};
-                // @ts-expect-error A lazy branch is not proven to reject a missing value.
+                // @ts-expect-error A lazy branch cannot be ruled out without running it.
                 const lazy: Lazy = {};
                 const unique: Unique = {};
             `);
         });
 
-        it("inspects missing record values without invoking default factories", () => {
+        it("inspects missing record values without invoking lazy schemas or default factories", () => {
             let calls = 0;
             const key = z.enum(["a"]);
-            const Lazy = z.record(key, z.lazy(() => z.string().default(() => { calls++; return "a"; })).optional());
+            const Lazy = z.record(key, z.lazy(() => { calls++; return z.string(); }).optional());
             const Defaulted = z.record(key, z.string().default(() => { calls++; return "a"; }));
             schemasOf({ Lazy, Defaulted });
             assert.equal(calls, 0);
