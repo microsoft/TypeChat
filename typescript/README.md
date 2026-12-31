@@ -140,7 +140,9 @@ does not run default factories or transforms; validation still uses Zod's output
 Coerced numbers and dates also show the input before coercion: `z.coerce.number()`
 becomes ``number | `${number}` `` and `z.coerce.date()` becomes `string | number`,
 which is date text or a timestamp in milliseconds. Text like `"nine"` or
-`"not a date"` still fails Zod validation.
+`"not a date"` still fails Zod validation. In an intersection, an input is left out
+when the other side is known to keep it unchanged, because Zod can't merge the two
+results: `z.coerce.number().and(z.unknown())` becomes `number & unknown`.
 
 ### Running the tests
 
