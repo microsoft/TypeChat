@@ -1,0 +1,49 @@
+# TypeChat for TypeScript changelog
+
+This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typechat/v/0.2.0).
+
+## Unreleased
+
+### Added
+
+- Model factories accept a numeric `temperature`. Pass `null` to omit the
+  parameter and use the provider's default. TypeChat still sends `0` by default.
+  [#551](https://github.com/microsoft/TypeChat/pull/551)
+- The Zod schema renderer describes `z.set()` and `z.map()` with typed `Set`
+  and `Map` declarations instead of `any`. [#535](https://github.com/microsoft/TypeChat/pull/535)
+
+### Changed
+
+- **Breaking:** To separate application instructions from user input, translators
+  now send the schema and instructions in a system message. To keep the combined
+  0.2 prompt or a `createRequestPrompt` hook for string requests, pass
+  `{ promptLayout: "legacy" }`. Otherwise, move instructions to `createSystemPrompt`
+  and pass history as a preamble. [#540](https://github.com/microsoft/TypeChat/pull/540)
+- **Breaking:** To avoid sending blank credentials, `createLanguageModel`
+  treats whitespace-only settings as unset. A whitespace-only `OPENAI_API_KEY`
+  can now select Azure OpenAI instead of OpenAI. If your application requires
+  OpenAI, check for a nonblank key before calling the factory.
+  [#611](https://github.com/microsoft/TypeChat/pull/611)
+- `processRequests` skips whitespace-only input and recognizes `quit` and
+  `exit` with surrounding spaces in interactive mode.
+  [#615](https://github.com/microsoft/TypeChat/pull/615)
+- Built-in HTTP models now accept HTTP dates in `Retry-After`. Use whole
+  seconds or a valid HTTP date: values like `10abc` now use `retryPauseMs`
+  instead of the numeric prefix. [#604](https://github.com/microsoft/TypeChat/pull/604),
+  [#617](https://github.com/microsoft/TypeChat/pull/617)
+
+### Fixed
+
+- Incomplete Responses API output now returns an error instead of passing
+  partial text to the translator for repair. [#580](https://github.com/microsoft/TypeChat/pull/580)
+- Overflowing JSON numbers such as `1e400` now follow the normal repair path.
+  Direct TypeScript validation returns an error for non-finite numbers and
+  unserializable input. [#554](https://github.com/microsoft/TypeChat/pull/554),
+  [#572](https://github.com/microsoft/TypeChat/pull/572)
+- The TypeScript validator accepts serialized string enum values, including
+  Unicode values. [#471](https://github.com/microsoft/TypeChat/pull/471),
+  [#545](https://github.com/microsoft/TypeChat/pull/545)
+- Zod prompt schemas preserve nullable values and show partial record keys
+  and defaulted fields as optional without running transforms or default factories.
+  [#560](https://github.com/microsoft/TypeChat/pull/560), [#573](https://github.com/microsoft/TypeChat/pull/573)

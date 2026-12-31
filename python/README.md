@@ -32,6 +32,9 @@ Install TypeChat:
 pip install typechat
 ```
 
+See the [Python changelog](https://github.com/microsoft/TypeChat/blob/main/python/CHANGELOG.md)
+for notable changes and migration guidance.
+
 To use TypeChat in an existing backend without an interactive chat loop, follow the
 [non-interactive Python quickstart](https://microsoft.github.io/TypeChat/docs/python/non-interactive/).
 It includes a [standalone sentiment example](https://github.com/microsoft/TypeChat/blob/main/python/examples/sentiment/non_interactive.py) and an async function you can call from application code.
