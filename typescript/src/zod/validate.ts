@@ -106,106 +106,81 @@ type Overlap = readonly (readonly z.core.$ZodType[])[];
 
 const unchanged = z.unknown();
 
-// Limits the size of the schema text, which becomes part of a prompt.
-const maxNarrowedForms = 4;
-
-// An overwrite or a custom check function can assign a new value. Refinements and built-in constraints can't.
-function mayReplaceValue(type: z.core.$ZodType): boolean {
-    return !!getTypeDef(type).checks?.some(({ _zod: { def } }) =>
-        def.check === "overwrite" || def.check === "custom" && !("fn" in def));
-}
-
-// Whether the parts of the emitted type also describe the parts of the parsed value.
-function hasPlainParts(type: z.core.$ZodType): boolean {
-    return !["pipe", "set", "map"].includes(getTypeDef(type).type) && !mayReplaceValue(type);
-}
-
-// Returns the fixed keys of a record, or "all" if it takes every key. Zod can leave a key to the other
-// branch if a constrained key schema rejects it, so the keys of such a record aren't statically clear.
-function getRecordKeys({ keyType }: z.core.$ZodRecordDef): string[] | "all" | undefined {
-    const def = getTypeDef(keyType);
-    if (def.checks?.length) return undefined;
-    if (def.type === "literal") return def.values.map(String);
-    if (def.type === "enum") return z.core.util.getEnumValues(def.entries).map(String);
-    return def.type === "string" && isUnconstrainedPrimitive(keyType) ? "all" : undefined;
-}
-
+// A check can assign a new value or change an object in place, so a type with checks isn't statically clear.
 function getOverlap(type: z.core.$ZodType): Overlap {
     const def = getTypeDef(type);
-    if (!mayReplaceValue(type)) {
+    if (!def.checks?.length) {
         switch (def.type) {
-            case "unknown": case "any": case "custom": return [[unchanged]];
+            case "unknown": case "any": return [[unchanged]];
             case "optional": case "nullable": case "default": case "readonly": return getOverlap(def.innerType);
             case "intersection": return [...getOverlap(def.left), ...getOverlap(def.right)];
-            case "union": return [def.options.flatMap(getAlternatives)];
-            case "pipe": // a codec is a pipe with its own transform
-                if (!("transform" in def)) return [[def.in, def.out].flatMap(getAlternatives)];
+            case "union": return [def.options.flatMap(option => getOverlap(option).flat())];
         }
     }
     return [[type]];
 }
 
-function getAlternatives(type: z.core.$ZodType): z.core.$ZodType[] {
-    return getOverlap(type).flat();
+// Returns the keys of a record, where undefined stands for every key. Zod can leave a key to the other
+// branch if a constrained key schema rejects it, so the keys of such a record aren't statically clear.
+function getRecordKeys({ keyType }: z.core.$ZodRecordDef): (string | undefined)[] {
+    const def = getTypeDef(keyType);
+    if (def.checks?.length) return [];
+    if (def.type === "literal") return def.values.map(String);
+    if (def.type === "enum") return z.core.util.getEnumValues(def.entries).map(String);
+    return isUnconstrainedPrimitive(keyType) && def.type === "string" ? [undefined] : [];
 }
 
-// Returns the schemas that can supply a property or an element, or any of them without a key.
-// The result is empty where the part is dropped or where its schema isn't statically clear.
-function getPart(type: z.core.$ZodType, key?: string | number): z.core.$ZodType[] {
+// Returns the schemas that can supply a property, or none if the property is dropped or isn't statically clear.
+function getProperty(type: z.core.$ZodType, key: string | undefined): z.core.$ZodType[] {
     const def = getTypeDef(type);
     if (type === unchanged) return [type];
-    if (mayReplaceValue(type)) return [];
-    switch (def.type) {
-        case "array": return getAlternatives(def.element);
-        case "record": {
-            const keys = getRecordKeys(def);
-            return keys === "all" || key !== undefined && keys?.includes(String(key)) ? getAlternatives(def.valueType) : [];
-        }
-        case "object": case "tuple": {
-            const parts = (def.type === "object" ? def.shape : def.items) as Record<string | number, z.core.$ZodType>;
-            const rest = def.type === "object" ? def.catchall : def.rest;
-            if (key !== undefined && Object.prototype.propertyIsEnumerable.call(parts, key)) return getAlternatives(parts[key]);
-            return rest ? [rest, ...(key === undefined ? Object.values(parts) : [])].flatMap(getAlternatives) : [];
-        }
+    if (def.checks?.length) return [];
+    if (def.type === "record") {
+        return getRecordKeys(def).some(known => known === undefined || known === key) ? [def.valueType] : [];
     }
-    return [];
+    if (def.type !== "object") return [];
+    if (key !== undefined && Object.prototype.propertyIsEnumerable.call(def.shape, key)) return [def.shape[key]];
+    return def.catchall ? [def.catchall, ...(key === undefined ? Object.values(def.shape) : [])] : [];
 }
 
-function getPartOverlap(overlap: Overlap, key?: string | number): Overlap {
+function getPropertyOverlap(overlap: Overlap, keys: (string | undefined)[]): Overlap {
     return overlap.map(group => {
-        const parts = group.map(type => getPart(type, key));
-        return parts.every(part => part.length) ? parts.flat() : [];
+        const properties = keys.flatMap(key => group.map(type => getProperty(type, key)));
+        return properties.every(property => property.length) ? properties.flat().flatMap(property => getOverlap(property).flat()) : [];
     }).filter(group => group.length);
 }
 
-function getCoercedKind(type: z.core.$ZodType): "number" | "date" | undefined {
+// Returns the parts of a type that parse the same value or its properties, in the order in which they are emitted.
+function getParts(type: z.core.$ZodType, overlap: Overlap): [z.core.$ZodType, Overlap][] {
     const def = getTypeDef(type);
-    if (def.type === "pipe") {
-        const kind = getCoercedKind(def.in);
-        return getTypeDef(def.out).type === kind ? kind : undefined;
+    if (def.checks?.length) overlap = [];
+    switch (def.type) {
+        case "intersection":
+            return [[def.left, [...overlap, ...getOverlap(def.right)]], [def.right, [...overlap, ...getOverlap(def.left)]]];
+        case "object": return Object.entries(def.shape).map(([name, part]) => [part, getPropertyOverlap(overlap, [name])]);
+        case "record": return [[def.valueType, getPropertyOverlap(overlap, getRecordKeys(def))]];
+        case "union": return def.options.map(option => [option, overlap]);
+        case "optional": case "nullable": case "default": case "readonly": return [[def.innerType, overlap]];
     }
-    return (def.type === "number" || def.type === "date") && def.coerce ? def.type : undefined;
+    return [];
 }
 
 // Whether a schema can turn JSON input of another kind into a number or a date.
 function mayCoerce(type: z.core.$ZodType, kind: "number" | "date"): boolean {
     const def = getTypeDef(type);
     switch (def.type) {
-        case "number": case "date":
-            return !!def.coerce && def.type === kind;
-        case "string": case "boolean":
-            return false;
-        case "unknown": case "literal": case "enum": case "template_literal": case "null": case "undefined":
-        case "object": case "array": case "tuple": case "record":
-            return mayReplaceValue(type);
+        case "number": case "date": return !!def.coerce && def.type === kind;
+        case "string": case "boolean": return false;
+        case "unknown": case "literal": case "enum": return !!def.checks?.length;
     }
     return true;
 }
 
 // Zod throws if one side of an intersection coerces an input and another side returns it as it is.
 function isUnmergeable(type: z.core.$ZodType, overlap: Overlap): boolean {
-    const kind = getCoercedKind(type);
-    return !!kind && overlap.some(group => !group.some(other => mayCoerce(other, kind)));
+    const def = getTypeDef(type);
+    return (def.type === "number" || def.type === "date") && !!def.coerce &&
+        overlap.some(group => !group.some(other => mayCoerce(other, def.type)));
 }
 
 function memoizeByType<T>(compute: (type: z.core.$ZodType) => T) {
@@ -296,13 +271,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     let indent = 0;
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
-    let expandingTypes = new Set<object>();
+    const expandingTypes = new Set<object>();
     const generatedAliases = new Set<string>();
-    let overlap: Overlap = []; // of the type that is being emitted
     const narrowedTypes = new Map<string, { name: string, alias: string, type: z.ZodType, overlap: Overlap }>();
-    // Set while a named type is written out in full to find out if an overlap narrows it.
-    let trial: { states: Map<string, number>, narrowed: boolean } | undefined;
-    const schemaIds = new Map<z.core.$ZodType, number>();
+    const ids = new Map<unknown, number>();
+    let partOverlaps: Iterator<Overlap> = [].values(); // of the parts of the type that is being emitted, in order
     const keyAliases = new Map<string, KeyExpression>();
     let coercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
@@ -337,11 +310,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         appendNewLine();
     }
     // Emitting one form can add others.
-    for (const narrowed of narrowedTypes.values()) {
+    for (const { alias, type, overlap } of narrowedTypes.values()) {
         appendNewLine();
-        append(`type ${narrowed.alias} = `);
-        overlap = narrowed.overlap;
-        appendTypeDefinition(narrowed.type);
+        append(`type ${alias} = `);
+        appendTypeDefinition(type, overlap);
         append(";");
         appendNewLine();
     }
@@ -372,69 +344,82 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         startOfLine = true;
     }
 
-    function appendType(type: z.ZodType, minPrecedence = 0, typeOverlap = overlap) {
-        if (isUnmergeable(type, typeOverlap)) {
-            if (trial) trial.narrowed = true;
-            return append(getCoercedKind(type) === "date" ? "Date" : "number");
-        }
+    function appendType(type: z.ZodType, minPrecedence = 0) {
+        const overlap = partOverlaps.next().value ?? [];
+        if (isUnmergeable(type, overlap)) return append(getTypeKind(type) === "date" ? "Date" : "number");
         const identity = getTypeIdentity(type);
         const name = namedTypes.get(identity);
-        if (name && !(trial && typeOverlap.length)) {
-            append(typeOverlap.length ? getNarrowedName(name, type, typeOverlap) : name);
+        if (name) {
+            append(getNarrowedName(name, type, overlap));
             return;
         }
-        if (trial) {
-            const state = getTrialState(type, typeOverlap);
-            if (trial.states.has(state)) return append(`#${trial.states.get(state)}`);
-            trial.states.set(state, trial.states.size);
-        }
-        else if (expandingTypes.has(identity)) {
+        if (expandingTypes.has(identity)) {
             throw new Error("Recursive type reference detected in schema. Register the recursive type by name in the schema object to allow named type reference emission.");
         }
         expandingTypes.add(identity);
-        const outerOverlap = overlap;
-        overlap = hasPlainParts(type) ? typeOverlap : [];
+        const siblingOverlaps = partOverlaps;
         try {
             const parenthesize = getTypePrecedence(type) < minPrecedence;
             if (parenthesize) append("(");
-            appendTypeDefinition(type);
+            appendTypeDefinition(type, overlap);
             if (parenthesize) append(")");
         }
         finally {
             expandingTypes.delete(identity);
-            overlap = outerOverlap;
+            partOverlaps = siblingOverlaps;
         }
     }
 
-    // Identifies a type with its overlap, so that a trial can stop at recursive and repeated types.
-    function getTrialState(type: z.core.$ZodType, overlap: Overlap): string {
-        const getId = (schema: z.core.$ZodType) => {
-            if (!schemaIds.has(schema)) schemaIds.set(schema, schemaIds.size);
-            return schemaIds.get(schema);
-        };
+    function getId(value: unknown): number {
+        if (!ids.has(value)) ids.set(value, ids.size);
+        return ids.get(value)!;
+    }
+
+    // Identifies a type with its overlap, so that a walk can stop at recursive and repeated types.
+    function getState(type: z.core.$ZodType, overlap: Overlap): string {
         const groups = overlap.map(group => [...new Set(group.map(getId))].sort().join());
         return [getId(type), ...new Set(groups.sort())].join(";");
     }
 
-    // A named type keeps its name. Where an overlap narrows it, the narrowed form gets one declaration of its own.
-    function getNarrowedName(name: string, type: z.ZodType, typeOverlap: Overlap): string {
-        const saved = { result, startOfLine, indent, expandingTypes };
-        const current = trial = { states: new Map<string, number>(), narrowed: false };
-        [result, startOfLine, indent, expandingTypes] = ["", true, 0, new Set()];
-        appendType(type, 0, typeOverlap);
-        const key = `${name} ${result}`;
-        ({ result, startOfLine, indent, expandingTypes } = saved);
-        trial = undefined;
-        if (!current.narrowed) return name;
+    function isNarrowed(type: z.core.$ZodType, overlap: Overlap, seen = new Set<string>()): boolean {
+        if (isUnmergeable(type, overlap)) return true;
+        const state = getState(type, overlap);
+        if (seen.has(state)) return false;
+        seen.add(state);
+        return getParts(type, overlap).some(([part, partOverlap]) => isNarrowed(part, partOverlap, seen));
+    }
+
+    // Returns the same text for two overlaps that narrow the same parts of a type.
+    function getForm(type: z.core.$ZodType, overlap: Overlap, forms = new Map<string, string>()): string {
+        if (isUnmergeable(type, overlap)) return "narrowed";
+        if (!isNarrowed(type, overlap)) return "";
+        const state = getState(type, overlap);
+        if (!forms.has(state)) {
+            forms.set(state, `recursive ${state}`);
+            forms.set(state, `${getId(getParts(type, overlap).map(part => getForm(...part, forms)).join())}`);
+        }
+        return forms.get(state)!;
+    }
+
+    // A named type keeps its name. Where an overlap narrows it, each different form gets one declaration
+    // of its own. The limit keeps the schema text small, because it becomes part of a prompt.
+    function getNarrowedName(name: string, type: z.ZodType, overlap: Overlap): string {
+        const form = overlap.length ? getForm(type, overlap) : "";
+        if (!form || form === getForm(type, [])) return name;
+        const key = `${name} ${form}`;
         const known = narrowedTypes.get(key);
         if (known) return known.alias;
-        if ([...narrowedTypes.values()].filter(other => other.name === name).length === maxNarrowedForms) return name;
+        if ([...narrowedTypes.values()].filter(other => other.name === name).length === 4) return name;
+        const next = nextAlias;
         const alias = availableAlias(`${name}Parsed`);
-        narrowedTypes.set(key, { name, alias, type, overlap: typeOverlap });
+        nextAlias = next;
+        narrowedTypes.set(key, { name, alias, type, overlap });
         return alias;
     }
 
-    function appendTypeDefinition(type: z.ZodType) {
+    function appendTypeDefinition(type: z.ZodType, overlap: Overlap = []) {
+        const parts = overlap.length || getTypeKind(type) === "intersection" ? getParts(type, overlap) : [];
+        partOverlaps = parts.map(([, partOverlap]) => partOverlap).values();
         switch (getTypeKind(type)) {
             case "string":
                 return append("string");
@@ -466,9 +451,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return appendUnionOrIntersectionTypes(unionDef.options as readonly z.ZodType[], TypePrecedence.Union);
             }
             case "intersection": {
-                const { left, right } = type._zod.def as z.core.$ZodIntersectionDef;
-                return appendUnionOrIntersectionTypes([left as z.ZodType, right as z.ZodType], TypePrecedence.Intersection,
-                    [[...overlap, ...getOverlap(right)], [...overlap, ...getOverlap(left)]]);
+                const intersectionDef = type._zod.def as z.core.$ZodIntersectionDef;
+                return appendUnionOrIntersectionTypes([intersectionDef.left as z.ZodType, intersectionDef.right as z.ZodType], TypePrecedence.Intersection);
             }
             case "tuple":
                 return appendTupleType(type);
@@ -497,7 +481,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendArrayType(arrayType: z.ZodType) {
-        appendType((arrayType._zod.def as z.core.$ZodArrayDef).element as z.ZodType, TypePrecedence.Object, getPartOverlap(overlap));
+        appendType((arrayType._zod.def as z.core.$ZodArrayDef).element as z.ZodType, TypePrecedence.Object);
         append("[]");
     }
 
@@ -552,7 +536,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 append(propertyName);
             }
             append(": ");
-            appendType(type, 0, getPartOverlap(overlap, name));
+            appendType(type);
             append(";");
             if (inlineComment) append(` // ${inlineComment}`);
             appendNewLine();
@@ -561,25 +545,27 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append("}");
     }
 
-    function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence, overlaps?: readonly Overlap[]) {
-        types.forEach((type, i) => {
-            if (i) append(minPrecedence === TypePrecedence.Intersection ? " & " : " | ");
-            appendType(type, minPrecedence, overlaps?.[i]);
-        });
+    function appendUnionOrIntersectionTypes(types: readonly z.ZodType[], minPrecedence: TypePrecedence) {
+        let first = true;
+        for (const type of types) {
+            if (!first) append(minPrecedence === TypePrecedence.Intersection ? " & " : " | ");
+            appendType(type, minPrecedence);
+            first = false;
+        }
     }
 
     function appendTupleType(tupleType: z.ZodType) {
         append("[");
         let first = true;
         const tupleDef = tupleType._zod.def as z.core.$ZodTupleDef;
-        for (const [i, type] of (tupleDef.items as z.ZodType[]).entries()) {
+        for (let type of tupleDef.items as z.ZodType[]) {
             if (!first) append(", ");
             if (getTypeKind(type) === "optional") {
-                appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, TypePrecedence.Object, getPartOverlap(overlap, i));
+                appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, TypePrecedence.Object);
                 append("?");
             }
             else {
-                appendType(type, 0, getPartOverlap(overlap, i));
+                appendType(type);
             }
             first = false;
         }
@@ -587,7 +573,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (rest) {
             if (!first) append(", ");
             append("...");
-            appendType(rest as z.ZodType, TypePrecedence.Object, getPartOverlap(overlap));
+            appendType(rest as z.ZodType, TypePrecedence.Object);
             append("[]");
         }
         append("]");
@@ -814,7 +800,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         append(record + "<");
         appendKey(key.expression);
         append(", ");
-        appendType(valueType as z.ZodType, 0, getRecordKeys(def) ? getPartOverlap(overlap) : []);
+        appendType(valueType as z.ZodType);
         append(">");
         if (partial) append(">");
         if (key.mayBeEmpty) append(")");

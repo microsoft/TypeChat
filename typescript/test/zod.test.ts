@@ -1249,19 +1249,17 @@ describe("getZodSchemaAsTypeScript", () => {
             const targets: z.ZodType[] = [
                 bag.and(entry), entry.and(z.looseObject({})), entry.and(kept), entry.and(z.object({ count: kept.optional() })),
                 entry.and(z.record(z.literal("count"), kept)), entry.and(z.record(z.enum(["count"]), kept)), z.record(z.enum(["count"]), count).and(bag),
-                entry.and(z.object({ count: z.union([z.number(), z.string()]) })), entry.and(z.object({ count: kept.pipe(kept) })),
+                z.record(z.literal("count"), count).and(z.record(z.literal("count"), kept)),
+                entry.and(z.object({ count: z.union([z.number(), z.string()]) })),
                 entry.and(z.union([z.object({ count: kept }), bag])), z.union([entry, z.object({ name: z.string() })]).and(bag),
                 entry.readonly().and(bag), entry.nullable().and(bag.nullable()), z.record(z.string(), count).and(bag),
                 entry.and(entry).and(bag), entry.and(bag).and(entry), entry.and(entry.and(bag)),
-                ...[count.optional(), count.nullable(), count.default(1), count.min(2), count.pipe(z.number())].map(field => z.object({ count: field }).and(bag)),
+                ...[count.optional(), count.nullable(), count.default(1), count.min(2)].map(field => z.object({ count: field }).and(bag)),
             ];
             for (const Target of targets) {
                 assertIntersectionInputs({ Target }, [{ count: 9 }], [{ count: "9" }]);
             }
             assertIntersectionInputs({ Target: z.object({ size: entry }).and(bag) }, [{ size: { count: 9 } }], [{ size: { count: "9" } }]);
-            assertIntersectionInputs({ Target: z.array(count).and(z.array(kept)) }, [[9]], [["9"]]);
-            assertIntersectionInputs({ Target: z.tuple([count, count.optional()]).and(z.tuple([count, kept])) }, [["9", 9]], [["9", "9"]]);
-            assertIntersectionInputs({ Target: z.tuple([count]).rest(count).and(z.array(kept)) }, [[9, 9]], [["9", 9], [9, "9"]]);
             for (const text of [z.string().trim(), z.coerce.string(), z.literal("9"), z.enum(["9"])]) {
                 assertIntersectionInputs({ Target: count.and(text) }, [], ["9"]);
             }
@@ -1276,8 +1274,9 @@ describe("getZodSchemaAsTypeScript", () => {
         });
 
         it("declares the narrowed form of a named type once", () => {
+            const kept = z.unknown();
             const Entry = z.object({ count: z.coerce.number() });
-            const Bag = z.record(z.string(), z.unknown());
+            const Bag = z.record(z.string(), kept);
             const out = assertIntersectionInputs({
                 Entry, Bag, Target: Entry.and(Bag), Loose: Entry.and(z.looseObject({ id: z.string() })), Plain: Entry.and(z.object({ id: z.string() })), EntryParsed: z.string(),
             }, [{ count: 9 }], [{ count: "9" }]);
@@ -1289,8 +1288,35 @@ describe("getZodSchemaAsTypeScript", () => {
 
             const Node = z.object({ count: z.coerce.number(), get next() { return Node.optional(); } });
             assertIntersectionInputs({ Node, Target: Node.and(Bag) }, [{ count: 9, next: { count: 9 } }], [{ count: "9" }, { count: 9, next: { count: "9" } }]);
+            // The two joins differ only from the fourth level on, so they cannot share a form.
+            const Pair = z.object({ count: z.coerce.number(), size: z.coerce.number(), get next() { return Pair.optional(); } });
+            const Counts = z.object({ count: kept, get next() { return Turns.optional(); } });
+            const Turns = z.object({ size: kept, get next() { return Counts.optional(); } });
+            const Sizes = z.object({ size: kept, get next() { return Sizes.optional(); } });
+            const turns = Pair.and(z.object({ count: kept, next: Counts.optional() }));
+            const sizes = Pair.and(z.object({ count: kept, next: z.object({ count: kept, next: Sizes.optional() }).optional() }));
+            const fourth = (count: unknown, size: unknown) => [{ count, size }, { count: "9", size: 9 }, { count: 9, size: "9" }, { count: 9, size: "9" }]
+                .reduce((next, level) => ({ ...level, next }));
+            const named = { Pair, Counts, Turns, Sizes };
+            assertIntersectionInputs({ ...named, Other: sizes, Target: turns }, [fourth(9, "9")], []);
+            assertIntersectionInputs({ ...named, Other: turns, Target: sizes }, [fourth("9", 9)], []);
+            const Joined = Entry.and(Bag);
+            assert.match(schemasOf({ Entry, Joined, Again: Joined.and(z.object({ id: z.string() })) }), /type Again = Joined & \{/);
             const List = z.object({ size: z.number(), get rest() { return List.optional(); } });
             assert.match(schemasOf({ List, Bag, Both: List.and(Bag) }), /type Both = List & Bag;/);
+        });
+
+        it("keeps the names of other generated types when a form is added", () => {
+            const keyed = (name: string) => {
+                const key = z.union([z.literal(name), z.number()]);
+                return z.object({ one: z.record(key.or(z.literal("x")), z.string()), two: z.record(key.or(z.literal("y")), z.string()) });
+            };
+            const Entry = keyed("a").extend({ count: z.coerce.number() });
+            const schema = { First: keyed("b"), Entry, RecordInputKey: z.string(), EntryParsed: z.string() };
+            const keyTypes = (other: z.ZodType) => schemasOf({ Target: Entry.and(other), ...schema }).match(/^type RecordInputKey\d.*$/gm);
+            const plain = keyTypes(z.object({ id: z.string() }));
+            assert.equal(plain?.length, 2);
+            assert.deepEqual(keyTypes(z.object({ count: z.unknown() })), plain);
         });
 
         it("limits the size of the narrowed forms of named types", () => {
@@ -1301,6 +1327,18 @@ describe("getZodSchemaAsTypeScript", () => {
             }
             const size = schemasOf(schema).length;
             assert.ok(schemasOf({ ...schema, Target: level.and(z.record(z.string(), z.unknown())) }).length < 3 * size);
+
+            // Counterparts that differ only in other fields give equal forms, which count once in either order.
+            const shared = z.coerce.number(), kept = z.unknown();
+            const Entry = z.object({ count: shared, size: shared, total: shared });
+            const joins = Object.entries([
+                {}, { size: z.coerce.number() }, { size: shared }, { total: z.coerce.number() }, { size: shared, total: shared },
+            ].map(other => Entry.and(z.object({ count: kept, ...other })))).map(([i, join]): [string, z.ZodType] => [`Join${i}`, join]);
+            const last: [string, z.ZodType] = ["Target", Entry.and(z.object({ size: kept }))];
+            for (const order of [[...joins, last], [last, ...joins]]) {
+                const text = assertIntersectionInputs({ Entry, ...Object.fromEntries(order) }, [{ count: "9", size: 9, total: "9" }], [{ count: 9, size: "9", total: 9 }]);
+                assert.equal(text.match(/type EntryParsed/g)?.length, 2, text);
+            }
 
             const fields = Array.from({ length: 10 }, (_, i) => `field${i}`);
             const Wide = z.object(Object.fromEntries(fields.map(name => [name, z.coerce.number()])));
@@ -1322,6 +1360,7 @@ describe("getZodSchemaAsTypeScript", () => {
                 entry.and(z.object({ count: count.default(() => { calls++; return 1; }).refine(() => { calls++; return true; }) })),
                 entry.and(z.object({}).or(bag)), z.record(z.string(), count).and(z.object({ count }).catchall(kept)),
                 z.record(z.string(), count).overwrite(() => { calls++; return {}; }).and(bag), entry.and(bag.overwrite(() => { calls++; return { count: 9 }; })),
+                entry.and(entry).overwrite(() => { calls++; return {} as { count: number }; }).and(bag), entry.and(bag.refine(value => { calls++; value.count = Number(value.count); return true; })),
             ];
             for (const Target of targets) {
                 const before = calls;
