@@ -1256,6 +1256,11 @@ then runs the existing tests. Python uses Hatch tests and the existing Pyright
 check; site changes use the existing site build. Documentation-only changes do
 not require unrelated language builds.
 
+List shared test fixtures outside the package directories explicitly in the
+[sandbox archive](./tools/implementation-sandbox.mjs). Both language suites
+read the [Retry-After cases](./testdata/retry-after.json) from the frozen
+source commit. Including a fixture does not make it an editable candidate path.
+
 The first pilot supports at most 20 ordinary UTF-8/LF text-file changes under
 `typescript/`, `python/`, or `site/`, plus the root `README.md`. Candidate JSON
 is bounded at 64 KiB and the entire patch at 128 KiB. Dependencies, configuration,
