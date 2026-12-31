@@ -141,8 +141,10 @@ omittable through `.readonly()` and `.transform()`, while a required input stays
 required. Two inputs stay required even when they are optional or have a default:
 a tuple slot that Zod needs, like one before a required slot or one with a
 prefault that must still pass a check, and the tag of a discriminated union when
-Zod cannot select a branch without it. Generating the schema does not run default
-factories or transforms; validation still uses Zod's output.
+Zod cannot select a branch without it. A named union keeps its declaration, and
+when one of its branches rejects the tag of an outer union, that union refers to a
+second one with the limit, such as `ShapeTagged` for `Shape`. Generating the schema
+does not run default factories or transforms; validation still uses Zod's output.
 
 ### Running the tests
 

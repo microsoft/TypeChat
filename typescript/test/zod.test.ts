@@ -696,12 +696,10 @@ describe("getZodSchemaAsTypeScript", () => {
             const leaf = { group: "node", type: "leaf", v: 1 };
             const folder = (...items: unknown[]) => ({ type: "folder", items });
             const valid = [folder(), folder(leaf, { group: "note" })];
-            const invalid = [folder(folder()), folder({ group: "other" })];
-            assertInputs("Folder", [{ Folder }, { Folder, Item }, { Folder, Node }, { Folder, Node, Item }],
-                valid, [...invalid, folder({ group: "node", ...folder() })]);
-            // The name of the nested union stays when its text leads back to a type without a name.
+            const invalid = [folder(folder()), folder({ group: "other" }), folder({ group: "node", ...folder() })];
+            assertInputs("Folder", [{ Folder }, { Folder, Item }, { Folder, Node }, { Folder, Node, Item }], valid, invalid);
             assertInputs("Node", [{ Node }, { Leaf, Node }, { Node, Item }, { Leaf, Folder, Node, Item }], [leaf, ...valid], invalid);
-            assert.match(schemasOf({ Node }), /Node & \{ group: "node"; \}/);
+            assert.match(schemasOf({ Node }), /items: \(NodeTagged \| /);
         });
 
         it("finds the way back to a type without a name through every kind of field", () => {
@@ -717,7 +715,7 @@ describe("getZodSchemaAsTypeScript", () => {
                 const Folder = z.strictObject({ type: z.literal("folder"), get content(): z.ZodType { return field(Item); } });
                 const Node = z.discriminatedUnion("type", [Leaf, asBranch(Folder)]);
                 const Item: z.ZodType = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("note") })]);
-                assert.match(schemasOf({ Box: z.object({ item: Item }), Node }), /Node & \{ group: "node"; \}/);
+                assert.match(schemasOf({ Box: z.object({ item: Item }), Node }), /item: NodeTagged \| /);
             }
         });
 
@@ -733,6 +731,63 @@ describe("getZodSchemaAsTypeScript", () => {
             const step = (type: string, ...next: unknown[]) => ({ type, next });
             const schemas = ["StepA", "StepB", "NodeA", "NodeB", "ItemA", "ItemB"].map(name => ({ [name]: types[name], NodeA: types.NodeA }));
             assertInputs("NodeA", [...schemas, types], [step("A", { group: "in", type: "leaf" }, { group: "end" })], [step("A", step("B")), step("B")]);
+        });
+
+        it("renders a branch that rejects the outer tag when an optional wrapper of the union has a name", () => {
+            const Red = z.object({ cat: z.literal("color"), op: z.literal("red") });
+            const End = z.object({ cat: z.literal("end") });
+            const red = { cat: "color", op: "red" };
+            const end = { cat: "end" };
+            const cases: [(action: z.ZodType) => z.ZodType, (maybe: z.ZodType) => z.ZodType, (value: unknown) => unknown][] = [
+                [action => action.optional(), maybe => maybe, value => value],
+                [action => action.exactOptional(), maybe => maybe, value => value],
+                [action => action.optional(), maybe => z.tuple([maybe]), value => [value]],
+                [action => action.optional(), maybe => z.object({ child: maybe }), child => ({ child })],
+            ];
+            for (const [wrap, field, hold] of cases) {
+                const Loop = z.strictObject({ op: z.literal("loop"), get then(): z.ZodType { return field(Maybe); } });
+                const Pair = z.discriminatedUnion("op", [Red, asBranch(Loop)]);
+                const Action = z.discriminatedUnion("cat", [asBranch(Pair), End]);
+                const Maybe: z.ZodType = wrap(Action);
+                const Box = z.object({ action: Action });
+                const loop = (value: unknown) => ({ op: "loop", then: hold(value) });
+                assertInputs("Pair", [{ Pair, Maybe }, { Pair, Maybe, Box }, { Pair, Box, Maybe }],
+                    [red, loop(red), loop(end)], [end, loop(loop(end)), loop({ cat: "color", ...loop(end) })]);
+            }
+        });
+
+        it("declares the limited form of a named union once", () => {
+            const nest = (depth: number) => {
+                const Red = z.object({ cat: z.literal("color"), op: z.literal("red") });
+                const End = z.object({ cat: z.literal("end") });
+                const types: Record<string, z.ZodType> = {};
+                let Item: z.ZodType = End;
+                for (let i = 1; i <= depth; i++) {
+                    const Node = types[`Node${i}`] = z.discriminatedUnion("op", [Red, asBranch(z.strictObject({ op: z.literal("pair"), a: Item, b: Item }))]);
+                    Item = z.discriminatedUnion("cat", [asBranch(Node), End]);
+                }
+                return { ...types, Item };
+            };
+            const end = { cat: "end" };
+            const pair = { op: "pair", a: end, b: end };
+            assertInputs("Item", [nest(1), nest(4)], [end, { cat: "color", op: "red" }], [pair, { cat: "color", ...pair }]);
+            // Each union uses the one before it twice, so writing them in place would double the text every time.
+            assert.ok(getZodSchemaAsTypeScript(nest(4)).length < 2_000);
+            assert.ok(getZodSchemaAsTypeScript(nest(12)).length < 5_000);
+        });
+
+        it("gives each limited form of a named union a name that is free", () => {
+            const Red = z.object({ cat: z.literal("color"), kind: z.literal("paint"), op: z.literal("red") });
+            const Pair = z.discriminatedUnion("op", [Red, asBranch(z.strictObject({ op: z.literal("skip") }))]);
+            const ByCat = z.discriminatedUnion("cat", [asBranch(Pair), z.object({ cat: z.literal("end") })]);
+            const ByKind = z.discriminatedUnion("kind", [asBranch(Pair), z.object({ kind: z.literal("end") })]);
+            const PairTagged = z.object({ pair: Pair, again: ByCat });
+            const out = schemasOf({ Pair, ByCat, ByKind, PairTagged });
+            assert.match(out, /type ByCat = PairTagged2 \| /);
+            assert.match(out, /type ByKind = PairTagged3 \| /);
+            assert.match(out, /interface PairTagged \{\s+pair: Pair;\s+again: ByCat;/);
+            assert.match(out, /type PairTagged2 = [^;]+;[^;]+;[^;]+;\s+\} \| \{\s+cat: never;\s+op: "skip";\s+\};/);
+            assert.match(out, /type PairTagged3 = [^;]+;[^;]+;[^;]+;\s+\} \| \{\s+kind: never;\s+op: "skip";\s+\};/);
         });
 
         it("reads the values of a union only for a tag", () => {

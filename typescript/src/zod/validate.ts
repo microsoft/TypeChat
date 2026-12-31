@@ -428,6 +428,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     const entries = Array.from(Object.entries(schema));
     let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
     const expandingTypes = new Set<object>();
+    const generatedAliases = new Set<string>();
+    const taggedTypes = new Map<string, { alias: string, type: z.ZodType, tagRules: TagRules }>();
     const keyAliases = new Map<string, KeyExpression>();
     let coercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
@@ -459,6 +461,14 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             appendTypeDefinition(type);
             append(";");
         }
+        appendNewLine();
+    }
+    // Emitting one form can add others.
+    for (const { alias, type, tagRules } of taggedTypes.values()) {
+        appendNewLine();
+        append(`type ${alias} = `);
+        appendTypeDefinition(type, tagRules);
+        append(";");
         appendNewLine();
     }
     for (const [name, expression] of keyAliases) {
@@ -494,13 +504,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         if (name) {
             // The declaration can also be used outside the union, so limit the tag only here.
             const rules = Array.from(tagRules, ([tag, rule]): [string, TagRule] => [tag, limitTagRule(type, tag, rule)]);
-            // The branches of a union can need different limits, so write those in place. A union that leads back to a
-            // type without a name keeps its own name instead, and is then wider than Zod.
-            if (!rules.some(([tag, rule]) => rejectsTag(type, tag, rule)) || reachesExpandingType(type)) {
-                append(name);
-                appendTagRules(rules.filter(([tag, rule]) => needsTagRule(type, tag, rule)));
-                return;
-            }
+            if (rules.some(([tag, rule]) => rejectsTag(type, tag, rule))) return append(getTaggedName(name, type, tagRules));
+            append(name);
+            return appendTagRules(rules.filter(([tag, rule]) => needsTagRule(type, tag, rule)));
         }
         if (expandingTypes.has(identity)) {
             throw new Error("Recursive type reference detected in schema. Register the recursive type by name in the schema object to allow named type reference emission.");
@@ -517,35 +523,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         }
     }
 
-    // Whether the text of a type, written in place, comes back to a type without a name that is being written.
-    function reachesExpandingType(type: z.core.$ZodType, visited = new Set<object>()): boolean {
-        const identity = getTypeIdentity(type);
-        if (visited.has(identity) || (visited.size && namedTypes.has(identity))) return false;
-        if (expandingTypes.has(identity)) return true;
-        visited.add(identity);
-        const reaches = (inner: z.core.$ZodType) => reachesExpandingType(inner, visited);
-        const def = getTypeDef(type);
-        switch (def.type) {
-            case "object":
-                return Object.values(def.shape).some(reaches);
-            case "array":
-                return reaches(def.element);
-            case "tuple":
-                return def.items.some(reaches) || (!!def.rest && reaches(def.rest));
-            case "map":
-                return reaches(def.keyType) || reaches(def.valueType);
-            case "record": case "set":
-                return reaches(def.valueType);
-            case "union":
-                return def.options.some(reaches);
-            case "intersection":
-                return reaches(def.left) || reaches(def.right);
-            case "pipe":
-                return reaches(def.in);
-            case "optional": case "nullable": case "default": case "prefault": case "readonly":
-                return reaches(def.innerType);
-        }
-        return false;
+    // The branches of a named union can need different limits for a tag. That form gets one declaration of its own.
+    function getTaggedName(name: string, type: z.ZodType, tagRules: TagRules): string {
+        const key = [name, ...Array.from(tagRules, ([tag, rule]) => getTagProperty(tag, rule))].join(" ");
+        let tagged = taggedTypes.get(key);
+        if (!tagged) taggedTypes.set(key, tagged = { alias: availableAlias(`${name}Tagged`), type, tagRules });
+        return tagged.alias;
     }
 
     function appendTypeDefinition(type: z.ZodType, tagRules = noTagRules) {
@@ -850,9 +833,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
+        while (Object.prototype.hasOwnProperty.call(schema, alias) || generatedAliases.has(alias)) {
             alias = `${base}${nextAlias++}`;
         }
+        generatedAliases.add(alias);
         return alias;
     }
 
