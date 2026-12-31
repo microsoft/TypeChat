@@ -79,7 +79,16 @@ was enabled on 2026-12-28 (UTC). It checks whether Q&A and General users still
 need help and suggests a reply with source links when appropriate. Both
 assessments are read-only: they do not post replies, mark answers, change
 labels or authorize work. Separate [owner mentions](./AUTOMATION.md#optional-discussion-owner-mentions)
-are off by default.
+were enabled on 2026-12-28 (UTC) for suggested replies and questions requiring
+maintainer judgment. The notification links to the checked report without
+posting the suggested reply.
+
+The [PR review inbox pilot](./AUTOMATION.md#pr-review-inbox) is off by default.
+It can flag CI authorization needs and prepare independent reviews for the
+maintainer in labeled issues. A separate [PR labeling option](./AUTOMATION.md#pr-labels)
+can add missing compatibility and descriptive labels to reviewed PRs.
+Recommendations are advisory, not official reviews. Contributors do not
+need to open these issues themselves.
 
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)

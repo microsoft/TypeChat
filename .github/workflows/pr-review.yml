@@ -1,0 +1,180 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: TypeChat PR review queue
+
+on:
+  schedule:
+    - cron: "17 6,18 * * *"
+      timezone: America/Los_Angeles
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: typechat-pr-review-${{ github.event_name }}
+  cancel-in-progress: false
+env:
+  TYPECHAT_PR_REVIEW_ENABLED: ${{ vars.TYPECHAT_PR_REVIEW_ENABLED }}
+  TYPECHAT_PR_REVIEW_ISSUES_ENABLED: ${{ vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED }}
+
+jobs:
+  queue:
+    name: Prioritize contributor revisions
+    if: >-
+      github.repository == 'microsoft/TypeChat' && github.repository_id == '655948482' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      ((github.event_name == 'schedule' && vars.TYPECHAT_PR_REVIEW_ENABLED == 'true') ||
+       (github.event_name == 'workflow_dispatch' && github.event.sender.id == 25374553))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+      actions: read
+    outputs:
+      reviews: ${{ steps.plan.outputs.reviews }}
+      tasks: ${{ steps.plan.outputs.tasks }}
+      reservation: ${{ steps.budget.outputs.artifact-id }}
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/discussion-draft.mjs
+            /tools/pr-queue.mjs
+            /tools/pr-triage.mjs
+            /tools/pr-inbox.mjs
+      - id: plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const helper = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "pr-triage.mjs")).href);
+            await helper.planReviews(github, context, process.env, core);
+      - name: Reserve this Pacific half-day before authorizing inference
+        id: budget
+        if: steps.plan.outputs.reservation != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.reservation }}
+          path: ${{ runner.temp }}/typechat-pr-budget/window.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+
+  review:
+    name: Review PR ${{ matrix.number }}
+    needs: queue
+    if: >-
+      github.event_name == 'schedule' && github.run_attempt == 1 && vars.TYPECHAT_PR_REVIEW_ENABLED == 'true' &&
+      needs.queue.outputs.reservation != '' && needs.queue.outputs.reviews != '' && needs.queue.outputs.reviews != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        include: ${{ fromJSON(needs.queue.outputs.reviews) }}
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+      discussions: read
+      copilot-requests: write
+    uses: ./.github/workflows/pr-triage.lock.yml
+    with:
+      number: ${{ matrix.number }}
+      head: ${{ matrix.head }}
+      snapshot: ${{ matrix.snapshot }}
+
+  inbox:
+    name: Publish checked review actions for PR ${{ matrix.number }}
+    needs: [queue, review]
+    if: >-
+      !cancelled() && needs.queue.result == 'success' && github.event_name == 'schedule' && github.run_attempt == 1 &&
+      vars.TYPECHAT_PR_REVIEW_ENABLED == 'true' &&
+      (vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED == 'true' || vars.TYPECHAT_PR_REVIEW_LABELS_ENABLED == 'true') &&
+      needs.queue.outputs.tasks != '' && needs.queue.outputs.tasks != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.queue.outputs.tasks) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+      issues: write
+    env:
+      TYPECHAT_PR_REVIEW_LABELS_ENABLED: ${{ vars.TYPECHAT_PR_REVIEW_LABELS_ENABLED }}
+      TYPECHAT_PR: ${{ matrix.number }}
+      TYPECHAT_HEAD: ${{ matrix.head }}
+      TYPECHAT_KIND: ${{ matrix.kind }}
+      TYPECHAT_SNAPSHOT: ${{ matrix.snapshot }}
+    steps:
+      - *checkout
+      - name: Verify the exact PR's successful review export
+        id: checked
+        if: matrix.kind == 'review'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const helper = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "pr-inbox.mjs")).href);
+            const id = await helper.decisionArtifact(github, context, process.env);
+            if (id) core.setOutput("id", String(id));
+            else core.notice("Review deferred. No inbox task or labels to publish.");
+      - if: steps.checked.outputs.id != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.checked.outputs.id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/typechat-pr-checked
+      - name: Check requested issue and label writes and any prior attempt
+        id: check
+        if: matrix.kind == 'ci' || steps.checked.outputs.id != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const helper = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "pr-inbox.mjs")).href);
+            const name = await helper.reserveTask(github, context, process.env);
+            if (name) core.setOutput("name", name);
+            else core.notice("No missing PR labels to apply.");
+      - id: intent
+        if: success() && steps.check.outputs.name != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.check.outputs.name }}
+          path: ${{ runner.temp }}/typechat-pr-intent/intent.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 30
+      - name: Revalidate and publish the opted-in issue and PR labels
+        if: success() && steps.check.outputs.name != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TYPECHAT_INTENT_ID: ${{ steps.intent.outputs.artifact-id }}
+          TYPECHAT_INTENT_NAME: ${{ steps.check.outputs.name }}
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const helper = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "pr-inbox.mjs")).href);
+            const { issueUrl, labels } = await helper.publishTask(github, context, process.env);
+            if (issueUrl) core.summary.addLink("Review task", issueUrl);
+            if (labels.length) core.summary.addRaw(`\n\nAdded PR labels: ${labels.join(", ")}`);
+            else if (!issueUrl) core.notice("The PR already has the requested labels.");
+            await core.summary.write();
