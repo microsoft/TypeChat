@@ -173,7 +173,12 @@ describe("getZodSchemaAsTypeScript", () => {
             const Row = z.tuple([z.string(), z.lazy(() => Rows).nullable()]);
             const Rows: z.ZodType = Row.readonly();
             const Wrapped: z.ZodType = z.union([z.string(), z.lazy(() => z.array(Wrapped).nullable()).readonly()]);
-            const out = schemasOf({ List, Pair, Frozen, Items, Row, Rows, Wrapped });
+            const Both: z.ZodType = z.union([
+                z.string(),
+                z.intersection(z.array(z.lazy(() => Both)), z.array(z.unknown())).readonly()
+            ]);
+            const out = schemasOf({ List, Pair, Frozen, Items, Row, Rows, Wrapped, Both });
+            assert.match(out, /type Both = string \| \(\(readonly \(Both\)\[\]\) & Readonly<unknown\[\]>\);/);
             assert.match(out, /type List = string \| \(readonly \(List\)\[\]\);/);
             assert.match(out, /type Pair = string \| \(readonly \[Pair, string\]\);/);
             assert.match(out, /type Frozen = \(readonly Frozen\[\]\);/);

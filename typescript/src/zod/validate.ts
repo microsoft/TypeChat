@@ -770,6 +770,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                     appendReadonlyInput(option, path);
                 });
                 return append(")");
+            case "intersection":
+                append("(");
+                appendReadonlyInput(def.left, path);
+                append(" & ");
+                appendReadonlyInput(def.right, path);
+                return append(")");
             default: return append("any");
         }
     }
