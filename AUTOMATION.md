@@ -484,8 +484,8 @@ gh-aw **v0.93.5**. Maintainers should regenerate and commit the
 [compiled discussion drafter](./.github/workflows/discussion-draft.lock.yml),
 [compiled issue triage](./.github/workflows/issue-triage.lock.yml),
 [compiled Discussion support](./.github/workflows/discussion-triage.lock.yml),
-[compiled independent PR reviewer](./.github/workflows/pr-triage.lock.yml), and
-[compiled CI assessor](./.github/workflows/ci-triage.lock.yml), and and
+[compiled independent PR reviewer](./.github/workflows/pr-triage.lock.yml),
+[compiled CI assessor](./.github/workflows/ci-triage.lock.yml), and
 the [compiled implementation pilot](./.github/workflows/issue-implementation.lock.yml), with
 [compiler action pins](./.github/aw/actions-lock.json) together, rather than
 edit the generated workflow directly:
