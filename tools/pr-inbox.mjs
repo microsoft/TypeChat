@@ -31,7 +31,7 @@ export async function decisionArtifact(github, context, env) {
     return artifact.id;
 }
 
-async function plan(github, context, env) {
+async function plan(github, context, env, current = {}) {
     requireScheduled(context, env, true);
     const kind = env.TYPECHAT_KIND;
     requireValue(["review", "ci"].includes(kind), "Invalid inbox task.");
@@ -53,6 +53,24 @@ async function plan(github, context, env) {
         text = "CI needs a maintainer decision. Inspect the changes before authorizing any run. " +
             "No tests or AI review are claimed for this revision yet.\n\n" + ciLinks(item.ci);
     }
+    const names = {};
+    const blocked = "Previous inbox write is unconfirmed. Inspect the task and retained intent before recovery.";
+    if (publishIssue) {
+        names.issue = intentName(item);
+        requireValue(!await priorIntent(github, names.issue, current.issue), blocked);
+    }
+    if (labels.length) {
+        // A label reservation follows the revision, not the inbox setting or the issue lifecycle.
+        const name = `typechat-pr-labels-intent-${revisionKey(item)}`;
+        if (await priorIntent(github, name, current.labels)) {
+            requireValue(publishIssue && current.labels === undefined, blocked);
+            labels = [];
+            text += "\n\n**Verify the PR labels manually.** A previous run reserved a label write for this revision. " +
+                "This run did not retry it.";
+        } else {
+            names.labels = name;
+        }
+    }
     const action = kind === "ci" ? "CI authorization" : "Review";
     const title = `[${item.rank}] ${action} for PR #${item.number} at ${item.head.slice(0, 10)}`;
     const body = [
@@ -67,8 +85,7 @@ async function plan(github, context, env) {
         requireValue(Buffer.byteLength(body) <= MAX_COMMENT_BYTES, "The checked inbox message exceeds the size limit.");
     }
     return {
-        name: publishIssue ? intentName(item) : `typechat-pr-labels-intent-${revisionKey(item)}`,
-        title, body, item, prId: pr.id,
+        names, title, body, item, prId: pr.id,
         intent: {
             version: 1, runId: context.runId, commit: context.sha, key: revisionKey(item),
             task: item.task?.number ?? null, kind, publishIssue, labels, snapshot: env.TYPECHAT_SNAPSHOT, hash: digest({ title, body }),
@@ -79,29 +96,32 @@ async function plan(github, context, env) {
 export async function reserveTask(github, context, env) {
     const task = await plan(github, context, env);
     if (!task.intent.publishIssue && !task.intent.labels.length) return null;
-    requireValue(!await priorIntent(github, task.name),
-        "Previous inbox write is unconfirmed. Inspect the task and retained intent before recovery.");
     if (task.intent.publishIssue && !task.item.task) {
         const result = await github.rest.issues.checkUserCanBeAssigned({ ...api, assignee: OWNER.login });
         requireValue(result.status === 204, "The project owner cannot be assigned.");
     }
     writeJson(path.join(env.RUNNER_TEMP, "typechat-pr-intent"), "intent.json", task.intent);
-    return task.name;
+    return task.names;
 }
 
 export async function publishTask(github, context, env) {
     requireScheduled(context, env, true);
-    const id = Number(env.TYPECHAT_INTENT_ID);
-    requireValue(Number.isSafeInteger(id) && id > 0, "Missing inbox write intent.");
-    const { data } = await github.rest.actions.getArtifact({ ...api, artifact_id: id });
-    requireValue(data.id === id && data.name === env.TYPECHAT_INTENT_NAME && data.workflow_run?.id === context.runId &&
-        data.workflow_run.repository_id === REPOSITORY.id && data.workflow_run.head_sha === context.sha &&
-        data.expired === false && Date.parse(data.expires_at) > Date.now() + 86400000,
-    "The inbox intent is missing or insufficiently retained.");
-    requireValue(!await priorIntent(github, data.name, id), "A previous inbox intent blocks blind retries.");
+    const ids = {};
+    if (env.TYPECHAT_ISSUE_INTENT_ID) ids.issue = Number(env.TYPECHAT_ISSUE_INTENT_ID);
+    if (env.TYPECHAT_LABEL_INTENT_ID) ids.labels = Number(env.TYPECHAT_LABEL_INTENT_ID);
+    requireValue(Object.keys(ids).length > 0, "Missing inbox write intent.");
+    const task = await plan(github, context, env, ids);
+    exactKeys(ids, Object.keys(task.names), "Missing or unexpected inbox write intent.");
     const reserved = readJson(path.join(env.RUNNER_TEMP, "typechat-pr-intent"), "intent.json", 2048);
-    const task = await plan(github, context, env);
-    requireValue(task.name === data.name && digest(reserved) === digest(task.intent), "The inbox task changed during publication.");
+    requireValue(digest(reserved) === digest(task.intent), "The inbox task changed during publication.");
+    for (const [kind, id] of Object.entries(ids)) {
+        requireValue(Number.isSafeInteger(id) && id > 0, "Invalid inbox write intent.");
+        const { data } = await github.rest.actions.getArtifact({ ...api, artifact_id: id });
+        requireValue(data.id === id && data.name === task.names[kind] && data.workflow_run?.id === context.runId &&
+            data.workflow_run.repository_id === REPOSITORY.id && data.workflow_run.head_sha === context.sha &&
+            data.expired === false && Date.parse(data.expires_at) > Date.now() + 86400000,
+        "The inbox intent is missing or insufficiently retained.");
+    }
     const issueUrl = task.intent.publishIssue ? await publishIssue(github, task) : null;
     const labels = task.intent.labels.length ? await addPRLabels(github, task) : [];
     return { issueUrl, labels };

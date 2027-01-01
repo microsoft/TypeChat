@@ -43,11 +43,11 @@ function runs() {
     }));
 }
 
-function fixture(t) {
+function fixture(t, runId = 100) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-pr-review-"));
     t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
     const context = {
-        runId: 100, eventName: "schedule", ref: "refs/heads/main", sha: base,
+        runId, eventName: "schedule", ref: "refs/heads/main", sha: base,
         payload: { repository: { id: REPOSITORY.id, full_name: "microsoft/TypeChat", private: false, default_branch: "main" } },
     };
     const env = {
@@ -198,7 +198,7 @@ function fixture(t) {
         const dir = path.join(env.RUNNER_TEMP, "typechat-pr-triage");
         writeJson(dir, "pr-triage.json", state.report);
         const hash = stageTriage(env.RUNNER_TEMP, path.join(env.RUNNER_TEMP, "detection"), context, env);
-        writeJson(path.join(env.RUNNER_TEMP, "typechat-triage-scan"), "scan.json", createCandidateScan(hash, "success", 100, 1));
+        writeJson(path.join(env.RUNNER_TEMP, "typechat-triage-scan"), "scan.json", createCandidateScan(hash, "success", runId, 1));
         return path.join(dir, "pr-triage.json");
     };
     const check = async () => {
@@ -209,12 +209,17 @@ function fixture(t) {
         assert.equal(await decisionArtifact(github, context, env), 20);
         return text;
     };
-    const reserve = async () => {
-        env.TYPECHAT_INTENT_NAME = await reserveTask(github, context, env);
-        const id = 80 + state.artifacts.length;
-        env.TYPECHAT_INTENT_ID = String(id);
-        state.artifacts.push({ id, name: env.TYPECHAT_INTENT_NAME, workflow_run: run, expired: false,
+    const uploadIntent = name => {
+        if (!name) return "";
+        const id = runId * 100 + state.artifacts.length;
+        state.artifacts.push({ id, name, workflow_run: run, expired: false,
             expires_at: new Date(Date.now() + 7 * 86400000).toISOString() });
+        return String(id);
+    };
+    const reserve = async () => {
+        const names = await reserveTask(github, context, env);
+        env.TYPECHAT_LABEL_INTENT_ID = uploadIntent(names?.labels);
+        env.TYPECHAT_ISSUE_INTENT_ID = uploadIntent(names?.issue);
     };
     return { state, github, context, env, outputs, plan, stage, check, reserve, publish: () => publishTask(github, context, env) };
 }
@@ -459,7 +464,7 @@ test("label-only reviews with nothing missing do not reserve a write", async t =
     assert.deepEqual(state.labelWrites, []);
 });
 
-test("an unconfirmed label write cannot be retried blindly", async t => {
+test("enabling the inbox after an unconfirmed label write publishes only the issue or follow-up", async t => {
     const { state, env, github, context, plan, check, reserve, publish } = fixture(t);
     env.TYPECHAT_PR_REVIEW_ISSUES_ENABLED = "false";
     env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
@@ -470,6 +475,71 @@ test("an unconfirmed label write cannot be retried blindly", async t => {
     github.rest.issues.addLabels = async () => ({ data: [] });
     await assert.rejects(publish(), /did not confirm every requested PR label/);
     await assert.rejects(reserveTask(github, context, env), /Previous inbox write/);
+
+    for (const followup of [false, true]) {
+        const next = fixture(t, 101);
+        next.env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
+        next.state.report.labels = state.report.labels;
+        next.state.artifacts.push(state.artifacts.at(-1));
+        if (followup) {
+            next.state.runs[0].conclusion = "action_required";
+            assert.equal((await next.plan()).kind, "ci");
+            await next.reserve();
+            await next.publish();
+            next.state.runs[0].conclusion = "success";
+            next.env.RUNNER_TEMP = next.env.GITHUB_WORKSPACE = path.join(next.env.RUNNER_TEMP, "after-ci");
+        }
+        assert.equal((await next.plan()).kind, "review");
+        await next.check();
+        await next.reserve();
+        const result = await next.publish();
+        assert.deepEqual(next.state.labelWrites, []);
+        assert.deepEqual(result.labels, []);
+        assert.equal(next.state.issues.length, 1);
+        assert.equal(next.state.comments.length, followup ? 1 : 0);
+        const message = followup ? next.state.comments[0] : next.state.issues[0];
+        assert.match(message.body, /verify the PR labels manually/i);
+        assert.match(message.body, /`Bug`: Fixes a regression/);
+        assert.equal(await next.plan(), undefined);
+    }
+});
+
+test("an inbox label reservation also blocks a later label-only attempt without a visible review task", async t => {
+    const first = fixture(t);
+    first.env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
+    first.state.report.labels = [{ name: "Bug", reason: "Fixes a regression." }];
+    await first.plan();
+    await first.check();
+    await first.reserve();
+    first.github.rest.issues.addLabels = async () => { throw new Error("lost response"); };
+    await assert.rejects(first.publish(), /PR labeling is unconfirmed/);
+
+    const next = fixture(t, 101);
+    next.env.TYPECHAT_PR_REVIEW_ISSUES_ENABLED = "false";
+    next.env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
+    next.state.report.labels = first.state.report.labels;
+    next.state.artifacts.push(...first.state.artifacts.filter(artifact => artifact !== first.state.receipt));
+    await next.plan();
+    await next.check();
+    await assert.rejects(next.reserve(), /Previous inbox write/);
+    assert.deepEqual(next.state.labelWrites, []);
+});
+
+test("combined publication rechecks both reservations before making either write", async t => {
+    const { state, env, plan, check, reserve, publish } = fixture(t);
+    env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
+    state.report.labels = [{ name: "Bug", reason: "Fixes a regression." }];
+    await plan();
+    await check();
+    await reserve();
+    const label = state.artifacts.find(artifact => artifact.id === Number(env.TYPECHAT_LABEL_INTENT_ID));
+    label.expired = true;
+    await assert.rejects(publish(), /insufficiently retained/);
+    label.expired = false;
+    state.artifacts.push({ ...label, id: 77, workflow_run: { ...label.workflow_run, id: 99 } });
+    await assert.rejects(publish(), /Previous inbox write/);
+    assert.deepEqual(state.issues, []);
+    assert.deepEqual(state.labelWrites, []);
 });
 
 test("an unapproved label, duplicate or missing rationale cannot enter the scan", t => {

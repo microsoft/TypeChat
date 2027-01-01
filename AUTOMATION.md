@@ -602,8 +602,12 @@ creates, removes or replaces labels. CI-only tasks do not label PRs.
   `dependencies`, `github_actions` and `experimental` describe the change.
   Priority and disposition labels remain manual.
 
-If labeling fails or the result is uncertain, inspect the PR and the retained
-intent before recovery. The inbox issue may already have been published.
+Each label write has its own reservation for the PR and head commit, whether
+or not the inbox is enabled. Switching modes does not retry a reserved label
+write. If a new issue or CI follow-up is due, it can still publish the checked
+review with a reminder to verify the missing labels manually. If labeling fails
+or the result is uncertain, inspect the PR and the retained intent before
+recovery. The inbox issue may already have been published.
 
 ### Issue lifecycle
 
