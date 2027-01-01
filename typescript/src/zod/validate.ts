@@ -6,7 +6,8 @@ import { TypeChatJsonValidator } from '../typechat.js';
  * Returns a JSON validator for a given Zod schema. The schema is supplied as an object where each property provides
  * a name for an associated Zod type. The `validate` method of the returned object validates a JSON object against the
  * supplied schema, the `getSchemaText` method obtains the TypeScript source text representation of the schema, and
- * the `getTypeName` method obtains the name of the given target type in the schema.
+ * the `getTypeName` method obtains the name of the given target type in the schema. `getSchemaText` throws
+ * if a top-level schema name cannot be used as a TypeScript type name.
  * @param schema A schema object where each property provides a name for an associated Zod type.
  * @param targetType The name in the schema of the target type for JSON validation.
  * @returns A `TypeChatJsonValidator<z.infer<T[K]> & object>`, where T is the schema and K is the target type name.
@@ -149,6 +150,18 @@ function isValidPropertyName(name: string): boolean {
     return /^[a-zA-Z_$][0-9a-zA-Z_$]*$/.test(name);
 }
 
+// Unlike property names, declaration names cannot be quoted. They must also work
+// as bare type references, where TypeScript interprets words like `keyof` as operators.
+const typeNamePattern = /^[$_\p{ID_Start}][$\u200C\u200D\p{ID_Continue}]*$/u;
+const reservedTypeNames = new Set([
+    "await", "break", "case", "catch", "class", "const", "continue", "debugger", "default", "delete", "do",
+    "else", "enum", "export", "extends", "false", "finally", "for", "function", "if", "implements", "import",
+    "in", "instanceof", "interface", "let", "new", "null", "package", "private", "protected", "public", "return",
+    "static", "super", "switch", "this", "throw", "true", "try", "typeof", "var", "void", "while", "with", "yield",
+    "any", "bigint", "boolean", "infer", "intrinsic", "keyof", "never", "number", "object", "readonly", "string",
+    "symbol", "undefined", "unique", "unknown"
+]);
+
 // Inspect the input side only. Calling isOptional() can run default factories and transforms.
 function getOptionalInput(type: z.ZodType): z.ZodType | undefined {
     switch (getTypeKind(type)) {
@@ -173,13 +186,22 @@ const lineTerminator = /\r\n|[\r\n\u2028\u2029]/;
  * are emitted structurally, except that shared record-key expressions can receive aliases to avoid repeated expansion.
  * @param schema A schema object where each property provides a name for an associated Zod type.
  * @returns The TypeScript source code corresponding to the schema.
+ * @throws If a top-level schema name cannot be used as a TypeScript type name.
  */
 export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): string {
     let result = "";
     let startOfLine = true;
     let indent = 0;
-    const entries = Array.from(Object.entries(schema));
-    let namedTypes = new Map<object, string>(entries.map(([name, type]) => [getTypeIdentity(type), name]));
+    const entries = Object.entries(schema);
+    const schemaNames = new Set<string>();
+    const namedTypes = new Map<object, string>();
+    for (const [name, type] of entries) {
+        if (!typeNamePattern.test(name) || reservedTypeNames.has(name)) {
+            throw new Error(`Invalid TypeScript type name ${JSON.stringify(name)} in Zod schema.`);
+        }
+        schemaNames.add(name);
+        namedTypes.set(getTypeIdentity(type), name);
+    }
     const expandingTypes = new Set<object>();
     const keyAliases = new Map<string, KeyExpression>();
     let coercedNumberRecordAlias: string | undefined;
@@ -228,6 +250,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
     return result;
 
+    function builtInType(name: string): string {
+        return schemaNames.has(name) ? `globalThis.${name}` : name;
+    }
+
     function append(s: string) {
         if (startOfLine) {
             result += "    ".repeat(indent);
@@ -273,7 +299,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "boolean":
                 return append("boolean");
             case "date":
-                return append("Date");
+                return append(builtInType("Date"));
             case "undefined":
                 return append("undefined");
             case "null":
@@ -305,7 +331,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return append(litValues.map(v => v === undefined ? "undefined" : typeof v === "bigint" ? `${v}n` : JSON.stringify(v)).join(" | "));
             }
             case "enum":
-                return append(Object.values((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | "));
+                // A numeric TypeScript enum's entries also hold reverse mappings, and `options` still includes them before
+                // Zod 4.6. `_zod.values` leaves them out, but Zod 4.4 clears it on the key schema of a partial record.
+                return append(z.core.util.getEnumValues((type._zod.def as z.core.$ZodEnumDef).entries).map(value => JSON.stringify(value)).join(" | ") || "never");
             case "optional":
                 return appendUnionOrIntersectionTypes([(type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, z.undefined()], TypePrecedence.Union);
             case "nullable":
@@ -499,7 +527,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (Object.prototype.hasOwnProperty.call(schema, alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
+        while (schemaNames.has(alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
             alias = `${base}${nextAlias++}`;
         }
         return alias;
@@ -612,23 +640,32 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const def = recordType._zod.def as z.core.$ZodRecordDef;
         const { keyType, valueType } = def;
         const key = recordKey(keyType);
+        const recordName = builtInType("Record");
+        const emptyRecord = `${recordName}<string, never>`;
         // Record<never, V> would also allow objects with arbitrary properties.
-        if (key.expression === "never") return append("Record<string, never>");
+        if (key.expression === "never") return append(emptyRecord);
         const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.
             append("([");
             appendKey(key.expression);
-            append("] extends [never] ? Record<string, never> : ");
+            append(`] extends [never] ? ${emptyRecord} : `);
         }
         if (partial) append("globalThis.Partial<");
-        const keyDef = getTypeDef(keyType);
+        // For a present property name these wrappers preserve the input.
+        // Inspect the definitions only, without evaluating a default factory.
+        let inputKey: z.core.$ZodType = keyType;
+        let keyDef = getTypeDef(inputKey);
+        while ((keyDef.type === "readonly" || keyDef.type === "default") && !keyDef.checks?.length) {
+            inputKey = keyDef.innerType;
+            keyDef = getTypeDef(inputKey);
+        }
         // Blank input coerces to zero. Keep only that extra property optional;
         // the ordinary projected key and the value type are each emitted once.
-        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(keyType)
+        const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(inputKey)
             ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord"))
-            : "Record";
+            : recordName;
         append(record + "<");
         appendKey(key.expression);
         append(", ");
@@ -639,7 +676,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     }
 
     function appendReadonlyType(readonlyType: z.ZodType) {
-        append("Readonly<");
+        append(builtInType("Readonly") + "<");
         appendType((readonlyType._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType);
         append(">");
     }

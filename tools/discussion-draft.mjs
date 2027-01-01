@@ -41,7 +41,7 @@ const SCOPES = ["in_scope", "needs_owner_decision", "conflicts_with_direction"];
 const READINESS = ["needs_clarification", "ready_for_owner_decision", "existing_pr_review", "blocked_by_evidence", "needs_owner_scope_decision"];
 const STATUS_OUTCOMES = ["ready", "input", "outdated", "unavailable", "failed", "cancelled", "invalid", "unconfirmed", "replied"];
 
-function requireValue(condition, message) {
+export function requireValue(condition, message) {
     if (!condition) {
         throw new Error(message);
     }
@@ -1304,7 +1304,7 @@ async function acknowledgeAcceptance(github, request) {
     }
 }
 
-async function writeDiscussionComment(github, target, body, existing = null) {
+export async function writeDiscussionComment(github, target, body, existing = null) {
     const commentId = existing && target.kind === "issue" ?
         integer(Number(existing.url.split("#issuecomment-")[1]), "Invalid receipt comment URL.") : null;
     let comment;

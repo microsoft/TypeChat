@@ -81,7 +81,8 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | 2026-11-03 | [Successful App publication and human review](#successful-app-publication-and-human-review) | [Run 41559378978](https://github.com/microsoft/TypeChat/actions/runs/41559378978) created [#513](https://github.com/microsoft/TypeChat/pull/513). Normal CI and Copilot reviews ran, human follow-up fixes were verified, and the owner approved and merged the PR. Original automated evidence remains bound to its original commit; activation is again unset. |
 | Prepared, not live-verified | [Public proposal rounds](#public-proposal-rounds-prepared) | Owner-triggered Issue proposals, visible-version acceptance/build commands, and preserved legacy review mode. Requires review, merge, and controlled owner-commanded live verification. |
 | 2026-12-21 | [Event-driven issue triage](#event-driven-issue-triage) | Merged via [#583](https://github.com/microsoft/TypeChat/pull/583) and enabled with owner authorization. [Run 51156474992](https://github.com/microsoft/TypeChat/actions/runs/51156474992) produced a checked assessment on 2026-12-22. |
-| Prepared, default-off | [Discussion support](#event-driven-discussion-support) | A separate, read-only Q&A and General assessment with suggested replies for unmet needs. Not live-verified. |
+| 2026-12-28 | [Discussion support](#event-driven-discussion-support) | Merged via [#585](https://github.com/microsoft/TypeChat/pull/585); [post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/51713860146) passed. Read-only Q&A and General assessments enabled with owner authorization. First live assessment pending. |
+| Prepared, default-off | [Discussion owner mentions](#optional-discussion-owner-mentions) | A separate notification for a checked reply suggestion or maintainer decision. Not enabled or live-verified. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -544,12 +545,13 @@ permission or App credentials are needed.
 
 ## Event-driven Discussion support
 
-**Prepared for owner review, off by default, not live-verified.** The
+**Enabled on 2026-12-28 (UTC).** The
 [support workflow](./.github/workflows/discussion-triage.md) asks whether the
-user has the information they need. It is independent of issue triage. Once
-merged, enable it only with separate owner authorization for spending by
-setting the repository Actions variable `TYPECHAT_DISCUSSION_TRIAGE_ENABLED=true`.
-Remove the variable or set it to `false` to pause new assessments.
+user has the information they need. It is independent of issue triage.
+The repository Actions variable `TYPECHAT_DISCUSSION_TRIAGE_ENABLED` was
+verified as `true` after the backlog review. The [earlier cleanup event](https://github.com/microsoft/TypeChat/actions/runs/52372923841)
+was skipped, not a live assessment. Remove the variable or set it to `false`
+to pause new assessments. Re-enable only with owner authorization for spending.
 
 - Only open, unlocked **Q&A** and **General** threads qualify. Human creation,
   edits, moves into these categories, marking or unmarking an answer, and
@@ -567,7 +569,7 @@ Remove the variable or set it to `false` to pause new assessments.
   verifying a source line does not prove the model interpreted it correctly.
   A changed conversation, answer, category, policy or cited file invalidates
   the suggestion. Missing or ambiguous evidence is not proof of resolution.
-- Nothing posts or marks an answer. A suggestion is **not** a sealed draft
+- The assessment never posts a reply or marks an answer. A suggestion is **not** a sealed draft
   for `/typechat publish`. Respond manually after review or use the separate
   [owner commands](#owner-commands) for a new checked response.
 
@@ -579,6 +581,29 @@ thread as an input artifact. Candidate and scan artifacts request one-day
 retention. Summaries, logs and artifacts follow repository visibility, not
 private support channels. Use [private reporting](./SECURITY.md) for sensitive
 issues.
+
+### Optional Discussion owner mentions
+
+**Prepared, not enabled.** The separate [notification workflow](./.github/workflows/discussion-notify.yml)
+requires both the support gate and `TYPECHAT_DISCUSSION_MENTIONS_ENABLED=true`.
+Enable the latter only after review, merge and separate owner approval for
+public comments. Leave it unset or `false` to keep assessments read-only.
+Cancel pending notification runs as well when stopping work in progress.
+
+Only a checked **Reply suggested** or **Maintainer judgment needed** report
+can request a notification. A trusted writer mentions `@robgruen` in one
+top-level comment linking to that Actions run attempt. Both messages are
+fixed; no question, generated text or suggested reply is copied into the
+comment. GitHub delivers notifications according to the recipient's settings.
+Covered questions, requests waiting on the user and non-questions stay silent.
+
+The writer verifies the successful export on the exact support attempt,
+requires the same default-branch revision and rechecks the conversation
+before posting. Requests expire after one day. A change to the topic,
+category, marked answer or conversation can warrant another mention; retries,
+timestamp-only changes and the bot's own canonical notifications do not.
+The writer reserves a 30-day write intent. If publication is uncertain, inspect
+the thread and run before recovering manually. Do not delete intents to retry.
 
 ## Second pilot: owner-approved discussion drafts
 
@@ -1230,6 +1255,11 @@ npm. TypeScript validation explicitly builds the root before the workspaces,
 then runs the existing tests. Python uses Hatch tests and the existing Pyright
 check; site changes use the existing site build. Documentation-only changes do
 not require unrelated language builds.
+
+List shared test fixtures outside the package directories explicitly in the
+[sandbox archive](./tools/implementation-sandbox.mjs). Both language suites
+read the [Retry-After cases](./testdata/retry-after.json) from the frozen
+source commit. Including a fixture does not make it an editable candidate path.
 
 The first pilot supports at most 20 ordinary UTF-8/LF text-file changes under
 `typescript/`, `python/`, or `site/`, plus the root `README.md`. Candidate JSON

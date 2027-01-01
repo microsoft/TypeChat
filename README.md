@@ -75,9 +75,11 @@ and how to participate.
 The [issue triage pilot](./AUTOMATION.md#event-driven-issue-triage) is enabled
 and assesses eligible issue and comment changes in GitHub Actions. The separate
 [Discussion support pilot](./AUTOMATION.md#event-driven-discussion-support)
-is off by default. It checks whether Q&A and General users still need help
-and suggests a reply with source links when appropriate. Both are read-only:
-they do not post replies, mark answers, change labels or authorize work.
+was enabled on 2026-12-28 (UTC). It checks whether Q&A and General users still
+need help and suggests a reply with source links when appropriate. Both
+assessments are read-only: they do not post replies, mark answers, change
+labels or authorize work. Separate [owner mentions](./AUTOMATION.md#optional-discussion-owner-mentions)
+are off by default.
 
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)
@@ -192,6 +194,24 @@ provided by the bot. You will only need to do this once across all repos using o
 This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
 For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or
 contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
+
+### Package changelogs
+
+Document notable changes under `Unreleased` in the [Python changelog](./python/CHANGELOG.md)
+or [TypeScript changelog](./typescript/CHANGELOG.md). Update both if both packages
+are affected. Include the entry in the **same pull request** as the change and
+link to the PR once it has a number. Use the relevant
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+headings: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
+
+Every breaking change needs an entry, including changes to defaults, validation,
+or repair behavior even when signatures stay the same. Start it with **Breaking:**
+and explain who is affected, what changed and why, and how to migrate. Maintainers
+use `breaking-change` to flag compatibility risks and `migration-required` when
+callers need to take action.
+
+When a package ships, move its entries under `## X.Y.Z - YYYY-MM-DD` with the
+release date. Keep `## Unreleased` at the top and list releases newest first.
 
 ### Website changes
 

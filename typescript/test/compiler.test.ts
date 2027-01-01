@@ -43,6 +43,43 @@ describe("compiler-independent validator lifecycle", () => {
         assert.throws(() => validator[typeChatSchemaValidation](), /closed/);
     });
 
+    it("inserts probes in their original scopes while assigning aliases from right to left", () => {
+        const first = 'namespace Left { export enum E { A = "🍏" }';
+        const second = '\n}\nnamespace Right { export enum E { B = "b" }';
+        const tail = '\n}\nexport interface Payload { value: Left.E | Right.E }';
+        const schema = first + second + tail;
+        const writes: string[] = [];
+        const project: CompilerProject = {
+            getSourceFile: () => undefined,
+            getSyntacticDiagnostics: () => [],
+            getSemanticDiagnostics: () => [],
+            getAssignments: () => [],
+            getEnumInfo: () => success({
+                identifiers: new Set(["__TypeChatEnumValues0"]),
+                probes: [
+                    { symbolId: 1, end: first.length, enumName: "E", properties: ["A: unknown"] },
+                    { symbolId: 2, end: first.length + second.length, enumName: "E", properties: ["B: unknown"] },
+                ]
+            }),
+            getEnumTypeTexts(aliases) {
+                assert.deepEqual([...aliases], ["__TypeChatEnumValues0_", "__TypeChatEnumValues1"]);
+                return success([]);
+            }
+        };
+        const compiler = createCompiler({
+            update: () => project,
+            writeFile: (_, text) => writes.push(text),
+            close() {}
+        });
+
+        assert.deepEqual(compiler.getStringEnumTypeTexts(schema), success([]));
+        assert.deepEqual(writes, [
+            first + '\ntype __TypeChatEnumValues1 = `${(typeof E)[keyof { A: unknown }]}`;\n' +
+            second + '\ntype __TypeChatEnumValues0_ = `${(typeof E)[keyof { B: unknown }]}`;\n' + tail,
+            schema
+        ]);
+    });
+
     for (const throws of [false, true]) {
         it(`restores the original schema after an enum query ${throws ? "throws" : "fails"}`, () => {
             const schema = 'export enum E { Value = "x" }';

@@ -49,6 +49,14 @@ export function writeSandboxInputs(directory, prepared, candidate) {
     writeJson(path.join(directory, "candidate"), "candidate.json", candidate);
 }
 
+export function sandboxArchive(repository, commit) {
+    return execFileSync("git", ["-C", repository, "archive", "--format=tar", commit,
+        "README.md", ".nvmrc", "typescript", "python", "site", "testdata/retry-after.json",
+        "tools/discussion-draft.mjs", "tools/issue-implementation.mjs", "tools/implementation-app.mjs",
+        "tools/implementation-sandbox.mjs"],
+        { maxBuffer: 64 * 1024 * 1024 });
+}
+
 export function runIsolatedChecks(prepared, candidate, binding, repository, directory) {
     requireValue(fs.readFileSync(path.join(repository, ".nvmrc"), "utf8").trim() === "24.22.1",
         "The pinned test image must match the reviewed Node runtime.");
@@ -58,11 +66,7 @@ export function runIsolatedChecks(prepared, candidate, binding, repository, dire
     fs.mkdirSync(checkout);
     fs.mkdirSync(inputs);
     writeSandboxInputs(inputs, prepared, candidate);
-    const archive = execFileSync("git", ["-C", repository, "archive", "--format=tar", prepared.source.commit,
-        "README.md", ".nvmrc", "typescript", "python", "site", "tools/discussion-draft.mjs",
-        "tools/issue-implementation.mjs", "tools/implementation-app.mjs", "tools/implementation-sandbox.mjs"],
-        { maxBuffer: 64 * 1024 * 1024 });
-    fs.writeFileSync(path.join(root, "source.tar"), archive);
+    fs.writeFileSync(path.join(root, "source.tar"), sandboxArchive(repository, prepared.source.commit));
     execFileSync("tar", ["-xf", path.join(root, "source.tar"), "-C", checkout]);
     fs.writeFileSync(path.join(root, "Dockerfile"), sandboxDockerfile(candidate));
     const suffix = randomUUID();
