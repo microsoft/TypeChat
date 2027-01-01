@@ -434,6 +434,20 @@ class ClassVariableOverUndecorated(UndecoratedClassVariableOverPlainInitVariable
 
 
 @dataclass
+class InitVariableOverUndecorated(UndecoratedClassVariableOverPlainInitVariable):
+    value: InitVar[int] = 2  # type: ignore
+
+
+class UndecoratedAnnotatedClassVariable(PlainInitVariable):
+    value: Annotated[ClassVar[int], "note"] = 1  # type: ignore
+
+
+@dataclass
+class DefaultOverUndecoratedAnnotated(UndecoratedAnnotatedClassVariable):
+    value: int = 2  # type: ignore
+
+
+@dataclass
 class DefaultedText:
     value: str = "a"
 
@@ -572,6 +586,16 @@ INHERITED: list[tuple[type[Any], str, bool]] = [
     (
         ClassVariableOverUndecorated,
         'extends Omit<UndecoratedClassVariableOverPlainInitVariable, "value"> {\n}\n',
+        True,
+    ),
+    (
+        InitVariableOverUndecorated,
+        'extends Omit<UndecoratedClassVariableOverPlainInitVariable, "value"> {\n    value?: number;\n',
+        True,
+    ),
+    (
+        DefaultOverUndecoratedAnnotated,
+        'extends Omit<UndecoratedAnnotatedClassVariable, "value"> {\n    value?: number;\n',
         True,
     ),
     (UndecoratedOverNumberAndText, 'extends Plain, Omit<DefaultedText, "value"> {\n    value: number;\n', False),

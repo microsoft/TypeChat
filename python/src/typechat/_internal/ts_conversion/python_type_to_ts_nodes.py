@@ -1563,19 +1563,24 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                         base_field = _dataclass_fields(base).get(attr_name)
                         if base_field is None:
                             continue
+                        # An optional property cannot extend one that a base requires through `Field(...)`.
                         if (
-                            # An optional property cannot extend one that a base requires through `Field(...)`.
                             optional and (owner is py_type or not is_init_var)
                             and isinstance(base_field.default, FieldInfo)
                             and not has_default(base, attr_name)
-                        ) or (owner is py_type and not is_init_var and only_annotates_class_variable(base, attr_name)):
+                        ):
                             projected_fields_by_base[index][attr_name] = None
                     if base_properties and (is_init_var or base_has_init_var):
                         inheritance_error: str | None = None
                         if is_init_var and not redeclared:
                             if bases_disagree and optional:
                                 inheritance_error = f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented."
-                        elif optional and any(required for required, _ in base_properties):
+                        elif optional and any(
+                            # A base that only annotates the name as a ClassVar is no error: its property is projected away.
+                            required and not only_annotates_class_variable(base, attr_name)
+                            for base, base_hints in base_type_hints
+                            for required, _ in _base_interface_properties([(base, base_hints)], attr_name, is_class_variable)
+                        ):
                             inheritance_error = f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented."
                         if inheritance_error is not None:
                             errors.append(inheritance_error)
