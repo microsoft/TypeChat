@@ -1347,8 +1347,17 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /type With_field9 = Wide & \{/);
         });
 
+        it("narrows a recursive type in the same way in each order of the declarations", () => {
+            const Node = z.object({ count: z.coerce.number().and(z.unknown()), get next() { return Node.optional(); } });
+            const First = Node.and(z.record(z.string(), z.unknown())), Second = Node.and(z.object({ name: z.string() }));
+            for (const schema of [{ Node, First, Second }, { Node, Second, First }]) {
+                assert.match(schemasOf(schema), /type Second = NodeParsed2? & \{/);
+            }
+        });
+
         describe("reads shared types a limited number of times", () => {
-            // Doubling the depth of a chain doubles the types, so linear work stays below a factor of three.
+            // Doubling the depth of a chain doubles the types and the declarations that analyze them, so the
+            // reads grow at most with the square of the depth and stay below a factor of four.
             const chains: [string, z.ZodType, (previous: z.ZodType, i: number) => z.ZodType][] = [
                 ["an intersection without coercion", z.number(), previous => previous.and(previous)],
                 ["an intersection with coercion", z.coerce.number(), previous => previous.and(previous)],
@@ -1370,7 +1379,7 @@ describe("getZodSchemaAsTypeScript", () => {
             for (const [name, first, next] of chains) {
                 it(`in a chain of ${name}`, () => {
                     const reads = countReads(first, next, 6), doubled = countReads(first, next, 12);
-                    assert.ok(doubled < 3 * reads, `${doubled} reads after ${reads}`);
+                    assert.ok(doubled < 4 * reads, `${doubled} reads after ${reads}`);
                 });
             }
 
@@ -1380,6 +1389,18 @@ describe("getZodSchemaAsTypeScript", () => {
                     previous.and(z.object({ [name + i]: z.string(), count: z.unknown() }))));
                 const reads = countReads(entry, next, 10), deeper = countReads(entry, next, 12);
                 assert.ok(deeper < 2 * reads, `${deeper} reads after ${reads}`);
+            });
+
+            it("and past the limit keeps all inputs of that declaration only", () => {
+                const fields = Array.from({ length: 10_001 }, (_, i) => [`field${i}`, z.coerce.number().optional()]);
+                const Target = z.object({ first: z.coerce.number(), others: z.object(Object.fromEntries(fields)) })
+                    .and(z.object({ first: z.unknown(), others: z.unknown() }));
+                const Simple = z.coerce.number().and(z.unknown());
+                for (const schema of [{ Target, Simple }, { Simple, Target }]) {
+                    const text = assertIntersectionInputs(schema, [{ first: 9, others: { field0: 9, field10000: 9 } }], []);
+                    assert.match(text, /type Simple = number & unknown;/);
+                    assert.doesNotMatch(text, /: number;/);
+                }
             });
         });
 
