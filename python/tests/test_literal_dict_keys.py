@@ -567,6 +567,65 @@ def check_inputs(target: type[Any], accepted: list[Any], rejected: list[Any], tm
     return result.typescript_schema_str
 
 
+def test_generic_record_and_dictionary_have_different_shapes(tmp_path: Path) -> None:
+    K = TypeVar("K")
+    V = TypeVar("V")
+
+    class Record(TypedDict, Generic[K, V]):
+        key: K
+        value: V
+
+    @dataclass
+    class Base:
+        counts: Record[str, int]
+
+    @dataclass
+    class Summary(Base):
+        counts: dict[str, int]  # type: ignore
+        sample: Record[str, int]
+        sizes: dict[Literal["small", "large"], int]
+
+    pair = {"key": "red", "value": 3}
+    data = {"counts": {"red": 3}, "sample": pair, "sizes": {"small": 1}}
+    check_inputs(
+        Summary,
+        [data, {**data, "sizes": {}}],
+        [{**data, "counts": pair}, {**data, "sample": {"red": 3}}, {**data, "sizes": {"other": 1}}],
+        tmp_path,
+    )
+
+
+def test_array_named_in_a_union_is_not_the_array_utility(tmp_path: Path) -> None:
+    class Array(TypedDict):
+        id: int
+
+    class Rows(TypedDict):
+        items: list[Array | int]
+
+    check_inputs(Rows, [{"items": [1, {"id": 2}]}], [{"items": [{"id": "other"}]}], tmp_path)
+
+
+def test_builtin_names_hidden_only_inside_generic_declarations(tmp_path: Path) -> None:
+    Record = TypeVar("Record")
+    Array = TypeVar("Array")
+
+    class Row(TypedDict, Generic[Record]):
+        values: dict[str, Record]
+
+    Words = TypeAliasType("Words", tuple[Array | str, ...], type_params=(Array,))
+
+    class Batch(TypedDict):
+        row: Row[int]
+        words: Words[int]
+        mapping: dict[str, int]
+        choices: list[int | str]
+
+    data = {"row": {"values": {"a": 2}}, "words": [2, "a"], "mapping": {}, "choices": []}
+    schema = check_inputs(Batch, [data], [{**data, "words": [{}]}, {**data, "row": {"values": {"a": "bad"}}}], tmp_path)
+    assert "mapping: Record<string, number>;" in schema
+    assert "choices: Array<number | string>;" in schema
+
+
 @dataclass
 class SelfBase:
     counts: dict[Literal["a"], int]

@@ -19,6 +19,11 @@ and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/
 
 ### Changed
 
+- **Breaking:** To avoid sending invalid TypeScript in prompts, conversion now
+  reports unusable type and parameter names instead of emitting them silently.
+  Translator construction raises `ValueError` by default. Rename the class,
+  alias, or type parameter (for example, `Line-Item` to `LineItem`); JSON field
+  names can stay unchanged. [#631](https://github.com/microsoft/TypeChat/pull/631)
 - **Breaking:** For Chat Completions over HTTP, a `null` `message.content` now
   returns `Failure` instead of `Success("")`, matching the configured-client
   adapter. TypeChat no longer requests JSON repair when the provider returns
@@ -48,6 +53,9 @@ and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/
 
 ### Fixed
 
+- Naming an application type or parameter `Record` or `Array` no longer changes
+  the meaning of dictionaries or arrays in generated TypeScript.
+  [#631](https://github.com/microsoft/TypeChat/pull/631)
 - Dataclass prompts omit computed `init=False` fields without a default or
   default factory and use the field selected by `@dataclass` under multiple
   inheritance. [#564](https://github.com/microsoft/TypeChat/pull/564),
