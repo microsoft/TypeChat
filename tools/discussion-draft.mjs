@@ -52,7 +52,7 @@ function object(value, message) {
     return value;
 }
 
-function string(value, message, max = 200000) {
+function string(value, message, max) {
     requireValue(typeof value === "string" && value.length <= max, message);
     return value;
 }
@@ -197,6 +197,18 @@ function validateRepository(value) {
         "The returned resource does not belong to the public target repository.");
 }
 
+export class ThreadLimitError extends Error {}
+
+function requireThreadLimit(condition, message) {
+    if (!condition) throw new ThreadLimitError(message);
+}
+
+function threadText(value, field, max = 200000) {
+    requireValue(typeof value === "string", `Missing ${field}.`);
+    requireThreadLimit(value.length <= max, `The ${field} exceeds the thread's text limit.`);
+    return value;
+}
+
 function normalizeComment(value, parentId = null) {
     object(value, "Missing comment data.");
     requireValue(typeof value.isMinimized === "boolean", "Missing comment visibility state.");
@@ -204,7 +216,7 @@ function normalizeComment(value, parentId = null) {
     return {
         id: identifier(value.id, "Missing comment ID."),
         url: identifier(value.url, "Missing comment URL."),
-        body: lf(string(value.body, "Missing comment body.")),
+        body: lf(threadText(value.body, "comment body")),
         createdAt: timestamp(value.createdAt, "Missing comment creation time."),
         updatedAt: timestamp(value.updatedAt, "Missing comment update time."),
         lastEditedAt: value.lastEditedAt,
@@ -235,8 +247,8 @@ function normalizeTarget(value, target) {
     requireValue(value.lastEditedAt === null || Number.isFinite(Date.parse(value.lastEditedAt)), "Invalid target edit time.");
     return {
         ...target,
-        title: string(value.title, "Missing target title.", 1000),
-        body: lf(string(value.body, "Missing target body.")),
+        title: threadText(value.title, "target title", 1000),
+        body: lf(threadText(value.body, "target body")),
         state,
         locked: value.locked,
         lastEditedAt: value.lastEditedAt,
@@ -274,14 +286,14 @@ export async function readThread(github, target, { includeAnswer = false } = {})
         const comment = normalizeComment(value, parentId);
         const bytes = Buffer.byteLength(JSON.stringify(comment));
         commentBytes += bytes;
-        requireValue(comments.length < 2000 && commentBytes <= MAX_CONTEXT_BYTES * 2,
+        requireThreadLimit(comments.length < 2000 && commentBytes <= MAX_CONTEXT_BYTES * 2,
             "This thread exceeds the bounded 2,000-comment receipt collection limit.");
         if (!statusReceiptData(comment)) {
             evidenceBytes += bytes;
             evidenceCount++;
         }
-        requireValue(evidenceCount <= 1000, "This thread exceeds the pilot's 1,000-comment limit.");
-        requireValue(evidenceBytes <= MAX_CONTEXT_BYTES,
+        requireThreadLimit(evidenceCount <= 1000, "This thread exceeds the pilot's 1,000-comment limit.");
+        requireThreadLimit(evidenceBytes <= MAX_CONTEXT_BYTES,
             "This thread exceeds the pilot's bounded context limit.");
         comments.push(comment);
     }
@@ -302,7 +314,7 @@ export async function readThread(github, target, { includeAnswer = false } = {})
         const page = connection(item.comments);
         requireValue(total === undefined || total === page.totalCount, "The discussion changed during pagination. Request a new draft.");
         total = page.totalCount;
-        requireValue(total <= 2000, "This thread exceeds the bounded 2,000-comment receipt collection limit.");
+        requireThreadLimit(total <= 2000, "This thread exceeds the bounded 2,000-comment receipt collection limit.");
         for (const node of page.nodes) {
             appendComment(node, null);
             topCount++;
@@ -317,7 +329,7 @@ export async function readThread(github, target, { includeAnswer = false } = {})
                         appendComment(reply, node.id);
                         replyCount++;
                     }
-                    requireValue(comments.length <= 2000, "This thread exceeds the bounded 2,000-comment receipt collection limit.");
+                    requireThreadLimit(comments.length <= 2000, "This thread exceeds the bounded 2,000-comment receipt collection limit.");
                     if (!replyPage.pageInfo.hasNextPage) {
                         break;
                     }
@@ -334,7 +346,7 @@ export async function readThread(github, target, { includeAnswer = false } = {})
                 requireValue(replyCount === replyTotal, "Reply coverage is incomplete.");
             }
         }
-        requireValue(comments.length <= 2000, "This thread exceeds the bounded 2,000-comment receipt collection limit.");
+        requireThreadLimit(comments.length <= 2000, "This thread exceeds the bounded 2,000-comment receipt collection limit.");
         after = page.pageInfo.hasNextPage ? page.pageInfo.endCursor : null;
         if (after) {
             requireValue(!cursors.has(after), "Repeated comment cursor; context coverage is incomplete.");
@@ -345,8 +357,8 @@ export async function readThread(github, target, { includeAnswer = false } = {})
         "Comment coverage is incomplete or duplicated.");
     comments.sort((left, right) => left.id < right.id ? -1 : left.id > right.id ? 1 : 0);
     const thread = { target: core, comments };
-    requireValue(Buffer.byteLength(JSON.stringify(thread)) <= MAX_CONTEXT_BYTES * 2, "This receipt collection exceeds its 2 MiB limit.");
-    requireValue(Buffer.byteLength(JSON.stringify({ target: core, comments: comments.filter(comment => !statusReceiptData(comment)) })) <=
+    requireThreadLimit(Buffer.byteLength(JSON.stringify(thread)) <= MAX_CONTEXT_BYTES * 2, "This receipt collection exceeds its 2 MiB limit.");
+    requireThreadLimit(Buffer.byteLength(JSON.stringify({ target: core, comments: comments.filter(comment => !statusReceiptData(comment)) })) <=
         MAX_CONTEXT_BYTES, "This context exceeds the pilot's 1 MiB limit.");
     return thread;
 }

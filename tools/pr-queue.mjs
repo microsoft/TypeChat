@@ -3,7 +3,7 @@
 
 import path from "node:path";
 import {
-    ACTIONS_BOT_ID, OWNER, REPOSITORY, priorIntent, readControls, readThread, requireValue, writeJson,
+    ACTIONS_BOT_ID, OWNER, REPOSITORY, ThreadLimitError, priorIntent, readControls, readThread, requireValue, writeJson,
 } from "./discussion-draft.mjs";
 
 export const api = { owner: REPOSITORY.owner, repo: REPOSITORY.repo };
@@ -194,9 +194,15 @@ async function assess(github, pr, open, history, now) {
         if (!pr.closingIssuesReferences.nodes.some(issue => issue.id === task.id)) {
             return { ...result, wait: `Check the closing link on #${task.number}` };
         }
-        const thread = await readThread(github, {
-            kind: "issue", id: task.id, number: task.number, url: `${url}/issues/${task.number}`,
-        });
+        let thread;
+        try {
+            thread = await readThread(github, {
+                kind: "issue", id: task.id, number: task.number, url: `${url}/issues/${task.number}`,
+            });
+        } catch (error) {
+            if (!(error instanceof ThreadLimitError)) throw error;
+            return { ...result, wait: `Manual review: CI task #${task.number}. ${error.message}` };
+        }
         if (thread.comments.some(comment => comment.author?.type === "Bot" && comment.author.id === ACTIONS_BOT_ID &&
             comment.body.startsWith(marker({ ...item, kind: "review" }) + "\n"))) {
             return { ...result, wait: `Checked review in #${task.number}` };

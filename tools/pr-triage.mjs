@@ -3,7 +3,7 @@
 
 import path from "node:path";
 import {
-    MAX_CONTEXT_BYTES, digest, exactKeys, markdown, plain, readControls, readDetectedJson, readJson,
+    MAX_CONTEXT_BYTES, ThreadLimitError, digest, exactKeys, markdown, plain, readControls, readDetectedJson, readJson,
     readThread, requireValue, stageJsonForDetection, textList, writeJson,
 } from "./discussion-draft.mjs";
 import { api, ciLinks, collectQueue, currentTarget, queueSummary, requireScheduled, reserveWindow, reviewBudget, url } from "./pr-queue.mjs";
@@ -61,8 +61,11 @@ export async function freezeReview(github, commit, { pr, item }) {
     if (item.kind === "ci") return context;
     const { repository } = await github.graphql(conversation, { number: pr.number });
     const thread = repository?.pullRequest;
-    requireValue(thread?.id === pr.id && thread.headRefOid === item.head && thread.updatedAt === pr.updatedAt,
-        "The PR changed during evidence collection.");
+    requireValue(thread?.id === pr.id && typeof thread.headRefOid === "string" && typeof thread.updatedAt === "string",
+        "Missing or mismatched PR conversation metadata.");
+    if (thread.headRefOid !== item.head || thread.updatedAt !== pr.updatedAt) {
+        throw new IncompleteReview("The PR changed during evidence collection.");
+    }
     if (![thread.comments, thread.reviews, thread.reviewThreads].every(complete) ||
         thread.reviewThreads.nodes.some(group => !complete(group.comments))) {
         throw new IncompleteReview("The full PR conversation exceeds the review limits.");
@@ -107,7 +110,7 @@ export async function selectBatch(github, commit, rows, preview) {
             batch.push({ number, kind, head, snapshot });
             if (kind === "ci") ciTasks++;
         } catch (error) {
-            if (!(error instanceof IncompleteReview)) throw error;
+            if (!(error instanceof IncompleteReview || error instanceof ThreadLimitError)) throw error;
             row.item.wait = `Manual review: ${error.message}`;
         }
     }

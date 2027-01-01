@@ -88,7 +88,12 @@ function fixture(t) {
                     name: "main", target: { oid: state.base },
                 }, page: page(items) } };
             }
-            if (query.includes("ReviewConversation")) return { repository: { pullRequest: state.thread } };
+            if (query.includes("ReviewConversation")) {
+                const pr = state.pulls.find(item => item.number === variables.number);
+                const thread = pr.id === state.thread.id ? state.thread :
+                    { ...state.thread, id: pr.id, headRefOid: pr.headRefOid, updatedAt: pr.updatedAt };
+                return { repository: { pullRequest: thread } };
+            }
             if (query.includes("ReviewLabelTarget")) {
                 return { repository: { databaseId: REPOSITORY.id, isPrivate: false, defaultBranchRef: {
                     name: "main", target: { oid: state.base },
@@ -503,6 +508,71 @@ test("the inbox verifies jobs beyond page one and skips only a confirmed budget 
     jobs[100].conclusion = "failure";
     await assert.rejects(decisionArtifact(github, context, env), /checked review job/);
     assert.deepEqual(state.issues, []);
+});
+
+test("a push or comment during collection defers only the changed PR and still blocks a stale recheck", async t => {
+    for (const change of [{ headRefOid: old }, { updatedAt: "2020-12-01T12:01:00Z" }]) {
+        const { state, github, context, env, outputs, plan } = fixture(t);
+        state.pulls.push(pull(32));
+        assert.equal((await plan()).number, 31);
+        Object.assign(state.thread, change);
+        await assert.rejects(prepareReview(github, context, env), /PR changed/);
+        env.RUNNER_TEMP = path.join(env.RUNNER_TEMP, "next-pass");
+        await plan();
+        assert.deepEqual(JSON.parse(outputs.reviews).map(item => item.number), [32]);
+        assert.match(state.summary, /#31.*Manual review: The PR changed/);
+    }
+});
+
+test("oversized linked issues and existing CI tasks do not block other reviews or previews", async t => {
+    for (const ciTask of [false, true]) {
+        const { state, context, outputs, plan } = fixture(t);
+        state.pulls.push(pull(32));
+        state.pulls[0].closingIssuesReferences = page([{
+            id: "I_linked", number: 91, url: `${url}/issues/91`, repository: { nameWithOwner: "microsoft/TypeChat" },
+        }]);
+        state.issues.push({
+            id: "I_linked", number: 91, closed: false, locked: false, lastEditedAt: null,
+            author: ciTask ? bot : { __typename: "User", id: "U_author", login: "contributor" },
+            body: ciTask ? `<!-- typechat-pr-review:v1:31:${head}:ci -->\n\nCheck CI.` : "Bug report",
+        });
+        const body = ciTask ? "Reply" : "x".repeat(64000);
+        state.comments = Array.from({ length: ciTask ? 1001 : 17 }, (_, index) => ({
+            id: `IC_${index}`, url: `${url}/issues/91#issuecomment-${index}`, body, author: bot,
+            isMinimized: false, createdAt: updatedAt, updatedAt, lastEditedAt: null,
+        }));
+        if (ciTask) {
+            context.eventName = "workflow_dispatch";
+            await plan();
+            assert.match(state.summary, /#31.*Manual review: .*1,000-comment limit/);
+            assert.match(state.summary, /#32.*re-review/);
+            assert.deepEqual(outputs, {});
+            context.eventName = "schedule";
+        }
+        await plan();
+        assert.match(state.summary, /#31.*Manual review:/);
+        assert.deepEqual(JSON.parse(outputs.reviews).map(item => item.number), [32]);
+        assert.deepEqual(JSON.parse(outputs.tasks).map(item => item.number), [32]);
+    }
+});
+
+test("only thread limits are recoverable, not malformed evidence, API failures or missing policy", async t => {
+    const { state, github, outputs, plan } = fixture(t);
+    state.pulls.push(pull(32));
+    state.pulls[0].closingIssuesReferences = page([{
+        id: "I_linked", number: 91, url: `${url}/issues/91`, repository: { nameWithOwner: "microsoft/TypeChat" },
+    }]);
+    state.issues.push({ id: "I_linked", number: 91, locked: false, lastEditedAt: null, author: null, body: null });
+    await assert.rejects(plan, /Missing target body/);
+    const query = github.graphql;
+    github.graphql = async (operation, variables) => {
+        if (operation.includes("DiscussionPilotThread")) throw new Error("API access denied");
+        return query(operation, variables);
+    };
+    await assert.rejects(plan, /API access denied/);
+    github.rest.git.getTree = async () => ({ data: { truncated: false, tree: [] } });
+    await assert.rejects(plan, /GOALS\.md/);
+    assert.deepEqual(outputs, {});
 });
 
 test("incomplete conversation, stale feedback and tampered scans cannot yield a decision", async t => {

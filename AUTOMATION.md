@@ -539,8 +539,11 @@ produce a factual CI task without spending credits. Pending, missing or
 unsuccessful checks are not a pass. The independent [reviewer](./.github/workflows/pr-triage.md)
 uses the pinned policy, change set, linked issues, prior feedback and
 overlapping PRs. It inspects code and test coverage, never runs PR code,
-and submits no GitHub review. Oversized, incomplete or stale evidence is
-reported rather than approved. The checked recommendation is advisory.
+and submits no GitHub review. If a PR changes during collection or a linked
+issue or CI task exceeds the thread limits, the queue flags that PR for
+manual review and continues with the others. Policy and API failures still
+stop collection. Stale evidence cannot authorize publication. The checked
+recommendation is advisory.
 
 The PR reviewer pins `gpt-6.2-sol` with `max` reasoning. The separate
 threat scan uses the same model with its default effort. Other pilots keep
