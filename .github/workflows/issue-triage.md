@@ -17,6 +17,8 @@ if: &triage_event >-
   vars.TYPECHAT_ISSUE_TRIAGE_ENABLED == 'true' &&
   github.event.sender.type == 'User' && !github.event.issue.pull_request &&
   github.event.issue.state == 'open' && !github.event.issue.locked &&
+  !(github.event.issue.user && github.event.issue.user.type == 'Bot' && github.event.issue.user.id == 41898282 &&
+    startsWith(github.event.issue.body, '<!-- typechat-pr-review:v1:')) &&
   (github.event_name == 'issues' || (github.event_name == 'issue_comment' &&
     github.event.comment.user.type == 'User' &&
     !(github.event.comment.user.id == 25374553 && startsWith(github.event.comment.body, '/typechat '))))

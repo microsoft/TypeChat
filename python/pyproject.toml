@@ -45,6 +45,7 @@ examples = [
 ]
 
 [project.urls]
+Changelog = "https://github.com/microsoft/TypeChat/blob/main/python/CHANGELOG.md"
 Documentation = "https://github.com/microsoft/TypeChat#readme"
 Issues = "https://github.com/microsoft/TypeChat/issues"
 Source = "https://github.com/microsoft/TypeChat"

@@ -589,6 +589,12 @@ test("opted-in issue triage follows community conversations without interrupting
             assert.equal(evaluate(job.if, other), false);
             assert.notEqual(group(other), group(issue));
         }
+        const inbox = structuredClone(comment);
+        inbox.event.issue.body = "<!-- typechat-pr-review:v1:75:revision:review -->";
+        inbox.event.issue.user = { type: "Bot", id: 41898282 };
+        assert.equal(evaluate(job.if, inbox), false, "Human notes on a review task must not trigger issue triage");
+        inbox.event.issue.user = { type: "User", id: 42 };
+        assert.equal(evaluate(job.if, inbox), true, "Pasting a marker cannot hide an ordinary issue");
     }
 });
 
@@ -721,6 +727,6 @@ test("CI covers helper changes and compiles the agent workflows with the pinned 
         assert.ok(checks.on[event].paths.includes(".github/workflows/**"));
     }
     const compile = checks.jobs.compile.steps.find(step => step.name === "Validate and compile agent workflows");
-    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage issue-implementation --strict --no-check-update --no-logo/);
+    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage pr-triage issue-implementation --strict --no-check-update --no-logo/);
     assert.match(compile.run, /--action-tag 32ecafbc061c9af57e9361942099e381102ae304/);
 });
