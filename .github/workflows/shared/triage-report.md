@@ -2,13 +2,20 @@
 import-schema:
   kind:
     type: choice
-    options: [issue, discussion]
+    options: [issue, discussion, pr]
     required: true
+  prefix:
+    type: string
+    default: ""
+  scan-credits:
+    type: integer
+    minimum: 1
+    default: 25
 safe-outputs:
   threat-detection:
     continue-on-error: false
     report-as-issue: false
-    max-ai-credits: 25
+    max-ai-credits: ${{ github.aw.import-inputs.scan-credits }}
     engine:
       id: copilot
       env:
@@ -25,7 +32,7 @@ safe-outputs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: typechat-${{ github.aw.import-inputs.kind }}-triage-${{ github.run_attempt }}
+          name: typechat-${{ github.aw.import-inputs.kind }}-triage-${{ github.aw.import-inputs.prefix }}${{ github.run_attempt }}
           path: ${{ runner.temp }}/typechat-${{ github.aw.import-inputs.kind }}-triage
       - name: Validate and stage the exact report for detection
         id: stage
@@ -59,7 +66,7 @@ safe-outputs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: success() && steps.stage.outcome == 'success' && steps.detection_agentic_execution.outcome == 'success'
         with:
-          name: typechat-triage-scan-${{ github.run_attempt }}
+          name: typechat-triage-scan-${{ github.aw.import-inputs.prefix }}${{ github.run_attempt }}
           path: ${{ runner.temp }}/typechat-triage-scan/scan.json
           if-no-files-found: error
           overwrite: false
@@ -77,7 +84,7 @@ post-steps:
     if: success()
     uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
     with:
-      name: typechat-${{ github.aw.import-inputs.kind }}-triage-${{ github.run_attempt }}
+      name: typechat-${{ github.aw.import-inputs.kind }}-triage-${{ github.aw.import-inputs.prefix }}${{ github.run_attempt }}
       path: ${{ github.aw.import-inputs.kind }}-triage.json
       if-no-files-found: error
       overwrite: false

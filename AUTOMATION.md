@@ -82,7 +82,8 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | Prepared, not live-verified | [Public proposal rounds](#public-proposal-rounds-prepared) | Owner-triggered Issue proposals, visible-version acceptance/build commands, and preserved legacy review mode. Requires review, merge, and controlled owner-commanded live verification. |
 | 2026-12-21 | [Event-driven issue triage](#event-driven-issue-triage) | Merged via [#583](https://github.com/microsoft/TypeChat/pull/583) and enabled with owner authorization. [Run 51156474992](https://github.com/microsoft/TypeChat/actions/runs/51156474992) produced a checked assessment on 2026-12-22. |
 | 2026-12-28 | [Discussion support](#event-driven-discussion-support) | Merged via [#585](https://github.com/microsoft/TypeChat/pull/585); [post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/51713860146) passed. Read-only Q&A and General assessments enabled with owner authorization. First live assessment pending. |
-| Prepared, default-off | [Discussion owner mentions](#optional-discussion-owner-mentions) | A separate notification for a checked reply suggestion or maintainer decision. Not enabled or live-verified. |
+| 2026-12-28 | [Discussion owner mentions](#optional-discussion-owner-mentions) | Merged via [#614](https://github.com/microsoft/TypeChat/pull/614). [Post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/52396609719) passed. Both gates verified on after separate owner approval; live delivery not yet verified. |
+| Prepared, default-off | [PR review inbox](#pr-review-inbox) | A [one-time read-only preview](https://github.com/microsoft/TypeChat/actions/runs/53045560104) verified review and detection on #601. Scheduled admission, issue publication and PR labeling remain off and unverified live. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -479,13 +480,14 @@ gh-aw **v0.93.5**. Maintainers should regenerate and commit the
 [compiled assessment](./.github/workflows/backlog-assessment.lock.yml),
 [compiled discussion drafter](./.github/workflows/discussion-draft.lock.yml),
 [compiled issue triage](./.github/workflows/issue-triage.lock.yml),
-[compiled Discussion support](./.github/workflows/discussion-triage.lock.yml), and
+[compiled Discussion support](./.github/workflows/discussion-triage.lock.yml),
+[compiled independent PR reviewer](./.github/workflows/pr-triage.lock.yml), and
 the [compiled implementation pilot](./.github/workflows/issue-implementation.lock.yml), with
 [compiler action pins](./.github/aw/actions-lock.json) together, rather than
 edit the generated workflow directly:
 
 ```shell
-gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
+gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage pr-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
 ```
 
 The action reference above pins the v0.93.5 runtime. Keep the compiler pin file
@@ -505,6 +507,125 @@ The assessment itself remains report-only and does not change existing
 maintenance and deployment workflows. The separate
 [Copilot review rule](#github-copilot-pr-reviews) is enabled. Changes to stricter
 human-review enforcement remain a separate owner decision.
+
+## PR review inbox
+
+**Prepared, not enabled.** This pilot is separate from automatic Copilot
+reviews. It uses [ordinary TypeChat issues](https://github.com/microsoft/TypeChat/issues?q=is%3Aissue%20is%3Aopen%20label%3Apr-review%20assignee%3Arobgruen)
+for decisions, not a separate Project. Issues, comments, Actions logs and
+artifacts are public. Do not copy private deliberations, credentials or
+sensitive findings into them. Use [private security reporting](./SECURITY.md)
+when appropriate.
+
+### Selection and review
+
+The [queue](./.github/workflows/pr-review.yml) checks open PRs against `main`
+at **6:17 AM and 6:17 PM Pacific** (including daylight saving time). GitHub
+may delay a scheduled run. A PR must be quiet for 30 minutes. Drafts, bots,
+the owner's own PRs, locked or conflicting PRs and revisions already approved
+or awaiting contributor changes are not sent to the reviewer.
+
+The [selector](./tools/pr-queue.mjs) compares the owner's last decision with
+the current commit. An old change request does not block a re-review. P1 is
+an updated submission, P2 a fix with test changes, P3 other new work and P4
+documentation or refactoring. A maintainer can override this order with one
+`P0` through `P4` label on the PR, reserving P0 for critical regressions.
+Older activity goes first within each priority. These are routing hints, not
+acceptance criteria or a judgment on contributors.
+
+The queue checks the latest Node.js and Python PR workflows for the actual
+head SHA, fork and branch, not the combined status. `action_required` can
+produce a factual CI task without spending credits. Pending, missing or
+unsuccessful checks are not a pass. The independent [reviewer](./.github/workflows/pr-triage.md)
+uses the pinned policy, change set, linked issues, prior feedback and
+overlapping PRs. It inspects code and test coverage, never runs PR code,
+and submits no GitHub review. If a PR changes during collection or a linked
+issue or CI task exceeds the thread limits, the queue flags that PR for
+manual review and continues with the others. Policy and API failures still
+stop collection. Stale evidence cannot authorize publication. The checked
+recommendation is advisory.
+
+The PR reviewer pins `gpt-6.2-sol` with `max` reasoning. The separate
+threat scan uses the same model with its default effort. Other pilots keep
+their existing models. The pinned compiler lacks GPT-6.2 Sol pricing, so the PR workflow
+supplies [Copilot's default-tier rates](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing)
+for credit accounting. Long-context pricing and actual token usage can vary.
+
+### Rollout and cost
+
+1. After merge, the owner can manually run **TypeChat PR review queue** on
+   `main` for a metadata-only preview. This never calls a model or publishes.
+   Before enabling inference, [verify Actions model access](https://github.github.com/gh-aw/reference/billing/#ai-inference).
+   The [December 31 preview](https://github.com/microsoft/TypeChat/actions/runs/53045560104)
+   verified GPT-6.2 Sol with maximum reviewer effort and a separate scan
+   on one PR. No fallback is configured. The preview did not run the scheduler.
+2. With explicit owner authorization for spending, set the repository Actions
+   variable `TYPECHAT_PR_REVIEW_ENABLED=true`. Both passes share a **10,000
+   AI-credit daily safety limit** (Pacific time), not a fixed number of reviews.
+   Before each review the scheduler reserves 500 credits for the reviewer
+   and 25 for the scan. After a checked result, it counts the combined usage
+   rounded up and releases the unused balance. Failed or unmetered reviews
+   retain the full reservation. A PR that cannot fit waits for a later pass.
+   These controls are not a billing guarantee. Do not delete reservation or
+   usage artifacts to retry a run. No extra paid reruns.
+   Check the Actions summaries first. With the inbox off, a retained decision
+   (requested: 30 days) suppresses another review of that PR and head only
+   if the scheduled queue on `main` successfully checked and exported it on
+   the first attempt. A matching artifact name alone is not proof of review.
+   Unconfirmed write intents still block automatic retries.
+3. Only after separate approval for public writes, create the `pr-review`
+   label, verify the owner can be assigned, and set
+   `TYPECHAT_PR_REVIEW_ISSUES_ENABLED=true`. This requires fresh checked
+   evidence, not publication of an old preview. Verify assignment, mention,
+   link and duplicate suppression on a genuine eligible submission.
+4. To opt into [PR labeling](#pr-labels) after separate owner approval, set
+   `TYPECHAT_PR_REVIEW_LABELS_ENABLED=true`. This requires the review gate,
+   not the issue gate. Verify the first label write on an eligible PR.
+5. Remove either write variable to pause that action, or the review variable
+   to stop both. Cancel in-flight runs too. A manual preview never writes.
+   Record confirmed activation and first live results separately.
+
+### PR labels
+
+The reviewer suggests missing labels with a reason for each, or none if the
+evidence is unclear. Suggestions appear in the checked review even when label
+writes are off. Only the trusted writer can apply them, and only to the
+reviewed PR, not the `pr-review` issue. It rechecks the head and available
+labels, adds only missing names and verifies GitHub's response. It never
+creates, removes or replaces labels. CI-only tasks do not label PRs.
+
+- `breaking-change` flags a compatibility risk, including changes to defaults,
+  validation or repair. `migration-required` means existing callers need to
+  change code or configuration. The reviewer also checks the affected
+  packages' changelog entries for breaking changes.
+- `Language: Python`, `Language: TypeScript`, `Bug`, `Documentation`, `Website`,
+  `dependencies`, `github_actions` and `experimental` describe the change.
+  Priority and disposition labels remain manual.
+
+Each label write has its own reservation for the PR and head commit, whether
+or not the inbox is enabled. Switching modes does not retry a reserved label
+write. If a new issue or CI follow-up is due, it can still publish the checked
+review with a reminder to verify the missing labels manually. If labeling fails
+or the result is uncertain, inspect the PR and the retained intent before
+recovery. The inbox issue may already have been published.
+
+### Issue lifecycle
+
+The [trusted writer](./tools/pr-inbox.mjs) rechecks the same PR, evidence
+and successful scan before posting. It assigns and mentions `@robgruen` once
+in a new issue for each actionable PR revision. An open CI task can receive
+the checked review as a comment after CI passes, without another mention.
+There is no automatic authorization of CI, approval, change request or merge.
+Human comments on these bot tasks do not start the ordinary issue triage agent.
+
+Leave notes or close the task as usual. Closing it does not change the PR
+or invite another task for the same commit. A later revision can get a new
+issue. Each new task uses a [native closing link](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)
+so GitHub can close linked tasks on merge into `main` without editing the
+contributor's PR. At ten linked issues, review manually. An unmerged closure
+is not a merge. If a write or link is uncertain, inspect the issue, its
+Development sidebar and the retained 30-day intent; reconcile manually
+instead of rerunning or deleting the intent.
 
 ## Event-driven issue triage
 
@@ -584,11 +705,12 @@ issues.
 
 ### Optional Discussion owner mentions
 
-**Prepared, not enabled.** The separate [notification workflow](./.github/workflows/discussion-notify.yml)
+**Enabled on 2026-12-28 at 22:15 UTC.** The separate [notification workflow](./.github/workflows/discussion-notify.yml)
 requires both the support gate and `TYPECHAT_DISCUSSION_MENTIONS_ENABLED=true`.
-Enable the latter only after review, merge and separate owner approval for
-public comments. Leave it unset or `false` to keep assessments read-only.
-Cancel pending notification runs as well when stopping work in progress.
+Both settings were verified on GitHub. The first public mention and email
+delivery still need live verification. Remove the mentions variable or set it
+to `false` to pause notifications without stopping assessments. Cancel pending
+notification runs as well. Re-enable only with owner approval for public comments.
 
 Only a checked **Reply suggested** or **Maintainer judgment needed** report
 can request a notification. A trusted writer mentions `@robgruen` in one
