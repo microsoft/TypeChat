@@ -25,6 +25,27 @@ function schemasOf(schema: Record<string, z.ZodType>): string {
     return text;
 }
 
+/** Checks that Zod and the emitted type of each schema, inline and with names, agree on the inputs. */
+function assertInputs(name: string, schemas: Record<string, z.ZodType>[], valid: unknown[], invalid: unknown[]): void {
+    const inputs = [...valid.map(input => ({ input, accepted: true })), ...invalid.map(input => ({ input, accepted: false }))];
+    for (const schema of schemas) {
+        const checks = inputs.map(({ input, accepted }, index) => {
+            const text = JSON.stringify(input);
+            assert.equal(schema[name].safeParse(input).success, accepted, text);
+            return `const input${index}: Accepts<${text}> = ${accepted};`;
+        });
+        generatedSchemas.push(`${getZodSchemaAsTypeScript(schema)}
+            type Accepts<T> = [T] extends [${name}] ? true : false;
+            ${checks.join("\n")}
+        `);
+    }
+}
+
+/** The types of Zod 4.4.3 reject a nested union when one of its branches does not declare the outer tag. */
+function asBranch(type: z.ZodType): any {
+    return type;
+}
+
 function assertSchemasCompile(schemas: readonly string[]): void {
     const directory = mkdtempSync(join(tmpdir(), "typechat-zod-schema-"));
     try {
@@ -343,6 +364,37 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("describes a prefaulted input the same way as a defaulted input", () => {
+            let calls = 0;
+            const Label = z.object({ text: z.string() });
+            const Size = z.enum(["small", "large"]);
+            const Order = z.object({
+                id: z.string(),
+                count: z.number().prefault(() => { calls++; return 1; }).describe("Items to send"),
+                label: Label.prefault({ text: "none" }).readonly(),
+                note: z.string().prefault(" none ").transform(value => { calls++; return value.trim(); }),
+                sizes: z.array(Size.prefault("small")),
+            });
+            const out = getZodSchemaAsTypeScript({ Label, Order });
+            assert.equal(calls, 0, "schema emission must not evaluate prefaults or transforms");
+            assert.match(out, /\/\/ Items to send\s+count\?: number;/);
+            assert.match(out, /label\?: Readonly<Label>;/);
+            assert.match(out, /note\?: string;/);
+            assert.match(out, /sizes: \("small" \| "large"\)\[\];/);
+            const input = { id: "example", sizes: ["large"] };
+            assert.deepEqual(Order.parse(input), { ...input, count: 1, label: { text: "none" }, note: "none" });
+            assert.ok(!Order.safeParse({ ...input, count: true }).success);
+            assert.ok(!Order.safeParse({ ...input, sizes: ["medium"] }).success);
+            generatedSchemas.push(`${out}
+                const minimal: Order = { id: "example", sizes: ["large"] };
+                const full: Order = { ...minimal, count: 2, label: { text: "yes" }, note: "ok" };
+                // @ts-expect-error prefaulted inputs still have a type
+                const invalid: Order = { ...minimal, count: true };
+                // @ts-expect-error array elements keep the prefaulted input type
+                const invalidSize: Order = { ...minimal, sizes: ["medium"] };
+            `);
+        });
+
         it("keeps named references and defaulted input precedence without evaluating the output side", () => {
             const Choice = z.union([z.string(), z.number()]).default("fallback");
             const Fields = z.object({
@@ -443,6 +495,678 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(out, /kind: "dog"/);
         });
 
+        it("requires a tag that Zod needs to select a branch", () => {
+            const Add = z.object({ kind: z.literal("add").prefault("add"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove").default("remove"), id: z.string() });
+            const Action = z.discriminatedUnion("kind", [Add, Remove]);
+            for (const input of [{ amount: 5 }, { id: "x" }]) {
+                assert.ok(!Action.safeParse(input).success);
+                assert.ok(z.union([Add, Remove]).safeParse(input).success);
+            }
+            assert.deepEqual(Action.parse({ kind: "add", amount: 5 }), { kind: "add", amount: 5 });
+            const assignments = `
+                const add: Action = { kind: "add", amount: 5 };
+                const remove: Action = { kind: "remove", id: "x" };
+                // @ts-expect-error no branch is selected without the tag
+                const untaggedAdd: Action = { amount: 5 };
+                // @ts-expect-error no branch is selected without the tag
+                const untaggedRemove: Action = { id: "x" };
+            `;
+            const inline = getZodSchemaAsTypeScript({ Action });
+            assert.match(inline, /kind: "add";\s+amount: number;/);
+            assert.match(inline, /kind: "remove";\s+id: string;/);
+            generatedSchemas.push(inline + assignments);
+
+            // The same objects accept a missing tag on their own and in a regular union.
+            const named = getZodSchemaAsTypeScript({ Add, Remove, Action, Either: z.union([Add, Remove]) });
+            assert.match(named, /type Action = Add & \{ kind: "add"; \} \| Remove & \{ kind: "remove"; \};/);
+            assert.match(named, /type Either = Add \| Remove;/);
+            generatedSchemas.push(`${named}${assignments}
+                const alone: Add = { amount: 5 };
+                const either: Either[] = [{ amount: 5 }, { id: "x" }];
+            `);
+
+            // A missing tag can still select the one branch that accepts it.
+            const Selectable = z.discriminatedUnion("kind", [
+                z.object({ kind: z.literal("add").optional(), amount: z.number() }),
+                z.object({ kind: z.literal("remove"), id: z.string() }),
+            ]);
+            assert.deepEqual(Selectable.parse({ amount: 5 }), { amount: 5 });
+            assert.ok(!Selectable.safeParse({ id: "x" }).success);
+            generatedSchemas.push(`${getZodSchemaAsTypeScript({ Action: Selectable })}
+                const untaggedAdd: Action = { amount: 5 };
+                // @ts-expect-error a missing tag selects the other branch
+                const untaggedRemove: Action = { id: "x" };
+            `);
+
+            // Zod versions differ on a prefault in only one branch, so follow the installed version.
+            const Lone = z.discriminatedUnion("kind", [Add, z.object({ kind: z.literal("remove"), id: z.string() })]);
+            const selectsAdd = Lone.safeParse({ amount: 5 }).success;
+            assert.match(schemaOf("Lone", Lone), selectsAdd ? /kind\?: "add";/ : /kind: "add";/);
+
+            // With a fallback, Zod tries the branches when the tag selects none.
+            const Fallback = z.discriminatedUnion("kind", [Add, Remove], { unionFallback: true });
+            assert.ok(Fallback.safeParse({ amount: 5 }).success);
+            assert.match(getZodSchemaAsTypeScript({ Add, Remove, Fallback }), /type Fallback = Add \| Remove;/);
+        });
+
+        it("requires the tags of a nested discriminated union", () => {
+            const Circle = z.object({ kind: z.literal("shape").prefault("shape"), type: z.literal("circle").prefault("circle"), r: z.number() });
+            const Square = z.object({ kind: z.literal("shape").prefault("shape"), type: z.literal("square").prefault("square"), side: z.number() });
+            const Shape = z.discriminatedUnion("type", [Circle, Square]);
+            const Text = z.object({ kind: z.literal("text").prefault("text"), text: z.string() });
+            const Item = z.discriminatedUnion("kind", [Shape, Text.readonly()]);
+            assert.ok(Shape.safeParse({ type: "circle", r: 1 }).success);
+            assert.ok(Item.safeParse({ kind: "shape", type: "circle", r: 1 }).success);
+            assert.ok(!Item.safeParse({ type: "circle", r: 1 }).success);
+            assert.ok(!Item.safeParse({ kind: "shape", r: 1 }).success);
+            assert.ok(!Item.safeParse({ text: "x" }).success);
+            const inline = getZodSchemaAsTypeScript({ Item });
+            assert.match(inline, /type Item = \{\s+kind: "shape";\s+type: "circle";/);
+            const named = getZodSchemaAsTypeScript({ Circle, Square, Shape, Text, Item });
+            assert.match(named, /type Item = Shape & \{ kind: "shape"; \} \| Readonly<Text & \{ kind: "text"; \}>;/);
+            generatedSchemas.push(`${named}
+                const shape: Shape = { type: "circle", r: 1 };
+            `);
+            for (const out of [inline, named]) {
+                generatedSchemas.push(`${out}
+                    const items: Item[] = [{ kind: "shape", type: "circle", r: 1 }, { kind: "text", text: "x" }];
+                    // @ts-expect-error the outer tag is missing
+                    const noKind: Item = { type: "circle", r: 1 };
+                    // @ts-expect-error the inner tag is missing
+                    const noType: Item = { kind: "shape", r: 1 };
+                    // @ts-expect-error the tag of a readonly branch is missing
+                    const noText: Item = { text: "x" };
+                `);
+            }
+        });
+
+        it("requires a nested tag that has no literal values of its own", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Square = z.object({ kind: z.string().optional(), type: z.literal("square"), side: z.number() });
+            const Text = z.object({ kind: z.literal("text"), text: z.string() });
+            const Item = z.discriminatedUnion("kind", [z.discriminatedUnion("type", [Circle, Square]), Text]);
+            assert.ok(Item.safeParse({ kind: "shape", type: "square", side: 1 }).success);
+            assert.ok(!Item.safeParse({ type: "square", side: 1 }).success);
+            const out = getZodSchemaAsTypeScript({ Square, Item });
+            assert.match(out, /Square & \{ kind: "shape"; \}/);
+            generatedSchemas.push(`${out}
+                const square: Item = { kind: "shape", type: "square", side: 1 };
+                // @ts-expect-error the outer tag is missing
+                const noKind: Item = { type: "square", side: 1 };
+            `);
+        });
+
+        it("limits an outer tag that a nested branch leaves open", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text"), text: z.string() });
+            const side = { type: z.literal("square"), side: z.number() };
+            const squares = [
+                z.object(side), // no outer tag at all
+                z.object({ kind: z.string(), ...side }),
+                z.object({ kind: z.string().optional(), ...side }),
+                z.object(side).readonly(),
+                z.object(side).transform(value => value),
+            ];
+            for (const Square of squares) {
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), Text]);
+                assert.ok(Item.safeParse({ kind: "shape", type: "square", side: 1 }).success);
+                assert.ok(!Item.safeParse({ type: "square", side: 1 }).success);
+                assert.ok(!Item.safeParse({ kind: "other", type: "square", side: 1 }).success);
+                const inline = getZodSchemaAsTypeScript({ Item });
+                assert.match(inline, /kind: "shape";\s+type: "square";|side: number;\s+\} & \{ kind: "shape"; \}/);
+                const named = getZodSchemaAsTypeScript({ Square, Item });
+                assert.match(named, /\| Square & \{ kind: "shape"; \} \|/);
+                const all = getZodSchemaAsTypeScript({ Circle, Square, Shape, Text, Item });
+                assert.match(all, /type Item = Shape & \{ kind: "shape"; \} \| Text;/);
+                for (const out of [inline, named, all]) {
+                    generatedSchemas.push(`${out}
+                        const items: Item[] = [{ kind: "shape", type: "square", side: 1 }, { kind: "shape", type: "circle", r: 1 }];
+                        const untagged = { type: "square" as const, side: 1 };
+                        // @ts-expect-error the outer tag is missing
+                        const noKind: Item = untagged;
+                        const unknownTag = { kind: "other", type: "square" as const, side: 1 };
+                        // @ts-expect-error no outer branch has this tag
+                        const otherKind: Item = unknownTag;
+                    `);
+                }
+            }
+        });
+
+        it("respects a branch that rejects unknown keys when it does not declare the outer tag", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text"), text: z.string() });
+            const side = { type: z.literal("square"), side: z.number() };
+            const strict = z.strictObject(side);
+            const circle = { kind: "shape", type: "circle", r: 1 };
+            const square = { type: "square", side: 1 };
+            const taggedSquare = { kind: "shape", ...square };
+            const nest = (Square: z.ZodType, first: z.ZodType = Circle): Record<string, z.ZodType>[] => {
+                const Shape = z.discriminatedUnion("type", [asBranch(first), asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), Text]);
+                return [{ Item }, { Square, Item }, { Shape, Item }, { Circle, Square, Shape, Text, Item }];
+            };
+            for (const Square of [strict, strict.readonly(), strict.transform(value => value), z.object(side).catchall(z.number())]) {
+                assertInputs("Item", nest(Square), [circle], [taggedSquare, square]);
+                // Here a missing tag selects the nested union, and the square accepts that.
+                assertInputs("Item", nest(Square, Circle.partial({ kind: true })), [circle, square], [taggedSquare]);
+            }
+            const kind = z.string().min(1);
+            for (const Square of [
+                z.object(side), z.looseObject(side),
+                ...[z.string(), kind, kind.default("x"), kind.transform(value => value), z.union([z.number(), kind]), z.lazy(() => kind)]
+                    .map(catchall => z.object(side).catchall(catchall)),
+            ]) {
+                assertInputs("Item", nest(Square), [circle, taggedSquare], [square, { ...taggedSquare, kind: "text" }]);
+            }
+
+            // Like in every emitted type, a check is not visible here.
+            assert.match(schemaOf("Item", nest(z.object(side).catchall(kind.min(10)))[0].Item), /kind: "shape";\s+type: "square";/);
+            assert.match(schemasOf(nest(strict)[1]), /Square & \{ kind: never; \}/);
+        });
+
+        it("does not run the catchall of a branch", () => {
+            let calls = 0;
+            const called = <T>(value: T): T => { calls++; return value; };
+            const catchalls = [
+                z.string().refine(() => called(true)),
+                z.string().transform(value => called(value)),
+                z.string().default(() => called("x")),
+                z.lazy(() => called(z.string())),
+                z.union([z.number({ error: () => called("not a number") }), z.boolean()]),
+            ];
+            for (const catchall of catchalls) {
+                const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle") });
+                const Square = z.object({ type: z.literal("square") }).catchall(catchall);
+                const Shape = z.discriminatedUnion("type", [Circle, asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), z.object({ kind: z.literal("text") })]);
+                for (const schema of [{ Item }, { Square, Item }, { Shape, Item }] as Record<string, z.ZodType>[]) {
+                    schemasOf(schema);
+                }
+            }
+            assert.equal(calls, 0);
+        });
+
+        it("renders a recursive branch that rejects the outer tag with any choice of names", () => {
+            const Leaf = z.object({ group: z.literal("node"), type: z.literal("leaf"), v: z.number() });
+            const Folder = z.strictObject({ type: z.literal("folder"), get items(): z.ZodType { return z.array(Item); } });
+            const Node = z.discriminatedUnion("type", [Leaf, asBranch(Folder)]);
+            const Item: z.ZodType = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("note") })]);
+            const leaf = { group: "node", type: "leaf", v: 1 };
+            const folder = (...items: unknown[]) => ({ type: "folder", items });
+            const valid = [folder(), folder(leaf, { group: "note" })];
+            const invalid = [folder(folder()), folder({ group: "other" }), folder({ group: "node", ...folder() })];
+            assertInputs("Folder", [{ Folder }, { Folder, Item }, { Folder, Node }, { Folder, Node, Item }], valid, invalid);
+            assertInputs("Node", [{ Node }, { Leaf, Node }, { Node, Item }, { Leaf, Folder, Node, Item }], [leaf, ...valid], invalid);
+            assert.match(schemasOf({ Node }), /items: \(NodeTagged \| /);
+        });
+
+        it("finds the way back to a type without a name through every kind of field", () => {
+            const fields: ((item: z.ZodType) => z.ZodType)[] = [
+                item => z.array(item), item => z.tuple([item]), item => z.tuple([]).rest(item), item => z.record(z.string(), item),
+                item => z.map(z.string(), item), item => z.map(item, z.string()), item => z.set(item), item => z.object({ item }),
+                item => z.union([item, z.null()]), item => z.intersection(item, z.object({})), item => z.intersection(z.object({}), item),
+                item => item.optional(), item => item.nullable(), item => item.readonly(), item => item.transform(value => value),
+                item => item.default({}), item => item.prefault({}),
+            ];
+            for (const field of fields) {
+                const Leaf = z.object({ group: z.literal("node"), type: z.literal("leaf") });
+                const Folder = z.strictObject({ type: z.literal("folder"), get content(): z.ZodType { return field(Item); } });
+                const Node = z.discriminatedUnion("type", [Leaf, asBranch(Folder)]);
+                const Item: z.ZodType = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("note") })]);
+                assert.match(schemasOf({ Box: z.object({ item: Item }), Node }), /item: NodeTagged \| /);
+            }
+        });
+
+        it("renders three types that lead to each other through branches that reject the outer tag", () => {
+            const types: Record<string, z.ZodType> = {};
+            for (const [name, next] of [["A", "B"], ["B", "C"], ["C", "A"]]) {
+                const Leaf = z.object({ group: z.literal("in"), type: z.literal("leaf") });
+                const Step = z.strictObject({ type: z.literal(name), get next(): z.ZodType { return z.array(types[`Item${next}`]); } });
+                const Node = z.discriminatedUnion("type", [Leaf, asBranch(Step)]);
+                const Item = z.discriminatedUnion("group", [asBranch(Node), z.object({ group: z.literal("end") })]);
+                Object.assign(types, { [`Step${name}`]: Step, [`Node${name}`]: Node, [`Item${name}`]: Item });
+            }
+            const step = (type: string, ...next: unknown[]) => ({ type, next });
+            const schemas = ["StepA", "StepB", "NodeA", "NodeB", "ItemA", "ItemB"].map(name => ({ [name]: types[name], NodeA: types.NodeA }));
+            assertInputs("NodeA", [...schemas, types], [step("A", { group: "in", type: "leaf" }, { group: "end" })], [step("A", step("B")), step("B")]);
+        });
+
+        it("renders a branch that rejects the outer tag when an optional wrapper of the union has a name", () => {
+            const Red = z.object({ cat: z.literal("color"), op: z.literal("red") });
+            const End = z.object({ cat: z.literal("end") });
+            const red = { cat: "color", op: "red" };
+            const end = { cat: "end" };
+            const cases: [(action: z.ZodType) => z.ZodType, (maybe: z.ZodType) => z.ZodType, (value: unknown) => unknown][] = [
+                [action => action.optional(), maybe => maybe, value => value],
+                [action => action.exactOptional(), maybe => maybe, value => value],
+                [action => action.optional(), maybe => z.tuple([maybe]), value => [value]],
+                [action => action.optional(), maybe => z.object({ child: maybe }), child => ({ child })],
+            ];
+            for (const [wrap, field, hold] of cases) {
+                const Loop = z.strictObject({ op: z.literal("loop"), get then(): z.ZodType { return field(Maybe); } });
+                const Pair = z.discriminatedUnion("op", [Red, asBranch(Loop)]);
+                const Action = z.discriminatedUnion("cat", [asBranch(Pair), End]);
+                const Maybe: z.ZodType = wrap(Action);
+                const Box = z.object({ action: Action });
+                const loop = (value: unknown) => ({ op: "loop", then: hold(value) });
+                assertInputs("Pair", [{ Pair, Maybe }, { Pair, Maybe, Box }, { Pair, Box, Maybe }],
+                    [red, loop(red), loop(end)], [end, loop(loop(end)), loop({ cat: "color", ...loop(end) })]);
+            }
+        });
+
+        it("declares the limited form of a named union once", () => {
+            const nest = (depth: number) => {
+                const Red = z.object({ cat: z.literal("color"), op: z.literal("red") });
+                const End = z.object({ cat: z.literal("end") });
+                const types: Record<string, z.ZodType> = {};
+                let Item: z.ZodType = End;
+                for (let i = 1; i <= depth; i++) {
+                    const Node = types[`Node${i}`] = z.discriminatedUnion("op", [Red, asBranch(z.strictObject({ op: z.literal("pair"), a: Item, b: Item }))]);
+                    Item = z.discriminatedUnion("cat", [asBranch(Node), End]);
+                }
+                return { ...types, Item };
+            };
+            const end = { cat: "end" };
+            const pair = { op: "pair", a: end, b: end };
+            assertInputs("Item", [nest(1), nest(4)], [end, { cat: "color", op: "red" }], [pair, { cat: "color", ...pair }]);
+            // Each union uses the one before it twice, so writing them in place would double the text every time.
+            assert.ok(getZodSchemaAsTypeScript(nest(4)).length < 2_000);
+            assert.ok(getZodSchemaAsTypeScript(nest(12)).length < 5_000);
+        });
+
+        it("gives each limited form of a named union a name that is free", () => {
+            const Red = z.object({ cat: z.literal("color"), kind: z.literal("paint"), op: z.literal("red") });
+            const Pair = z.discriminatedUnion("op", [Red, asBranch(z.strictObject({ op: z.literal("skip") }))]);
+            const ByCat = z.discriminatedUnion("cat", [asBranch(Pair), z.object({ cat: z.literal("end") })]);
+            const ByKind = z.discriminatedUnion("kind", [asBranch(Pair), z.object({ kind: z.literal("end") })]);
+            const PairTagged = z.object({ pair: Pair, again: ByCat });
+            const out = schemasOf({ Pair, ByCat, ByKind, PairTagged });
+            assert.match(out, /type ByCat = PairTagged2 \| /);
+            assert.match(out, /type ByKind = PairTagged3 \| /);
+            assert.match(out, /interface PairTagged \{\s+pair: Pair;\s+again: ByCat;/);
+            assert.match(out, /type PairTagged2 = [^;]+;[^;]+;[^;]+;\s+\} \| \{\s+cat: never;\s+op: "skip";\s+\};/);
+            assert.match(out, /type PairTagged3 = [^;]+;[^;]+;[^;]+;\s+\} \| \{\s+kind: never;\s+op: "skip";\s+\};/);
+        });
+
+        it("reads the values of a union only for a tag", () => {
+            let reads = 0;
+            const Size = z.union([z.literal("small"), z.literal("large")]);
+            const values = Size._zod.values;
+            Object.defineProperty(Size._zod, "values", { get: () => { reads++; return values; } });
+            schemasOf({ Order: z.object({ size: Size, sizes: z.array(Size) }) });
+            assert.equal(reads, 0);
+        });
+
+        it("rejects an explicit undefined tag when Zod does", () => {
+            const optional = z.object({ kind: z.literal("b").optional(), b: z.number() });
+            const prefault = z.object({ kind: z.literal("b").prefault("b"), b: z.number() });
+            const tag = z.literal(["a", undefined]);
+            for (const kind of [tag.prefault("a"), tag.prefault("a").readonly(), tag.default("a").nullable(), tag.optional(), tag, z.literal("a").prefault("a")]) {
+                for (const B of [optional, prefault]) {
+                    for (const options of [undefined, { unionFallback: true }]) {
+                        const A = z.object({ kind, a: z.number() });
+                        const T = z.discriminatedUnion("kind", [A, B], options);
+                        let accepted: boolean[] = [];
+                        try {
+                            accepted = [{ kind: undefined, a: 1 }, { kind: undefined, b: 1 }].map(input => T.safeParse(input).success);
+                        }
+                        catch {
+                            continue; // Zod 4.4.3 throws when two branches accept a missing tag
+                        }
+                        for (const schema of [{ T }, { A, B, T }] as Record<string, z.ZodType>[]) {
+                            generatedSchemas.push(`${getZodSchemaAsTypeScript(schema)}
+                                const tagged: T = { kind: "a", a: 1 };
+                                ${accepted[0] ? "" : "// @ts-expect-error Zod does not select this branch"}
+                                const untaggedA: T = { kind: undefined, a: 1 };
+                                ${accepted[1] ? "" : "// @ts-expect-error Zod does not select this branch"}
+                                const untaggedB: T = { kind: undefined, b: 1 };
+                            `);
+                        }
+                    }
+                }
+            }
+        });
+
+        it("does not limit the tag of a union with a fallback", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const side = { type: z.literal("square"), side: z.number() };
+            for (const Square of [z.object({ kind: z.string(), ...side }), z.object(side)]) {
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                // Only Text accepts a missing tag, but Zod tries every branch for an unknown one.
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), Text], { unionFallback: true });
+                assert.ok(Item.safeParse({ kind: "other", type: "square", side: 1 }).success);
+                assert.ok(Item.safeParse({ text: "x" }).success);
+                const inline = getZodSchemaAsTypeScript({ Item });
+                const named = getZodSchemaAsTypeScript({ Square, Item });
+                for (const out of [inline, named]) {
+                    generatedSchemas.push(`${out}
+                        const unknownTag = { kind: "other", type: "square" as const, side: 1 };
+                        const items: Item[] = [unknownTag, { kind: "shape", type: "square", side: 1 }, { text: "x" }];
+                    `);
+                }
+            }
+        });
+
+        it("accepts the same tags in a named branch and in an inline branch", () => {
+            const circle = { type: z.literal("circle"), r: z.number() };
+            const side = { type: z.literal("square"), side: z.number() };
+            const Text = z.object({ kind: z.literal("text"), text: z.string() });
+            const square = { type: "square", side: 1 };
+            const getSchemas = (Circle: any, Square: any): Record<string, z.ZodType>[] => {
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                const Item = z.discriminatedUnion("kind", [Shape, Text]);
+                return [{ Item }, { Square, Item }, { Circle, Square, Shape, Text, Item }];
+            };
+
+            // The tag has the values that lead to the nested union and also its own type.
+            const Circle = z.object({ kind: z.literal(["shape", 1]), ...circle });
+            const rejected = [square, { kind: "other", ...square }, { kind: "text", ...square }];
+            assertInputs("Item", getSchemas(Circle, z.object({ kind: z.string(), ...side })),
+                [{ kind: "shape", ...square }, { kind: 1, type: "circle", r: 1 }], [{ kind: 1, ...square }, ...rejected]);
+            assertInputs("Item", getSchemas(Circle, z.object({ kind: z.number().optional(), ...side })),
+                [{ kind: 1, ...square }], [{ kind: "shape", ...square }, ...rejected]);
+            for (const kind of [z.unknown(), z.any()]) {
+                assertInputs("Item", getSchemas(Circle, z.object({ kind, ...side })),
+                    [{ kind: "shape", ...square }, { kind: 1, ...square }], rejected);
+            }
+
+            // A missing tag selects the nested union here, and any other tag still has to select it.
+            const Untagged = z.object({ kind: z.literal("shape").optional(), ...circle });
+            assertInputs("Item", getSchemas(Untagged, z.object({ kind: z.string().optional(), ...side })),
+                [square, { kind: "shape", ...square }], [{ kind: "other", ...square }, { kind: "text", ...square }]);
+            assertInputs("Item", getSchemas(Untagged, z.object(side)),
+                [square, { kind: "shape", ...square }], [{ kind: "other", ...square }]);
+        });
+
+        it("keeps every tag that leads through two nested unions", () => {
+            const Square = z.object({ kind: z.string(), type: z.literal("square"), group: z.literal("shape") });
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), group: z.literal("shape") });
+            const Shape = z.discriminatedUnion("type", [Circle, Square]);
+            const Note = z.object({ kind: z.literal("note"), group: z.literal("note") });
+            const Item = z.discriminatedUnion("kind", [z.discriminatedUnion("group", [Shape, Note]), z.object({ kind: z.literal("text"), text: z.string() })]);
+            const square = { type: "square", group: "shape" };
+            assertInputs("Item", [{ Item }, { Square, Item }, { Shape, Item }],
+                [{ kind: "shape", ...square }, { kind: "note", ...square }], [{ kind: "text", ...square }, square]);
+        });
+
+        it("combines two nested unions that use the same tag", () => {
+            const Add = z.object({ kind: z.literal("add").prefault("add"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove"), id: z.string() });
+            const Clear = z.object({ kind: z.literal("clear").prefault("clear"), amount: z.number() });
+
+            // A missing tag can select Add in the inner union, but not in the outer one, where Clear accepts it too.
+            const Edit = z.discriminatedUnion("kind", [Add, Remove]);
+            const Action = z.discriminatedUnion("kind", [Edit, Clear]);
+            assertInputs("Action", [{ Action }, { Add, Action }, { Edit, Action }],
+                [{ kind: "add", amount: 5 }, { kind: "remove", id: "x" }], [{ amount: 5 }, { id: "x" }]);
+
+            // The declaration of the inner union already has every limit of the outer one.
+            const Closed = z.discriminatedUnion("kind", [Add, Clear]);
+            assert.match(schemasOf({ Closed, Remove, Either: z.discriminatedUnion("kind", [Closed, Remove]) }), /type Either = Closed \| Remove;/);
+
+            // The fallback of the inner union does not open the outer one.
+            const Note = z.object({ kind: z.string(), type: z.literal("note") });
+            const Mark = z.object({ kind: z.literal("mark"), type: z.literal("mark") });
+            const Inner = z.discriminatedUnion("kind", [Add.extend({ kind: z.literal("add").optional() }), z.discriminatedUnion("type", [Note, Mark])], { unionFallback: true });
+            const Outer = z.discriminatedUnion("kind", [Inner, Remove]);
+            assertInputs("Outer", [{ Outer }, { Note, Outer }, { Inner, Outer }],
+                [{ amount: 5 }, { kind: "mark", type: "note" }], [{ kind: "other", type: "note" }, { type: "note" }]);
+        });
+
+        it("supports a tag with the name of an inherited property", t => {
+            const Circle = z.object({ constructor: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ constructor: z.literal("text"), text: z.string() });
+            try {
+                z.discriminatedUnion("constructor", [Circle, Text]).safeParse({});
+            }
+            catch {
+                return t.skip("the installed Zod throws on this tag");
+            }
+            const square = { type: "square", side: 1 };
+            for (const tag of [{}, { constructor: z.string().optional() }]) {
+                const Square = z.object({ ...tag, type: z.literal("square"), side: z.number() });
+                const Item = z.discriminatedUnion("constructor", [asBranch(z.discriminatedUnion("type", [Circle, Square])), Text]);
+                assertInputs("Item", [{ Item }, { Square, Item }, { Circle, Square, Text, Item }],
+                    [{ constructor: "shape", ...square }, { constructor: "text", text: "x" }], [square, { constructor: "other", ...square }]);
+            }
+        });
+
+        it("requires the tag in the other branches when a missing tag selects one before the fallback", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const side = { type: z.literal("square"), side: z.number() };
+            const square = { type: "square", side: 1 };
+            for (const Square of [z.object({ kind: z.string().prefault("shape"), ...side }), z.object({ kind: z.string().optional(), ...side }), z.object(side)]) {
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), Text], { unionFallback: true });
+                assertInputs("Item", [{ Item }, { Square, Item }, { Circle, Square, Shape, Text, Item }],
+                    [{ kind: "shape", ...square }, { kind: "other", ...square }, { text: "x" }], [square, { kind: "other", text: "x" }]);
+
+                // Without a branch for a missing tag, Zod tries all of them.
+                const Fallback = z.discriminatedUnion("kind", [asBranch(Shape), Text.required({ kind: true })], { unionFallback: true });
+                assertInputs("Fallback", [{ Fallback }, { Square, Fallback }], [square, { kind: "other", ...square }], [{ text: "x" }]);
+            }
+        });
+
+        it("limits an undeclared tag to the types of a catchall before the fallback", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const square = { type: "square", side: 1 };
+            const tags = ["other", 5, true, null, {}];
+            const check = (catchall: z.ZodType, accepted: unknown[]) => {
+                const Square = z.object({ type: z.literal("square"), side: z.number() }).catchall(catchall);
+                const Shape = z.discriminatedUnion("type", [Circle, asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [asBranch(Shape), Text], { unionFallback: true });
+                assertInputs("Item", [{ Item }, { Square, Item }, { Shape, Item }, { Circle, Square, Shape, Text, Item }],
+                    [{ kind: "shape", type: "circle", r: 1 }, { text: "x" }, ...accepted.map(kind => ({ kind, ...square }))],
+                    [square, ...tags.filter(kind => !accepted.includes(kind)).map(kind => ({ kind, ...square }))]);
+            };
+            check(z.number(), [5]);
+            check(z.union([z.string().nullable(), z.boolean().default(true)]), ["other", true, null]);
+            check(z.union([z.number(), z.nan()]), [5]);
+            check(z.undefined(), []);
+            // These catchalls have room for more than the primitive types, so the tag stays open.
+            check(z.unknown(), tags);
+            check(z.coerce.string(), tags);
+        });
+
+        it("rejects an explicit undefined in an open tag when a missing tag selects another branch", () => {
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle"), r: z.number() });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            for (const kind of [z.unknown(), z.any(), z.any().nullable(), z.any().pipe(z.unknown()), z.union([z.any(), z.string()]), z.unknown().optional(), z.union([z.string().optional(), z.number()]), z.union([z.string(), z.undefined()])]) {
+                const Square = z.object({ kind, type: z.literal("square"), side: z.number() });
+                const Shape = z.discriminatedUnion("type", [Circle, Square]);
+                const Item = z.discriminatedUnion("kind", [Shape, Text], { unionFallback: true });
+                assert.equal(Item.safeParse({ kind: undefined, type: "square", side: 1 }).success, false);
+                assert.equal(Item.safeParse({ kind: "other", type: "square", side: 1 }).success, true);
+                const schemas: Record<string, z.ZodType>[] = [{ Item }, { Square, Item }, { Shape, Item }, { Circle, Square, Shape, Text, Item }];
+                for (const schema of schemas) {
+                    generatedSchemas.push(`${getZodSchemaAsTypeScript(schema)}
+                        const other: Item = { kind: "other", type: "square", side: 1 };
+                        // @ts-expect-error An explicit undefined selects Text.
+                        const missing: Item = { kind: undefined, type: "square", side: 1 };
+                    `);
+                }
+            }
+        });
+
+        it("reads recursive and repeated tag types once", () => {
+            let reads = 0;
+            const unionOf = (first: z.ZodType, getSecond: () => z.ZodType) => {
+                const options: [z.ZodType, z.ZodType] = [first, first];
+                return z.union(Object.defineProperty(options, 1, { get: () => { reads++; return getSecond(); } }));
+            };
+            const Loop: z.ZodType = unionOf(z.number(), () => LoopInput);
+            const LoopInput = Loop.catch(0);
+            const names: Record<string, z.ZodType> = {};
+            let Repeated: z.ZodType = z.number();
+            for (let i = 0; i < 16; i++) {
+                const inner = Repeated;
+                names[`Repeated${i}`] = Repeated = unionOf(inner, () => inner);
+            }
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle") });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const getText = (Square: z.ZodType) => {
+                const Shape = z.discriminatedUnion("type", [Circle, asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [Shape, Text], { unionFallback: true });
+                reads = 0;
+                const text = getZodSchemaAsTypeScript({ ...names, Item });
+                assert.ok(reads < 1000, `${reads} reads`);
+                return `${text} const valid: Item = { kind: 5, type: "square" };`;
+            };
+            const type = z.literal("square");
+            generatedSchemas.push(getText(z.object({ kind: Loop, type })));
+            for (const Square of [z.object({ kind: Repeated, type }), z.object({ type }).catchall(Repeated), z.object({ type }).catchall(z.intersection(Repeated, Repeated))]) {
+                generatedSchemas.push(`${getText(Square)}
+                    // @ts-expect-error The tag is a number.
+                    const invalid: Item = { kind: "other", type: "square" };
+                `);
+            }
+        });
+
+        it("does not run the factory of a lazy branch", () => {
+            let calls = 0;
+            const Add = z.object({ kind: z.literal("add").optional(), type: z.literal("a"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove"), type: z.literal("r"), id: z.string() });
+            const Lazy = z.lazy(() => { calls++; return Add; });
+            for (const branch of [Lazy, Lazy.readonly(), Lazy.transform(value => value), asBranch(z.discriminatedUnion("type", [Lazy, Remove.omit({ kind: true })]))]) {
+                for (const options of [undefined, { unionFallback: true }]) {
+                    const Action = z.discriminatedUnion("kind", [branch, Remove], options);
+                    schemasOf({ Action });
+                    schemasOf({ Lazy, Remove, Action });
+                    schemasOf({ Action, Outer: z.discriminatedUnion("type", [asBranch(Action), z.object({ type: z.literal("x") })]) });
+                }
+            }
+            const LazyOutput = z.number().optional().pipe(z.lazy(() => { calls++; return z.number().optional(); }));
+            assert.match(schemaOf("Row", z.tuple([z.number().exactOptional(), LazyOutput])), /type Row = \[number, number \| undefined\];/);
+            assert.equal(calls, 0, "schema emission must not run lazy factories");
+        });
+
+        it("does not run the factory of a lazy field in a branch", () => {
+            let calls = 0;
+            const lazy = z.lazy(() => { calls++; return z.string(); });
+            const fields = [
+                lazy, lazy.optional(), lazy.nullable(), lazy.prefault("add"), lazy.readonly(), lazy.transform(value => value),
+                z.union([z.literal("add"), lazy]), z.intersection(z.string(), lazy), z.tuple([lazy.optional()]), z.record(z.string(), lazy)
+            ];
+            const Remove = z.object({ kind: z.literal("remove"), id: z.string() });
+            for (const field of fields) {
+                const Payload = z.object({ kind: z.literal("add").prefault("add"), payload: field });
+                const Tag = z.object({ kind: field, amount: z.number() });
+                for (const Add of [Payload, Tag]) {
+                    for (const options of [undefined, { unionFallback: true }]) {
+                        const Action = z.discriminatedUnion("kind", [asBranch(Add), Remove], options);
+                        schemasOf({ Action });
+                        schemasOf({ Add, Remove, Action });
+                    }
+                }
+            }
+            assert.equal(calls, 0, "schema emission must not run lazy factories");
+        });
+
+        it("requires the tag when a lazy branch could accept a missing one", () => {
+            const Add = z.object({ kind: z.literal("add").optional(), type: z.literal("a"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove").optional(), type: z.literal("r"), id: z.string() });
+            const Clear = z.object({ kind: z.literal("clear"), type: z.literal("c") });
+            const Reset = z.object({ kind: z.literal("reset").optional(), type: z.literal("x") });
+            const acceptsUntagged = (union: z.ZodType) => {
+                try {
+                    return union.safeParse({ type: "a", amount: 5 }).success;
+                }
+                catch {
+                    return false; // Zod 4.4.3 throws when two branches accept a missing tag
+                }
+            };
+            for (const Lazy of [z.lazy(() => Remove), z.lazy(() => Remove).readonly(), z.lazy(() => Remove).transform(value => value)]) {
+                const unions = [
+                    z.discriminatedUnion("kind", [Add, Lazy, Clear]),
+                    z.discriminatedUnion("kind", [Add, z.discriminatedUnion("type", [Lazy, Clear])]),
+                    z.discriminatedUnion("kind", [Reset, z.discriminatedUnion("type", [Lazy, Add])]),
+                ];
+                for (const Action of unions) {
+                    assert.ok(!acceptsUntagged(Action));
+                    assert.match(schemasOf({ Action }), /kind: "add";/);
+                    assert.match(schemasOf({ Add, Action }), /Add & \{ kind: (?:"add"|\{\} \| null); \}/);
+                }
+                // No branch outside of the nested union accepts a missing tag here, so Zod selects the nested one.
+                for (const Edit of [z.discriminatedUnion("type", [Lazy, Add]), z.discriminatedUnion("type", [Lazy, Add.omit({ kind: true })])]) {
+                    const Action = z.discriminatedUnion("kind", [Clear, asBranch(Edit)]);
+                    assert.ok(acceptsUntagged(Action));
+                    assert.doesNotMatch(schemasOf({ Action }), /kind: (?:"add"|\{\} \| null);/);
+                }
+            }
+        });
+
+        it("visits options that unions share only once", () => {
+            const Leaf = z.object({ kind: z.literal("leaf") });
+            const { def } = Leaf._zod;
+            let visits = 0;
+            Object.defineProperty(Leaf._zod, "def", { get: () => { visits++; return def; } });
+            const schema: Record<string, z.ZodType> = { Leaf };
+            let Shared: any = Leaf;
+            for (let depth = 0; depth < 14; depth++) {
+                schema[`Shared${depth}`] = Shared = z.union([Shared, Shared]);
+            }
+            const Item = z.discriminatedUnion("kind", [Shared, z.object({ kind: z.literal("other") })]);
+            for (const type of [Item, z.tuple([z.any().optional().pipe(Shared)])]) {
+                visits = 0;
+                schemasOf({ ...schema, T: type });
+                assert.ok(visits < 200, `${visits} visits`);
+            }
+        });
+
+        it("does not mix up unions that share their options", () => {
+            const Add = z.object({ kind: z.literal("add").default("add"), type: z.literal("a").default("a"), amount: z.number() });
+            const Remove = z.object({ kind: z.literal("remove").default("remove"), type: z.literal("r").default("r"), id: z.string() });
+            const Action = z.discriminatedUnion("kind", [Add, Remove]);
+            const Typed = z.discriminatedUnion("type", Action.options);
+            const Either = z.union(Action.options);
+            const Fallback = z.discriminatedUnion("kind", Action.options, { unionFallback: true });
+            const noKind = { type: "a", amount: 5 };
+            const noType = { kind: "add", amount: 5 };
+            assert.ok(!Action.safeParse(noKind).success && Action.safeParse(noType).success);
+            assert.ok(Typed.safeParse(noKind).success && !Typed.safeParse(noType).success);
+            assert.ok(Either.safeParse({ amount: 5 }).success && Fallback.safeParse({ amount: 5 }).success);
+
+            const Envelope = z.object({
+                action: Action,
+                // Clones and equal unions still use the name.
+                clones: z.tuple([Action.describe("clone"), Action.meta({ id: "clone" }), z.discriminatedUnion("kind", Action.options)]),
+                typed: Typed,
+                either: Either,
+                fallback: Fallback,
+            });
+            const unions = Object.entries({ Action, Typed, Either, Fallback });
+            // The last entry used to give its name to all of them, so put each one last.
+            for (const last of unions) {
+                const out = getZodSchemaAsTypeScript(Object.fromEntries([...unions.filter(entry => entry !== last), last, ["Envelope", Envelope]]));
+                assert.match(out, /action: Action;\s+clones: \[Action, Action, Action\];\s+typed: Typed;\s+either: Either;\s+fallback: Fallback;/);
+            }
+
+            // A union without a name is emitted inline, not as the named union with the same options.
+            for (const [name, union] of unions) {
+                generatedSchemas.push(`${getZodSchemaAsTypeScript({ [name]: union, Envelope })}
+                    const action: Envelope["action"] = { kind: "add", amount: 5 };
+                    // @ts-expect-error the discriminator is missing
+                    const noKind: Envelope["action"] = { type: "a", amount: 5 };
+                    const typed: Envelope["typed"] = { type: "a", amount: 5 };
+                    // @ts-expect-error the discriminator is missing
+                    const noType: Envelope["typed"] = { kind: "add", amount: 5 };
+                    const either: Envelope["either"] = { amount: 5 };
+                    const fallback: Envelope["fallback"] = { amount: 5 };
+                `);
+            }
+        });
+
+        it("keeps the reference to a named tag type", () => {
+            const Kind = z.enum(["circle", "square"]);
+            const Item = z.discriminatedUnion("kind", [z.object({ kind: Kind }), z.object({ kind: z.literal("text") })]);
+            assert.match(schemasOf({ Kind, Item }), /kind: Kind;/);
+        });
+
     });
 
     // -----------------------------------------------------------------------
@@ -502,6 +1226,138 @@ describe("getZodSchemaAsTypeScript", () => {
         it("parenthesizes a multi-value literal optional element", () => {
             const out = schemaOf("T", z.tuple([z.string(), z.literal(["a", "b"]).optional()]));
             assert.match(out, /\[string, \("a" \| "b"\)\?\]/);
+        });
+
+        it("lets the input leave out trailing slots that Zod fills in", () => {
+            const Settings = z.object({
+                range: z.tuple([z.number().optional(), z.number().prefault(10)]).prefault([0, 10]),
+                size: z.tuple([z.number(), z.number().default(2).readonly(), z.string().prefault("3").transform(Number)]).optional(),
+            });
+            assert.deepEqual(Settings.parse({ range: [5], size: [1] }), { range: [5, 10], size: [1, 2, 3] });
+            assert.ok(!Settings.safeParse({ size: [] }).success);
+            const out = getZodSchemaAsTypeScript({ Settings });
+            assert.match(out, /range\?: \[number\?, number\?\];/);
+            generatedSchemas.push(`${out}
+                const short: Settings = { range: [5], size: [1] };
+                const full: Settings = { range: [5, 6], size: [1, 2, "3"] };
+                // @ts-expect-error the first slot has no default
+                const empty: Settings = { size: [] };
+            `);
+        });
+
+        it("requires an exactOptional slot before a slot that Zod fills in", () => {
+            const exact = z.number().exactOptional();
+            const filled = z.number().prefault(2);
+            const inputs = [[], [1], [1, 3]];
+            for (const first of [exact, exact.readonly(), exact.transform(value => value)]) {
+                assertInputs("Row", [{ Row: z.tuple([first, filled]) }, { Row: z.tuple([first, filled, exact]) }], inputs.slice(1), inputs.slice(0, 1));
+                // Zod drops the slot when nothing after it has a value, and then it can be left out.
+                assertInputs("Row", [{ Row: z.tuple([first.optional(), filled]) }, { Row: z.tuple([exact, exact]) }], inputs, []);
+            }
+            assert.match(schemaOf("Row", z.tuple([exact, filled])), /type Row = \[number, number\?\];/);
+        });
+
+        it("does not accept undefined for an exactOptional input", () => {
+            const exact = z.number().exactOptional();
+            const filled = z.number().prefault(2);
+            for (const Slot of [exact, exact.readonly(), exact.transform(value => value), exact.readonly().transform(value => value).readonly(), exact.nullable()]) {
+                const Row = z.tuple([Slot, filled]);
+                const List = z.array(Slot);
+                assert.ok(Row.safeParse([1, 3]).success && List.safeParse([1]).success);
+                assert.ok(!Row.safeParse([undefined, 3]).success && !List.safeParse([undefined]).success);
+                for (const schema of [{ Row, List }, { Slot, Row, List }] as Record<string, z.ZodType>[]) {
+                    generatedSchemas.push(`${getZodSchemaAsTypeScript(schema)}
+                        const row: Row = [1, 3];
+                        const list: List = [1];
+                        // @ts-expect-error Zod rejects undefined for the first slot
+                        const undefinedSlot: Row = [undefined, 3];
+                        // @ts-expect-error Zod rejects undefined for the element
+                        const undefinedElement: List = [undefined];
+                    `);
+                }
+            }
+            assert.match(schemaOf("T", z.array(exact)), /type T = number\[\];/);
+            // An outer optional() accepts undefined again.
+            assert.match(schemaOf("T", z.array(exact.optional())), /type T = \(number \| undefined\)\[\];/);
+            assert.match(schemaOf("T", z.array(z.literal(["a", "b"]).exactOptional())), /type T = \("a" \| "b"\)\[\];/);
+        });
+
+        it("accepts undefined for an exactOptional input when the inner schema replaces it", () => {
+            const filled = [z.number().default(1), z.number().prefault(1), z.number().default(1).readonly(), z.number().prefault(1).nullable()];
+            for (const inner of filled) {
+                const Slot = inner.exactOptional();
+                const List = z.array(Slot);
+                const Table = z.record(z.string(), Slot);
+                assert.deepEqual(List.parse([undefined, 2]), [1, 2]);
+                assert.deepEqual(Table.parse({ x: undefined }), { x: 1 });
+                for (const schema of [{ List, Table }, { Slot, List, Table }] as Record<string, z.ZodType>[]) {
+                    generatedSchemas.push(`${getZodSchemaAsTypeScript(schema)}
+                        const list: List = [undefined, 2];
+                        const table: Table = { x: undefined };
+                    `);
+                }
+            }
+            assert.match(schemaOf("T", z.array(filled[0].exactOptional())), /type T = \(number \| undefined\)\[\];/);
+            assert.match(schemaOf("T", z.array(filled[0].exactOptional().transform(value => value))), /type T = \(number \| undefined\)\[\];/);
+        });
+
+        it("requires a trailing slot unless Zod is sure to fill it in", () => {
+            let calls = 0;
+            const count = (value: number) => () => { calls++; return value; };
+            const number = z.number();
+            const next = number.min(2).default(count(3));
+            const rejected = [
+                number.default(count(1)).optional().pipe(next), // the first default stops the second one
+                number.prefault(count(1)).optional().pipe(next).readonly(),
+                number.min(2).prefault(count(1)),
+                number.optional().pipe(z.lazy(() => { calls++; return number; })),
+            ];
+            const accepted = [
+                number.optional().pipe(next),
+                number.default(count(5)),
+                number.prefault(count(5)).nullable(),
+                number.nullable().prefault(null).readonly(),
+                z.literal(5).prefault(count(5) as () => 5).transform(value => value),
+                number.default(count(1)).optional().pipe(number.min(2).optional()), // Zod can drop this one
+            ];
+            const rows = (slots: z.ZodType[]) => slots.map(slot => ({ Row: z.tuple([slot]) }));
+            for (const schema of [...rows(rejected), ...rows(accepted)]) schemasOf(schema);
+            // Zod accepts [] here, but only the factory can tell.
+            assert.match(schemaOf("Row", z.tuple([number.min(2).prefault(count(5))])), /type Row = \[number\];/);
+            assert.equal(calls, 0, "schema emission must not run a factory");
+            assertInputs("Row", rows(rejected), [[5]], [[]]);
+            assertInputs("Row", rows(accepted), [[], [5]], []);
+        });
+
+        it("keeps an input optional through nullable", () => {
+            const Count = z.number().prefault(1).nullable();
+            const Settings = z.object({ range: z.tuple([Count]).prefault([1]), count: Count.describe("Items to send") });
+            assert.deepEqual(Settings.parse({ range: [] }), { range: [1], count: 1 });
+            assertInputs("Settings", [{ Settings }, { Count, Settings }],
+                [{}, { range: [] }, { range: [null], count: null }, { range: [2], count: 2 }], [{ count: "2" }, { range: [2, 3] }]);
+            assert.match(schemaOf("Settings", Settings), /\/\/ Items to send\s+count\?: number \| null;/);
+
+            // A tag that Zod needs stays required and still accepts null.
+            const A = z.object({ kind: z.literal("a").prefault("a").nullable(), a: z.number() });
+            const B = z.object({ kind: z.literal("b").prefault("b"), b: z.number() });
+            const Item = z.discriminatedUnion("kind", [A, B]);
+            assertInputs("Item", [{ Item }, { A, B, Item }], [{ kind: null, a: 1 }, { kind: "a", a: 1 }], [{ a: 1 }, { b: 1 }]);
+        });
+
+        it("requires a slot before a required slot", () => {
+            const Row = z.tuple([z.number().optional(), z.number().prefault(1), z.string(), z.number().prefault(2)]).rest(z.boolean());
+            assert.deepEqual(Row.parse([5, 6, "a"]), [5, 6, "a", 2]);
+            assert.ok(!Row.safeParse([5]).success);
+            assert.ok(!Row.safeParse(["a"]).success);
+            const out = getZodSchemaAsTypeScript({ Row });
+            assert.match(out, /type Row = \[number \| undefined, number, string, number\?, \.\.\.boolean\[\]\];/);
+            generatedSchemas.push(`${out}
+                const rows: Row[] = [[5, 6, "a"], [5, 6, "a", 7, true]];
+                // @ts-expect-error the string slot is missing
+                const short: Row = [5];
+                // @ts-expect-error a slot with a prefault cannot be skipped
+                const skipped: Row = ["a"];
+            `);
         });
 
     });
