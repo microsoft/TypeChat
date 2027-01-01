@@ -83,12 +83,15 @@ were enabled on 2026-12-28 (UTC) for suggested replies and questions requiring
 maintainer judgment. The notification links to the checked report without
 posting the suggested reply.
 
-The [PR review inbox pilot](./AUTOMATION.md#pr-review-inbox) is off by default.
-It can flag CI authorization needs and prepare independent reviews for the
-maintainer in labeled issues. A separate [PR labeling option](./AUTOMATION.md#pr-labels)
-can add missing compatibility and descriptive labels to reviewed PRs.
-Recommendations are advisory, not official reviews. Contributors do not
-need to open these issues themselves.
+Scheduled [PR reviews and the maintainer inbox](./AUTOMATION.md#pr-review-inbox)
+were enabled on 2027-01-01 (UTC). The pilot can open a public `pr-review`
+issue and mention the maintainer when CI needs authorization or a checked
+recommendation is ready. These are not official PR reviews. Contributors do
+not need to open review issues themselves. Automatic
+[PR labeling](./AUTOMATION.md#pr-labels) was also enabled on 2027-01-01.
+It can add missing descriptive or compatibility labels, not set priorities.
+The separate [fork CI gate](./AUTOMATION.md#fork-ci-gate) is off by default.
+It concerns running checks, not approving or merging a PR.
 
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)

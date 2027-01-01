@@ -6,7 +6,9 @@ import {
     MAX_CONTEXT_BYTES, ThreadLimitError, digest, exactKeys, markdown, plain, readControls, readDetectedJson, readJson,
     readThread, requireValue, stageJsonForDetection, textList, writeJson,
 } from "./discussion-draft.mjs";
-import { api, ciLinks, collectQueue, currentTarget, queueSummary, requireScheduled, reserveWindow, reviewBudget, url } from "./pr-queue.mjs";
+import {
+    api, ciLinks, collectQueue, currentTarget, queueSummary, requireScheduled, reserveWindow, reviewBudget, testMergeOid, url,
+} from "./pr-queue.mjs";
 
 const filename = "pr-triage.json";
 const allowedLabels = new Set([
@@ -22,6 +24,7 @@ const conversation = `query ReviewConversation($number:Int!) {
     repository(owner:"microsoft",name:"TypeChat") {
         pullRequest(number:$number) {
             id headRefOid updatedAt body
+            potentialMergeCommit { oid parents(first:2) { totalCount nodes { oid } } }
             comments(first:100) { totalCount nodes { author { login } body isMinimized updatedAt } }
             reviews(first:100) { totalCount nodes { id author { login } state body submittedAt commit { oid } } }
             reviewThreads(first:100) { totalCount nodes { isResolved isOutdated comments(first:50) {
@@ -37,7 +40,7 @@ function complete(connection) {
 
 class IncompleteReview extends Error {}
 
-function diffLines(patch) {
+export function diffLines(patch) {
     const lines = new Set();
     let added = 0;
     let deleted = 0;
@@ -60,8 +63,8 @@ export async function freezeReview(github, commit, { pr, item }) {
     const context = { commit, policy: policyText, pr, item };
     if (item.kind === "ci") return context;
     const { repository } = await github.graphql(conversation, { number: pr.number });
-    const thread = repository?.pullRequest;
-    requireValue(thread?.id === pr.id && typeof thread.headRefOid === "string" && typeof thread.updatedAt === "string",
+    const { potentialMergeCommit, ...thread } = repository?.pullRequest ?? {};
+    requireValue(thread.id === pr.id && typeof thread.headRefOid === "string" && typeof thread.updatedAt === "string",
         "Missing or mismatched PR conversation metadata.");
     if (thread.headRefOid !== item.head || thread.updatedAt !== pr.updatedAt) {
         throw new IncompleteReview("The PR changed during evidence collection.");
@@ -87,7 +90,8 @@ export async function freezeReview(github, commit, { pr, item }) {
         return { filename, previous_filename, status, patch };
     });
     if (paths.size) throw new IncompleteReview("Incomplete file list.");
-    const evidence = { ...context, thread, linked, files };
+    const testMerge = testMergeOid(potentialMergeCommit, commit, item.head);
+    const evidence = { ...context, testMerge, thread, linked, files };
     if (Buffer.byteLength(JSON.stringify(evidence, null, 2)) > MAX_CONTEXT_BYTES) {
         throw new IncompleteReview("The full review exceeds the 1 MiB input limit.");
     }
@@ -150,13 +154,15 @@ export async function prepareReview(github, context, env) {
 
 function validate(report) {
     exactKeys(report, ["number", "head", "summary", "scope", "scopeReason", "recommendation", "nextStep", "labels", "feedback",
-        "tests", "findings", "limitations"], "Unexpected PR review fields.");
+        "mainImpact", "queueImpact", "tests", "findings", "limitations"], "Unexpected PR review fields.");
     requireValue(Number.isSafeInteger(report.number) && report.number > 0 && typeof report.head === "string" &&
         /^[a-f0-9]{40}$/.test(report.head) && ["in_scope", "needs_owner_decision", "conflicts_with_direction"].includes(report.scope) &&
         typeof report.recommendation === "string" && Object.hasOwn(recommendations, report.recommendation) &&
         (report.scope === "in_scope" || report.recommendation === "owner_decision"),
     "Invalid review target or unsupported recommendation. Scope decisions belong to the owner.");
-    for (const field of ["summary", "scopeReason", "nextStep", "tests"]) plain(report[field], field, 800);
+    for (const field of ["summary", "scopeReason", "nextStep", "mainImpact", "queueImpact", "tests"]) {
+        plain(report[field], field, 800);
+    }
     requireValue(Array.isArray(report.labels) && report.labels.length <= allowedLabels.size, "Invalid PR label suggestions.");
     const seen = new Set();
     for (const label of report.labels) {
@@ -195,13 +201,17 @@ export function missingLabels(report, current) {
 
 export function reviewText(evidence, report) {
     validate(report);
-    const { item, commit, files } = evidence;
+    const { item, commit, testMerge, files } = evidence;
     requireValue(item.number === report.number && item.head === report.head && item.kind === "review",
         "The checked review belongs to another PR or revision.");
     requireValue(item.review !== "re-review" || report.feedback.length > 0, "Missing previous review follow-up.");
     const sections = [
         `**AI recommendation: ${recommendations[report.recommendation]}.** ${markdown(report.summary)}`,
         `**Next:** ${markdown(report.nextStep)}`,
+        `**Effect on [main](${url}/commit/${commit})** ` +
+            (testMerge ? `([test merge](${url}/commit/${testMerge})): ` : "(no verified test merge): ") +
+            markdown(report.mainImpact),
+        `**Queue interactions:** ${markdown(report.queueImpact)}`,
         `**[Project scope](${url}/blob/${commit}/GOALS.md):** ${markdown(report.scopeReason)}`,
     ];
     const labels = missingLabels(report, evidence.pr.labels.nodes);
@@ -216,7 +226,7 @@ export function reviewText(evidence, report) {
     }
     if (report.feedback.length) sections.push("**Earlier feedback**\n" + report.feedback.map(text => `- ${markdown(text)}`).join("\n"));
     sections.push(`**Test coverage (inspection only):** ${markdown(report.tests)}`, ciLinks(item.ci));
-    if (item.overlap.length) sections.push("**Also touches these files:** " +
+    if (item.overlap.length) sections.push("**Shared files with:** " +
         item.overlap.map(other => `[#${other.number}](${url}/pull/${other.number})`).join(", "));
     if (report.limitations.length) sections.push("**Limits:** " + report.limitations.map(markdown).join(" "));
     sections.push("Advisory only. The reviewer did not execute contributor code or approve the PR.");
@@ -237,12 +247,17 @@ export async function checkedReview(github, context, env) {
     return `## [PR #${report.number}](${url}/pull/${report.number}) at ${report.head}\n\n${text}\n`;
 }
 
-export function recordUsage(env) {
+export function checkedCredits(env, budget) {
     const values = [env.TYPECHAT_MAIN_CREDITS, env.TYPECHAT_DETECTION_CREDITS];
-    const limits = [reviewBudget.reviewer, reviewBudget.scan];
+    const limits = [budget.reviewer, budget.scan];
     if (env.TYPECHAT_UNKNOWN_CREDITS !== "false" || !values.every((value, i) =>
         typeof value === "string" && /^\d+(?:\.\d+)?$/.test(value) && Number(value) > 0 && Number(value) <= limits[i])) return null;
-    const credits = Math.ceil(Number(values[0]) + Number(values[1]));
+    return Math.ceil(Number(values[0]) + Number(values[1]));
+}
+
+export function recordUsage(env) {
+    const credits = checkedCredits(env, reviewBudget);
+    if (!credits) return null;
     writeJson(path.join(env.RUNNER_TEMP, "typechat-pr-usage"), "usage.json", {
         number: Number(env.TYPECHAT_PR), head: env.TYPECHAT_HEAD, credits,
     });

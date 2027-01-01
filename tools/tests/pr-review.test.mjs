@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
 import { ACTIONS_BOT_ID, OWNER, REPOSITORY, createCandidateScan, writeJson } from "../discussion-draft.mjs";
-import { ciEvidence, collectQueue, reserveReview, reserveWindow, reviewBudget, route, url } from "../pr-queue.mjs";
+import { ciEvidence, collectQueue, nextCISlot, reserveReview, reserveWindow, reviewBudget, route, url } from "../pr-queue.mjs";
 import { checkedReview, planReviews, prepareReview, recordUsage, reviewText, selectBatch, stageTriage } from "../pr-triage.mjs";
 import { decisionArtifact, publishTask, reserveTask } from "../pr-inbox.mjs";
 
@@ -18,6 +18,7 @@ const worker = workflow("pr-triage.lock");
 const base = "a".repeat(40);
 const head = "b".repeat(40);
 const old = "c".repeat(40);
+const merge = "e".repeat(40);
 const owner = { __typename: "User", login: OWNER.login, databaseId: OWNER.id };
 const bot = { __typename: "Bot", login: "github-actions", id: ACTIONS_BOT_ID };
 const policy = "The project direction owner is **@robgruen**.";
@@ -69,12 +70,14 @@ function fixture(t, runId = 100) {
             steps: [{ name: "Keep checked decision for PR 31", conclusion: "success" }] },
         availableLabels: ["Bug", "Language: TypeScript", "breaking-change", "migration-required"], labelWrites: [],
         thread: { id: "PR_31", headRefOid: head, updatedAt, body: "Fix this case.", comments: page([]),
+            potentialMergeCommit: { oid: merge, parents: page([{ oid: base }, { oid: head }]) },
             reviews: page([{ state: "CHANGES_REQUESTED", body: "Add a test." }]), reviewThreads: page([]) },
         patch: { filename: "typescript/test/schema.test.ts", status: "modified", additions: 1, deletions: 1,
             patch: "@@ -12 +12 @@\n-before\n+after" },
         report: {
             number: 31, head, scope: "in_scope", scopeReason: "G2. Validation remains reliable.",
             summary: "Fix an omitted value.", recommendation: "request_changes", nextStep: "Check optional values.",
+            mainImpact: "The override is still missing on main.", queueImpact: "No dependency found.",
             tests: "A regression test covers required fields.", feedback: ["A test was added."], limitations: [], labels: [],
             findings: [{ path: "typescript/test/schema.test.ts", line: 12, problem: "Optional fields still fail.", suggestion: "Test absence." }],
         },
@@ -335,12 +338,47 @@ test("usage charges round up both stages together and never refund unknown or fa
     assert.equal(recordUsage(env), 79);
 });
 
+test("CI and scheduled reviews share the Pacific day even across activation and pause", async t => {
+    const { state, github, context, env } = fixture(t);
+    const morning = new Date("2027-01-01T14:17:00Z");
+    const evening = new Date("2027-01-02T02:17:00Z");
+    const run = state.receipt.workflow_run;
+    const hold = name => state.artifacts.push({ id: 300 + state.artifacts.length, name, expired: false, workflow_run: run });
+    github.rest.actions.getWorkflowRun = async () => ({ data: state.reviewRun });
+    hold(await reserveWindow(github, context, env, [], morning));
+    for (let i = 1; i <= 17; i++) hold(`typechat-pr-hold-${i}`);
+    env.TYPECHAT_PR_CI_REVIEW_ENABLED = "true";
+    assert.equal(await reserveReview(github, context, env, morning), null, "no 18th full review with the CI partition");
+    for (let i = 0; i < 8; i++) {
+        const slot = await nextCISlot(github, i < 4 ? morning : evening);
+        assert.ok(slot);
+        hold(slot);
+    }
+    assert.equal(await nextCISlot(github, evening), null);
+    env.TYPECHAT_PR_CI_REVIEW_ENABLED = "false";
+    assert.equal(await reserveReview(github, context, env, morning), null, "pausing CI must not refund outstanding holds");
+    assert.ok(await nextCISlot(github, new Date("2027-01-02T08:00:00Z")));
+});
+
+test("midday CI activation cannot overspend earlier review reservations", async t => {
+    const { state, github, context, env } = fixture(t);
+    const now = new Date("2027-01-01T14:17:00Z");
+    const window = await reserveWindow(github, context, env, [], now);
+    const names = [window, ...Array.from({ length: 19 }, (_, i) => `typechat-pr-hold-${i + 1}`)];
+    state.artifacts = names.map((name, id) => ({ name, id: id + 1, expired: false, workflow_run: state.receipt.workflow_run }));
+    github.rest.actions.getWorkflowRun = async () => ({ data: state.reviewRun });
+    assert.equal(await nextCISlot(github, now), null, "9975 credits already held");
+});
+
 test("an actionable checked revision creates one assigned issue with evidence and a native closing link", async t => {
     const { state, env, plan, check, reserve, publish } = fixture(t);
     state.report.labels = [{ name: "Language: TypeScript", reason: "Changes the TypeScript validator tests." }];
     assert.equal((await plan()).kind, "review");
     const summary = await check();
     assert.match(summary, /Consider requesting changes/);
+    assert.ok(summary.includes(`${url}/commit/${merge}`));
+    assert.match(summary, /Effect on .*The override is still missing on main/);
+    assert.match(summary, /Queue interactions:.*No dependency found/);
     assert.match(summary, /`Language: TypeScript`: Changes the TypeScript validator tests/);
     assert.ok(summary.includes(`${head}/typescript/test/schema.test.ts#L12`));
     await reserve();
@@ -356,6 +394,38 @@ test("an actionable checked revision creates one assigned issue with evidence an
     state.pulls[0].headRefOid = state.thread.headRefOid = next;
     for (const run of state.runs) run.head_sha = next;
     assert.equal((await plan()).head, next, "a new revision gets a new decision without reopening the previous issue");
+});
+
+test("integration evidence binds both merge parents and the exact overlapping PR revisions", async t => {
+    const { state, github, context, env, plan } = fixture(t);
+    const peer = pull(32);
+    peer.headRefOid = old;
+    peer.files = page([...peer.files.nodes, { path: "unrelated.md" }]);
+    state.pulls.push(peer);
+    await plan();
+    await prepareReview(github, context, env);
+    const evidence = JSON.parse(fs.readFileSync(path.join(env.GITHUB_WORKSPACE, ".typechat-review", "context.json"), "utf8"));
+    assert.equal(evidence.testMerge, merge);
+    assert.deepEqual(evidence.item.overlap, [{ number: 32, head: old, paths: ["typescript/test/schema.test.ts"] }]);
+    peer.headRefOid = "f".repeat(40);
+    await assert.rejects(prepareReview(github, context, env), /Stale PR review/);
+    peer.headRefOid = old;
+    state.thread.potentialMergeCommit.parents.nodes[0].oid = old;
+    await assert.rejects(prepareReview(github, context, env), /Stale PR review/);
+});
+
+test("a stale or unavailable test merge is not presented as the integrated revision", async t => {
+    for (const parents of [null, [old, head], [base, old], [head, base], [base, head, old]]) {
+        const { state, env, plan, check } = fixture(t);
+        state.thread.potentialMergeCommit = parents && { oid: merge, parents: page(parents.map(oid => ({ oid }))) };
+        await plan();
+        const text = await check();
+        const evidence = JSON.parse(fs.readFileSync(path.join(env.GITHUB_WORKSPACE, ".typechat-review", "context.json"), "utf8"));
+        assert.equal(evidence.testMerge, null);
+        assert.ok(!JSON.stringify(evidence).includes(merge));
+        assert.ok(text.includes(`${url}/commit/${base}`));
+        assert.ok(!text.includes(`${url}/commit/${merge}`));
+    }
 });
 
 test("the opted-in writer adds only missing descriptive and compatibility labels to the PR, not its issue", async t => {
@@ -580,6 +650,7 @@ test("a new PR revision during issue creation or a missing repository label bloc
 test("a CI-only task spends nothing and gets the later review on the same open issue without a second ping", async t => {
     const { state, env, outputs, plan, check, reserve, publish } = fixture(t);
     env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
+    env.TYPECHAT_PR_CI_REVIEW_ENABLED = "true";
     state.report.labels = [{ name: "Bug", reason: "Fixes a regression." }];
     state.runs[0].conclusion = "action_required";
     assert.equal((await plan()).kind, "ci");
@@ -588,6 +659,7 @@ test("a CI-only task spends nothing and gets the later review on the same open i
     await reserve();
     await publish();
     assert.match(state.issues[0].body, /action_required/);
+    assert.ok(state.issues[0].body.includes(`${url}/actions/workflows/ci-approval.yml`));
     assert.deepEqual(state.labelWrites, []);
     assert.equal(await plan(), undefined);
     state.runs[0].conclusion = "success";
@@ -739,6 +811,8 @@ test("unsupported policy, invented locations, mentions and missing re-review evi
     assert.throws(() => show({ findings: [{ ...state.report.findings[0], line: 99 }] }), /diff/);
     assert.throws(() => show({ tests: "Ask @anyone" }), /mention/);
     assert.throws(() => show({ feedback: [] }), /follow-up/);
+    assert.throws(() => show({ mainImpact: "" }), /mainImpact/);
+    assert.throws(() => show({ queueImpact: "https://invalid.test" }), /queueImpact/);
     assert.throws(() => show({ recommendation: "consider_approval" }), /findings/);
 });
 

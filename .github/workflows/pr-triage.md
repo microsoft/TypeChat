@@ -67,8 +67,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     concurrency:
-      group: typechat-pr-admission-${{ github.run_id }}
+      group: typechat-pr-admission
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       actions: read
@@ -90,6 +91,7 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           TYPECHAT_PR_REVIEW_ENABLED: ${{ vars.TYPECHAT_PR_REVIEW_ENABLED }}
+          TYPECHAT_PR_CI_REVIEW_ENABLED: ${{ vars.TYPECHAT_PR_CI_REVIEW_ENABLED }}
           TYPECHAT_PR: ${{ inputs.number }}
           TYPECHAT_HEAD: ${{ inputs.head }}
         with:
@@ -212,10 +214,33 @@ be reviewed, report incomplete instead of guessing.
 Independently trace the changes against their intended behavior and any agreed
 criteria. Check regressions, compatibility, validation and repair, input edge
 cases, test gaps, documentation, and TypeScript/Python parity where relevant.
-Use read-only GitHub tools to inspect surrounding code at the supplied revisions,
-look for duplicate work and examine overlapping contributions. Note dependencies
-or review order without assuming overlapping files are conflicts. Verify each
-earlier change request against the current patch, even on resolved threads.
+Use read-only GitHub tools in this repository at immutable revisions:
+
+1. Review the submitted patch at `item.head`, then assess what would actually
+   change on the pinned `main` tip (`commit`, not `pr.baseRefOid`). Read the
+   affected files, callers and tests at `commit` using `get_file_contents`
+   with `sha`. When `testMerge` is present, read the same paths at that SHA:
+   its parents are exactly `commit` and `item.head`. Compare the integrated
+   behavior to `commit`, not just to the original PR base. Look for upstream
+   fixes, redundant or unreachable logic, lost fixes and new interactions.
+   If the merge is absent or unreadable, trace the patch against `commit` and
+   say what could not be verified. Never substitute a moving merge ref.
+2. Verify earlier requests, even resolved ones. Distinguish new findings from
+   outstanding feedback and issues already fixed on main. Do not block or
+   suggest labels for a head-only problem that disappears on integration.
+   Anchor remaining blockers to the submitted diff, not test-merge line numbers.
+3. Check the other open PRs targeting main. Start with `item.overlap` (PR
+   number, exact head and shared paths). Inspect relevant hunks at those heads,
+   not just titles. Check for dependencies across files too, such as an API
+   change and a consumer, or competing tests and schema rules. Identify the
+   PRs, distinguish harmless overlap from conflicting edits, duplicate work or
+   incompatible behavior, and suggest merge order, a rebase or a combined
+   regression test when it matters. A peer is not merged code. Never assume
+   a pending fix will land, or that shared files alone imply conflict.
+4. Put unavailable, changed or incomplete evidence in `limitations`. If it
+   prevents a sound recommendation, use `owner_decision`. Do not claim a
+   combined merge or tests were performed.
+
 Do not assume Copilot, a green check, a label or a contributor assertion is
 correct. This is static inspection: never claim to have run tests. Distinguish
 recorded requirements from suggestions. Only the owner decides project scope.
@@ -229,8 +254,9 @@ not the reviewer, can apply the following exact names:
   including changes to defaults, validation, repair or error behavior even
   without a signature change. Check the affected packages' Unreleased entries
   against the package changelog guidance in the approved README.
-- `migration-required`: callers need to change code or configuration. Explain
-  the action needed. A possible compatibility risk alone is not enough.
+- `migration-required`: identify a supported caller that must change code or
+  configuration after integration with main, and the required action. A
+  possible risk or a workaround for an unmerged defect is not a migration.
 - `Language: Python` and `Language: TypeScript`: each affected implementation.
 - `Bug`: the PR fixes an existing bug, not a new problem found during review.
 - `Documentation` and `Website`: substantive documentation and site changes,
@@ -248,6 +274,10 @@ Create only `pr-triage.json`, a single JSON object with exactly these fields:
   Use `owner_decision` for uncertain evidence, scope exceptions or design choices.
   A recommendation is never approval. Do not issue decisions on the owner's behalf.
 - `nextStep`: the decision needed and a concrete next step.
+- `mainImpact`: the effective change versus pinned main, including any
+  head-only findings superseded upstream and the basis for that conclusion.
+- `queueImpact`: relevant PR numbers, how the changes interact and any
+  ordering or test advice. If none, state what was checked and found independent.
 - `labels`: an array of distinct suggestions, each with `name` (an exact
   label above) and `reason` (up to 240 characters citing the relevant change).
   Use `[]` when none are needed or the evidence is uncertain.
