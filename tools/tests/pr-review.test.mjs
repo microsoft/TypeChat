@@ -77,7 +77,7 @@ function fixture(t, runId = 100) {
         report: {
             number: 31, head, scope: "in_scope", scopeReason: "G2. Validation remains reliable.",
             summary: "Fix an omitted value.", recommendation: "request_changes", nextStep: "Check optional values.",
-            mainImpact: "The override is still missing on main.", queueImpact: "No dependency found.",
+            mainImpact: "The override is still missing on main.", queueImpact: [],
             tests: "A regression test covers required fields.", feedback: ["A test was added."], limitations: [], labels: [],
             findings: [{ path: "typescript/test/schema.test.ts", line: 12, problem: "Optional fields still fail.", suggestion: "Test absence." }],
         },
@@ -391,7 +391,7 @@ test("an actionable checked revision creates one assigned issue with evidence an
     assert.match(summary, /Consider requesting changes/);
     assert.ok(summary.includes(`${url}/commit/${merge}`));
     assert.match(summary, /Effect on .*The override is still missing on main/);
-    assert.match(summary, /Queue interactions:.*No dependency found/);
+    assert.match(summary, /Queue interactions:.*No interactions reported/);
     assert.match(summary, /`Language: TypeScript`: Changes the TypeScript validator tests/);
     assert.ok(summary.includes(`${head}/typescript/test/schema.test.ts#L12`));
     await reserve();
@@ -425,6 +425,58 @@ test("integration evidence binds both merge parents and the exact overlapping PR
     peer.headRefOid = old;
     state.thread.potentialMergeCommit.parents.nodes[0].oid = old;
     await assert.rejects(prepareReview(github, context, env), /Stale PR review/);
+});
+
+test("cross-file advice must match a live peer at report, reservation and publication", async t => {
+    const { state, github, context, env, plan, stage, reserve, publish } = fixture(t);
+    const peer = { ...pull(32), headRefOid: old, files: page([{ path: "typescript/src/consumer.ts" }]) };
+    state.pulls.push(peer);
+    state.report.queueImpact = [{ number: 32, head: old, impact: "Update the consumer first." }];
+    state.report.labels = [{ name: "Bug", reason: "Fixes an incorrect response." }];
+    env.TYPECHAT_PR_REVIEW_LABELS_ENABLED = "true";
+    await plan();
+    await prepareReview(github, context, env);
+    const input = JSON.parse(fs.readFileSync(path.join(env.GITHUB_WORKSPACE, ".typechat-review", "context.json"), "utf8"));
+    assert.equal(input.peerHeads[32], old);
+    assert.deepEqual(input.item.overlap, []);
+    stage();
+    peer.headRefOid = "f".repeat(40);
+    await assert.rejects(checkedReview(github, context, env), /Stale.*#32/);
+    peer.headRefOid = old;
+    const summary = await checkedReview(github, context, env);
+    assert.ok(summary.includes(`${url}/pull/32`));
+    assert.ok(summary.includes(`${url}/commit/${old}`));
+    assert.match(summary, /Update the consumer first/);
+    assert.doesNotMatch(summary, /Shared files with/);
+    peer.isDraft = true;
+    await assert.rejects(reserve(), /Stale.*#32/);
+    peer.isDraft = false;
+    await reserve();
+    peer.headRefOid = "f".repeat(40);
+    await assert.rejects(publish(), /Stale.*#32/);
+    peer.headRefOid = old;
+    peer.baseRefName = "release";
+    await assert.rejects(publish(), /Stale.*#32/);
+    state.pulls.pop();
+    await assert.rejects(publish(), /Stale.*#32/);
+    assert.deepEqual(state.issues, []);
+    assert.deepEqual(state.labelWrites, []);
+});
+
+test("a push to an unreferenced PR with different files does not invalidate checked advice", async t => {
+    const { state, plan, check, reserve, publish } = fixture(t);
+    const peer = { ...pull(32), headRefOid: old, files: page([{ path: "typescript/src/consumer.ts" }]) };
+    const unrelated = { ...pull(33), headRefOid: old, files: page([{ path: "python/README.md" }]) };
+    state.pulls.push(peer, unrelated);
+    state.report.queueImpact = [{ number: 32, head: old, impact: "Test the consumer after merging." }];
+    await plan();
+    unrelated.headRefOid = "f".repeat(40);
+    await check();
+    await reserve();
+    unrelated.headRefOid = "d".repeat(40);
+    await publish();
+    assert.ok(state.issues[0].body.includes(`${url}/commit/${old}`));
+    assert.ok(!state.issues[0].body.includes(`${url}/pull/33`));
 });
 
 test("a stale or unavailable test merge is not presented as the integrated revision", async t => {
@@ -825,7 +877,11 @@ test("unsupported policy, invented locations, mentions and missing re-review evi
     assert.throws(() => show({ tests: "Ask @anyone" }), /mention/);
     assert.throws(() => show({ feedback: [] }), /follow-up/);
     assert.throws(() => show({ mainImpact: "" }), /mainImpact/);
-    assert.throws(() => show({ queueImpact: "https://invalid.test" }), /queueImpact/);
+    const peer = { number: 32, head: old, impact: "Merge the consumer first." };
+    for (const queueImpact of ["PR 32 first", [peer, peer], [{ ...peer, number: 31 }], [{ ...peer, head: "short" }],
+        [{ ...peer, impact: "https://invalid.test" }], [{ ...peer, extra: true }]]) {
+        assert.throws(() => show({ queueImpact }), /queueImpact/);
+    }
     assert.throws(() => show({ recommendation: "consider_approval" }), /findings/);
 });
 

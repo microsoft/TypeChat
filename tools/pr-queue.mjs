@@ -233,7 +233,11 @@ export async function currentTarget(github, commit, number) {
     const history = await reviewTasks(github, commit);
     const item = await assess(github, pr, open, history, Date.now());
     requireValue(!item.wait, `The queued PR is no longer actionable: ${item.wait}`);
-    return { pr, item };
+    if (item.kind === "ci") return { pr, item };
+    const peerHeads = Object.fromEntries(open
+        .filter(other => other.number !== number && other.state === "OPEN" && other.baseRefName === "main" && other.isDraft === false)
+        .map(other => [other.number, other.headRefOid]));
+    return { pr, item, peerHeads };
 }
 
 export function ciLinks(ci) {

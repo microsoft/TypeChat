@@ -229,11 +229,12 @@ Use read-only GitHub tools in this repository at immutable revisions:
    outstanding feedback and issues already fixed on main. Do not block or
    suggest labels for a head-only problem that disappears on integration.
    Anchor remaining blockers to the submitted diff, not test-merge line numbers.
-3. Check the other open PRs targeting main. Start with `item.overlap` (PR
-   number, exact head and shared paths). Inspect relevant hunks at those heads,
-   not just titles. Check for dependencies across files too, such as an API
-   change and a consumer, or competing tests and schema rules. Identify the
-   PRs, distinguish harmless overlap from conflicting edits, duplicate work or
+3. Use `peerHeads` (other open, non-draft PR numbers targeting main mapped
+   to full head SHAs). Start with `item.overlap` (shared paths), then check
+   for dependencies across files too. Inspect relevant hunks and callers at
+   the supplied peer SHAs, not moving branches or just titles. For example,
+   check an API change against a consumer, or a schema rule against a test.
+   Distinguish harmless overlap from conflicting edits, duplicate work or
    incompatible behavior, and suggest merge order, a rebase or a combined
    regression test when it matters. A peer is not merged code. Never assume
    a pending fix will land, or that shared files alone imply conflict.
@@ -276,8 +277,12 @@ Create only `pr-triage.json`, a single JSON object with exactly these fields:
 - `nextStep`: the decision needed and a concrete next step.
 - `mainImpact`: the effective change versus pinned main, including any
   head-only findings superseded upstream and the basis for that conclusion.
-- `queueImpact`: relevant PR numbers, how the changes interact and any
-  ordering or test advice. If none, state what was checked and found independent.
+- `queueImpact`: up to eight distinct objects with `number` (positive PR
+  number), `head` (exact full SHA from `peerHeads`) and `impact` (interaction,
+  ordering or combined test advice). Include every open peer the report
+  relies on, even if no paths overlap. Keep peer-specific advice here, not
+  in free text elsewhere. Never cite an unverified revision. Use `[]` for
+  no interactions; record any coverage gaps in `limitations`.
 - `labels`: an array of distinct suggestions, each with `name` (an exact
   label above) and `reason` (up to 240 characters citing the relevant change).
   Use `[]` when none are needed or the evidence is uncertain.

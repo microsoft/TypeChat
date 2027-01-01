@@ -559,7 +559,11 @@ the submitted head. An older PR base is not the current baseline. Problems
 already resolved upstream are not blockers. The reviewer checks shared paths
 at the recorded peer heads and looks for cross-file dependencies, duplicate
 work, conflicting behavior and useful merge order or regression tests. Sharing
-a file alone is not a conflict. Missing evidence is a limitation, not a pass.
+a file alone is not a conflict. Queue advice links to the exact revision of
+each PR it relies on, including PRs with no files in common. Before reporting,
+reserving writes and publishing, the workflow checks those revisions are still
+open, non-draft and targeting `main`. A push to an unrelated PR with no shared
+files does not invalidate the review. Missing evidence is a limitation, not a pass.
 
 The PR reviewer pins `gpt-6.2-sol` with `max` reasoning. The separate
 threat scan uses the same model with its default effort. Other pilots keep

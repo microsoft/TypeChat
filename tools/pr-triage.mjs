@@ -57,7 +57,13 @@ export function diffLines(patch) {
     return { lines, added, deleted };
 }
 
-// Hash the complete inputs, not just the head. A reply, changed requirement or new CI attempt can invalidate advice.
+function checkReviewSize(evidence) {
+    if (Buffer.byteLength(JSON.stringify(evidence, null, 2) + "\n") > MAX_CONTEXT_BYTES) {
+        throw new IncompleteReview("The full review exceeds the 1 MiB input limit.");
+    }
+}
+
+// Hash the complete target and shared-file evidence, not just the head.
 export async function freezeReview(github, commit, { pr, item }) {
     const { policyText } = await readControls(github, commit, ["GOALS.md"]);
     const context = { commit, policy: policyText, pr, item };
@@ -92,9 +98,7 @@ export async function freezeReview(github, commit, { pr, item }) {
     if (paths.size) throw new IncompleteReview("Incomplete file list.");
     const testMerge = testMergeOid(potentialMergeCommit, commit, item.head);
     const evidence = { ...context, testMerge, thread, linked, files };
-    if (Buffer.byteLength(JSON.stringify(evidence, null, 2)) > MAX_CONTEXT_BYTES) {
-        throw new IncompleteReview("The full review exceeds the 1 MiB input limit.");
-    }
+    checkReviewSize(evidence);
     return evidence;
 }
 
@@ -143,12 +147,15 @@ export async function recheck(github, context, env, kind) {
     requireValue(row.item.head === env.TYPECHAT_HEAD && row.item.kind === kind, "The PR head or CI state changed.");
     const evidence = await freezeReview(github, context.sha, row);
     requireValue(digest(evidence) === env.TYPECHAT_SNAPSHOT, "Stale PR review. The evidence changed.");
-    return evidence;
+    // The report pins the peers it relies on. Hashing the whole index would
+    // discard unrelated reviews whenever any contributor pushed a commit.
+    return kind === "review" ? { ...evidence, peerHeads: row.peerHeads } : evidence;
 }
 
 export async function prepareReview(github, context, env) {
     requireScheduled(context, env);
     const evidence = await recheck(github, context, env, "review");
+    checkReviewSize(evidence);
     writeJson(path.join(env.GITHUB_WORKSPACE, ".typechat-review"), "context.json", evidence);
 }
 
@@ -160,8 +167,17 @@ function validate(report) {
         typeof report.recommendation === "string" && Object.hasOwn(recommendations, report.recommendation) &&
         (report.scope === "in_scope" || report.recommendation === "owner_decision"),
     "Invalid review target or unsupported recommendation. Scope decisions belong to the owner.");
-    for (const field of ["summary", "scopeReason", "nextStep", "mainImpact", "queueImpact", "tests"]) {
+    for (const field of ["summary", "scopeReason", "nextStep", "mainImpact", "tests"]) {
         plain(report[field], field, 800);
+    }
+    requireValue(Array.isArray(report.queueImpact) && report.queueImpact.length <= 8, "Invalid queueImpact list.");
+    const peers = new Set([report.number]);
+    for (const peer of report.queueImpact) {
+        exactKeys(peer, ["number", "head", "impact"], "Invalid queueImpact entry.");
+        requireValue(Number.isSafeInteger(peer.number) && peer.number > 0 && !peers.has(peer.number) &&
+            typeof peer.head === "string" && /^[a-f0-9]{40}$/.test(peer.head), "Invalid or duplicate queueImpact PR.");
+        peers.add(peer.number);
+        plain(peer.impact, "queueImpact", 800);
     }
     requireValue(Array.isArray(report.labels) && report.labels.length <= allowedLabels.size, "Invalid PR label suggestions.");
     const seen = new Set();
@@ -205,13 +221,17 @@ export function reviewText(evidence, report) {
     requireValue(item.number === report.number && item.head === report.head && item.kind === "review",
         "The checked review belongs to another PR or revision.");
     requireValue(item.review !== "re-review" || report.feedback.length > 0, "Missing previous review follow-up.");
+    const interactions = report.queueImpact.map(({ number, head, impact }) => {
+        requireValue(evidence.peerHeads?.[number] === head, `Stale PR review: peer #${number} changed or left the queue.`);
+        return `- [#${number}](${url}/pull/${number}) at [${head.slice(0, 10)}](${url}/commit/${head}): ${markdown(impact)}`;
+    });
     const sections = [
         `**AI recommendation: ${recommendations[report.recommendation]}.** ${markdown(report.summary)}`,
         `**Next:** ${markdown(report.nextStep)}`,
         `**Effect on [main](${url}/commit/${commit})** ` +
             (testMerge ? `([test merge](${url}/commit/${testMerge})): ` : "(no verified test merge): ") +
             markdown(report.mainImpact),
-        `**Queue interactions:** ${markdown(report.queueImpact)}`,
+        interactions.length ? "**Queue interactions:**\n" + interactions.join("\n") : "**Queue interactions:** No interactions reported.",
         `**[Project scope](${url}/blob/${commit}/GOALS.md):** ${markdown(report.scopeReason)}`,
     ];
     const labels = missingLabels(report, evidence.pr.labels.nodes);
