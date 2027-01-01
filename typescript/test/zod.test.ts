@@ -1228,6 +1228,332 @@ describe("getZodSchemaAsTypeScript", () => {
             assert.match(schemaOf("NumberFromString", NumberFromString), /type NumberFromString = string;/);
         });
 
+        it("emits the JSON input of coerced number and date fields", () => {
+            let calls = 0;
+            const Entry = z.object({
+                count: z.coerce.number<string>(),
+                on: z.coerce.date<string>(),
+            });
+            const Wrapped = z.object({
+                count: z.coerce.number().default(() => { calls++; return 1; }),
+                on: z.coerce.date().optional().readonly(),
+                total: z.coerce.number().refine(() => { calls++; return true; }).transform(value => { calls++; return value; }),
+            });
+            const Strict = z.object({ count: z.number(), on: z.date() });
+            const out = getZodSchemaAsTypeScript({ Entry, Wrapped, Strict });
+            assert.equal(calls, 0, "schema emission must not run defaults, refinements or transforms");
+            assert.match(out, /interface Entry \{\s+count: number \| `\$\{number\}`;\s+on: string \| number;\s+\}/);
+            assert.match(out, /interface Strict \{\s+count: number;\s+on: Date;\s+\}/);
+
+            const parsed = Entry.parse({ count: "9", on: "2026-12-02" });
+            assert.deepEqual(parsed, { count: 9, on: new Date("2026-12-02") });
+            assert.deepEqual(Entry.parse({ count: 9, on: parsed.on.getTime() }), parsed);
+            assert.ok(!Entry.safeParse({ count: "nine", on: "2026-12-02" }).success);
+            assert.ok(!Entry.safeParse({ count: "9", on: "not a date" }).success);
+            assert.ok(!Entry.safeParse({ count: "9" }).success);
+            assert.ok(Wrapped.safeParse({ total: "2" }).success);
+            assert.ok(Wrapped.safeParse({ count: "1", on: "2026-12-02", total: 2 }).success);
+            assert.ok(!Strict.safeParse({ count: "9", on: new Date(0) }).success);
+            assert.ok(!Strict.safeParse({ count: 9, on: "2026-12-02" }).success);
+            generatedSchemas.push(`${out}
+                const entries: Entry[] = [{ count: "9", on: "2026-12-02" }, { count: 9, on: ${parsed.on.getTime()} }];
+                // @ts-expect-error the text is not a number
+                const invalidCount: Entry = { count: "nine", on: "2026-12-02" };
+                // @ts-expect-error a coerced date is still required
+                const missingDate: Entry = { count: "9" };
+                const wrapped: Wrapped[] = [{ total: "2" }, { count: "1", on: "2026-12-02", total: 2 }];
+                // @ts-expect-error a number that is not coerced does not accept a string
+                const strictCount: Strict = { count: "9", on: new Date(0) };
+                // @ts-expect-error a date that is not coerced does not accept a string
+                const strictDate: Strict = { count: 9, on: "2026-12-02" };
+            `);
+        });
+
+        it("parenthesizes coerced numbers and dates where a union needs it", () => {
+            const count = z.coerce.number(), on = z.coerce.date();
+            const Rows = z.array(z.tuple([z.array(count), on.optional()]).rest(count));
+            const input = [[["1", 2], "2026-12-02", "3", 4], [[]]];
+            assert.ok(Rows.safeParse(input).success);
+            const out = getZodSchemaAsTypeScript({ Rows, Limited: z.intersection(count, count.min(1)), Dates: z.record(z.string(), on.nullable()) });
+            assert.match(out, /type Rows = \[\(number \| `\$\{number\}`\)\[\], \(string \| number\)\?, \.\.\.\(number \| `\$\{number\}`\)\[\]\]\[\];/);
+            assert.match(out, /type Limited = \(number \| `\$\{number\}`\) & \(number \| `\$\{number\}`\);/);
+            assert.match(out, /type Dates = Record<string, string \| number \| null>;/);
+            generatedSchemas.push(`${out}
+                const rows: Rows = ${JSON.stringify(input)};
+                const dates: Dates = { a: "2026-12-02", b: 0, c: null };
+            `);
+        });
+
+        // Checks JSON inputs of the type `Target` against both Zod and the generated type. Zod throws on the `unmergeable` ones.
+        function assertIntersectionInputs(schema: Record<string, z.ZodType>, accepted: unknown[], unmergeable: unknown[]): string {
+            const out = getZodSchemaAsTypeScript(schema);
+            for (const input of accepted) {
+                assert.ok(schema.Target.safeParse(input).success, `${JSON.stringify(input)} is valid for:\n${out}`);
+            }
+            for (const input of unmergeable) {
+                assert.throws(() => schema.Target.safeParse(input), /Unmergable intersection/, `${JSON.stringify(input)} for:\n${out}`);
+            }
+            generatedSchemas.push([
+                out,
+                ...accepted.map((input, i) => `const accepted${i}: Target = ${JSON.stringify(input)};`),
+                ...unmergeable.map((input, i) => `// @ts-expect-error Zod can't merge ${JSON.stringify(input)}\nconst rejected${i}: Target = ${JSON.stringify(input)};`),
+            ].join("\n"));
+            return out;
+        }
+
+        it("omits a coerced string input that the other side of an intersection keeps", () => {
+            const count = z.coerce.number();
+            const Entry = z.object({ count }).and(z.record(z.string(), z.unknown()));
+            const out = assertIntersectionInputs({ Target: Entry }, [{ count: 9 }], [{ count: "9" }]);
+            assert.match(out, /type Target = \{\s+count: number;\s+\} & Record<string, unknown>;/);
+            assert.match(assertIntersectionInputs({ Target: count.and(z.unknown()) }, [9], ["9"]), /type Target = number & unknown;/);
+
+            assertIntersectionInputs({ Target: z.object({ count }) }, [{ count: 9 }, { count: "9" }], []);
+            assertIntersectionInputs({ Target: z.object({ count }).and(z.object({ count: z.coerce.number() })) }, [{ count: 9 }, { count: "9" }], []);
+            assertIntersectionInputs({ Target: count.and(z.coerce.number()) }, [9, "9"], []);
+        });
+
+        it("finds the value that both sides of an intersection share", () => {
+            const count = z.coerce.number(), kept = z.unknown();
+            const entry = z.object({ count }), bag = z.record(z.string(), kept);
+            const targets: z.ZodType[] = [
+                bag.and(entry), entry.and(z.looseObject({})), entry.and(kept), entry.and(z.object({ count: kept.optional() })),
+                entry.and(z.record(z.literal("count"), kept)), entry.and(z.record(z.enum(["count"]), kept)), z.record(z.enum(["count"]), count).and(bag),
+                z.record(z.literal("count"), count).and(z.record(z.literal("count"), kept)),
+                entry.and(z.object({ count: z.union([z.number(), z.string()]) })),
+                entry.and(z.union([z.object({ count: kept }), bag])), z.union([entry, z.object({ name: z.string() })]).and(bag),
+                entry.readonly().and(bag), entry.nullable().and(bag.nullable()), z.record(z.string(), count).and(bag),
+                entry.and(entry).and(bag), entry.and(bag).and(entry), entry.and(entry.and(bag)),
+                ...[count.optional(), count.nullable(), count.default(1), count.min(2)].map(field => z.object({ count: field }).and(bag)),
+            ];
+            for (const Target of targets) {
+                assertIntersectionInputs({ Target }, [{ count: 9 }], [{ count: "9" }]);
+            }
+            assertIntersectionInputs({ Target: z.object({ size: entry }).and(bag) }, [{ size: { count: 9 } }], [{ size: { count: "9" } }]);
+            for (const text of [z.string().trim(), z.coerce.string(), z.literal("9"), z.enum(["9"])]) {
+                assertIntersectionInputs({ Target: count.and(text) }, [], ["9"]);
+            }
+        });
+
+        it("omits the JSON inputs of a coerced date that an intersection can't merge", () => {
+            const on = z.coerce.date(), iso = "2026-12-02", bag = z.record(z.string(), z.unknown());
+            const out = assertIntersectionInputs({ Target: z.object({ on }).and(bag) }, [], [{ on: iso }, { on: 5 }]);
+            assert.match(out, /type Target = \{\s+on: Date;\s+\} & Record<string, unknown>;/);
+            assertIntersectionInputs({ Target: on.and(z.coerce.number()) }, [], ["5", 5]);
+            assertIntersectionInputs({ Target: on.and(z.coerce.date()) }, [iso, 5], []);
+        });
+
+        it("declares the narrowed form of a named type once", () => {
+            const kept = z.unknown();
+            const Entry = z.object({ count: z.coerce.number() });
+            const Bag = z.record(z.string(), kept);
+            const out = assertIntersectionInputs({
+                Entry, Bag, Target: Entry.and(Bag), Loose: Entry.and(z.looseObject({ id: z.string() })), Plain: Entry.and(z.object({ id: z.string() })), EntryParsed: z.string(),
+            }, [{ count: 9 }], [{ count: "9" }]);
+            assert.match(out, /interface Entry \{\s+count: number \| `\$\{number\}`;\s+\}/);
+            assert.match(out, /type Target = EntryParsed2 & Bag;/);
+            assert.match(out, /type Loose = EntryParsed2 & \{/);
+            assert.match(out, /type Plain = Entry & \{/);
+            assert.equal(out.match(/type EntryParsed2 = \{\s+count: number;\s+\};/g)?.length, 1);
+
+            const Node = z.object({ count: z.coerce.number(), get next() { return Node.optional(); } });
+            assertIntersectionInputs({ Node, Target: Node.and(Bag) }, [{ count: 9, next: { count: 9 } }], [{ count: "9" }, { count: 9, next: { count: "9" } }]);
+            // The two joins differ only from the fourth level on, so they cannot share a form.
+            const Pair = z.object({ count: z.coerce.number(), size: z.coerce.number(), get next() { return Pair.optional(); } });
+            const Counts = z.object({ count: kept, get next() { return Turns.optional(); } });
+            const Turns = z.object({ size: kept, get next() { return Counts.optional(); } });
+            const Sizes = z.object({ size: kept, get next() { return Sizes.optional(); } });
+            const turns = Pair.and(z.object({ count: kept, next: Counts.optional() }));
+            const sizes = Pair.and(z.object({ count: kept, next: z.object({ count: kept, next: Sizes.optional() }).optional() }));
+            const fourth = (count: unknown, size: unknown) => [{ count, size }, { count: "9", size: 9 }, { count: 9, size: "9" }, { count: 9, size: "9" }]
+                .reduce((next, level) => ({ ...level, next }));
+            const named = { Pair, Counts, Turns, Sizes };
+            assertIntersectionInputs({ ...named, Other: sizes, Target: turns }, [fourth(9, "9")], []);
+            assertIntersectionInputs({ ...named, Other: turns, Target: sizes }, [fourth("9", 9)], []);
+            const Joined = Entry.and(Bag);
+            assert.match(schemasOf({ Entry, Joined, Again: Joined.and(z.object({ id: z.string() })) }), /type Again = Joined & \{/);
+            const List = z.object({ size: z.number(), get rest() { return List.optional(); } });
+            assert.match(schemasOf({ List, Bag, Both: List.and(Bag) }), /type Both = List & Bag;/);
+        });
+
+        it("keeps the names of other generated types when a form is added", () => {
+            const keyed = (name: string) => {
+                const key = z.union([z.literal(name), z.number()]);
+                return z.object({ one: z.record(key.or(z.literal("x")), z.string()), two: z.record(key.or(z.literal("y")), z.string()) });
+            };
+            const Entry = keyed("a").extend({ count: z.coerce.number() });
+            const schema = { First: keyed("b"), Entry, RecordInputKey: z.string(), EntryParsed: z.string() };
+            const keyTypes = (other: z.ZodType) => schemasOf({ Target: Entry.and(other), ...schema }).match(/^type RecordInputKey\d.*$/gm);
+            const plain = keyTypes(z.object({ id: z.string() }));
+            assert.equal(plain?.length, 2);
+            assert.deepEqual(keyTypes(z.object({ count: z.unknown() })), plain);
+        });
+
+        it("limits the size of the narrowed forms of named types", () => {
+            const schema: Record<string, z.ZodType> = {};
+            let level: z.ZodType = z.coerce.number();
+            for (let i = 0; i < 14; i++) {
+                level = schema[`Level${i}`] = z.object({ left: level, right: level });
+            }
+            const size = schemasOf(schema).length;
+            assert.ok(schemasOf({ ...schema, Target: level.and(z.record(z.string(), z.unknown())) }).length < 3 * size);
+
+            // Counterparts that differ only in other fields give equal forms, which count once in either order.
+            const shared = z.coerce.number(), kept = z.unknown();
+            const Entry = z.object({ count: shared, size: shared, total: shared });
+            const joins = Object.entries([
+                {}, { size: z.coerce.number() }, { size: shared }, { total: z.coerce.number() }, { size: shared, total: shared },
+            ].map(other => Entry.and(z.object({ count: kept, ...other })))).map(([i, join]): [string, z.ZodType] => [`Join${i}`, join]);
+            const last: [string, z.ZodType] = ["Target", Entry.and(z.object({ size: kept }))];
+            for (const order of [[...joins, last], [last, ...joins]]) {
+                const text = assertIntersectionInputs({ Entry, ...Object.fromEntries(order) }, [{ count: "9", size: 9, total: "9" }], [{ count: 9, size: "9", total: 9 }]);
+                assert.equal(text.match(/type EntryParsed/g)?.length, 2, text);
+            }
+
+            const fields = Array.from({ length: 10 }, (_, i) => `field${i}`);
+            const Wide = z.object(Object.fromEntries(fields.map(name => [name, z.coerce.number()])));
+            const out = schemasOf({ Wide, ...Object.fromEntries(fields.map(name => [`With_${name}`, Wide.and(z.object({ [name]: z.unknown() }))])) });
+            assert.equal(out.match(/type WideParsed/g)?.length, 4);
+            assert.match(out, /type With_field9 = Wide & \{/);
+        });
+
+        it("qualifies a narrowed date next to a declaration named Date", () => {
+            const text = schemasOf({ Date: z.string(), Target: z.coerce.date().and(z.unknown()) });
+            assert.match(text, /type Target = globalThis\.Date & unknown;/);
+        });
+
+        it("narrows a recursive type in the same way in each order of the declarations", () => {
+            const Node = z.object({ count: z.coerce.number().and(z.unknown()), get next() { return Node.optional(); } });
+            const First = Node.and(z.record(z.string(), z.unknown())), Second = Node.and(z.object({ name: z.string() }));
+            for (const schema of [{ Node, First, Second }, { Node, Second, First }]) {
+                assert.match(schemasOf(schema), /type Second = NodeParsed2? & \{/);
+            }
+        });
+
+        describe("reads shared types a limited number of times", () => {
+            // Doubling the depth of a chain doubles the types and the declarations that analyze them, so the
+            // reads grow at most with the square of the depth and stay below a factor of four.
+            const chains: [string, z.ZodType, (previous: z.ZodType, i: number) => z.ZodType][] = [
+                ["an intersection without coercion", z.number(), previous => previous.and(previous)],
+                ["an intersection with coercion", z.coerce.number(), previous => previous.and(previous)],
+                ["a union", z.coerce.number(), previous => previous.or(previous)],
+                ["an object", z.object({ count: z.coerce.number() }), previous => z.object({ left: previous, right: previous })],
+            ];
+            function countReads(first: z.ZodType, next: (previous: z.ZodType, i: number) => z.ZodType, depth: number): number {
+                let reads = 0;
+                const schema: Record<string, z.ZodType> = { Type0: first };
+                for (let i = 1; i <= depth; i++) schema[`Type${i}`] = next(schema[`Type${i - 1}`], i);
+                schema.Target = schema[`Type${depth}`].and(z.record(z.string(), z.unknown()));
+                for (const type of Object.values(schema)) {
+                    const def = type._zod.def;
+                    Object.defineProperty(type._zod, "def", { configurable: true, get: () => { reads++; return def; } });
+                }
+                getZodSchemaAsTypeScript(schema);
+                return reads;
+            }
+            for (const [name, first, next] of chains) {
+                it(`in a chain of ${name}`, () => {
+                    const reads = countReads(first, next, 6), doubled = countReads(first, next, 12);
+                    assert.ok(doubled < 4 * reads, `${doubled} reads after ${reads}`);
+                });
+            }
+
+            it("where each path has another overlap", () => {
+                const entry = z.object({ count: z.coerce.number(), size: z.coerce.number() });
+                const next = (previous: z.ZodType, i: number) => z.union(["a", "b"].map(name =>
+                    previous.and(z.object({ [name + i]: z.string(), count: z.unknown() }))));
+                const reads = countReads(entry, next, 10), deeper = countReads(entry, next, 12);
+                assert.ok(deeper < 2 * reads, `${deeper} reads after ${reads}`);
+            });
+
+            it("and past the limit keeps all inputs of that declaration only", () => {
+                const fields = Array.from({ length: 10_001 }, (_, i) => [`field${i}`, z.coerce.number().optional()]);
+                const Target = z.object({ first: z.coerce.number(), others: z.object(Object.fromEntries(fields)) })
+                    .and(z.object({ first: z.unknown(), others: z.unknown() }));
+                const Simple = z.coerce.number().and(z.unknown());
+                for (const schema of [{ Target, Simple }, { Simple, Target }]) {
+                    const text = assertIntersectionInputs(schema, [{ first: 9, others: { field0: 9, field10000: 9 } }], []);
+                    assert.match(text, /type Simple = number & unknown;/);
+                    assert.doesNotMatch(text, /: number;/);
+                }
+            });
+        });
+
+        it("keeps a coerced string input next to a custom check function", () => {
+            let calls = 0;
+            const count = z.coerce.number(), kept = z.unknown(), on = z.coerce.date(), iso = "2026-12-02T00:00:00.000Z";
+            const assign = (convert: (value: any) => unknown) => (payload: { value: unknown }) => { calls++; payload.value = convert(payload.value); };
+            const toText = assign(String), toNumber = assign(Number), toDate = assign(value => new Date(value));
+            const targets: [z.ZodType, unknown][] = [
+                [count.check(toText).and(kept), "9"], [count.superRefine((_, context) => toText(context)).and(kept), "9"],
+                [count.and(z.string().check(toNumber)), "9"], [on.and(z.string().check(toDate)), iso], [on.and(z.number().check(toDate)), 5],
+                [on.check(assign(value => value.toISOString())).and(z.string()), iso],
+                [z.object({ count: count.check(toText) }).and(z.record(z.string(), kept)), { count: "9" }],
+            ];
+            for (const [Target, input] of targets) {
+                const before = calls;
+                getZodSchemaAsTypeScript({ Target });
+                assert.equal(calls, before, "schema emission must not run user code");
+                assertIntersectionInputs({ Target }, [input], []);
+            }
+            for (const limited of [count.min(1).max(9), count.int(), count.multipleOf(3), count.refine(value => value > 0)]) {
+                assertIntersectionInputs({ Target: limited.and(kept) }, [9], ["9"]);
+            }
+            assertIntersectionInputs({ Target: count.and(z.string().min(1).regex(/9/)) }, [], ["9"]);
+        });
+
+        it("keeps a coerced string input below an optional field with a check", () => {
+            const Details = z.object({ count: z.coerce.number().optional() });
+            const input = { details: { count: "9" } };
+            assertIntersectionInputs({ Target: z.object({ details: Details.optional() }).and(z.unknown()) }, [], [input]);
+            for (const details of [
+                Details.optional().overwrite(() => ({})), Details.optional().refine(value => { delete value?.count; return true; }),
+            ]) {
+                const Target = z.object({ details }).and(z.unknown());
+                assertIntersectionInputs({ Target }, [input], []);
+                assert.doesNotMatch(assertIntersectionInputs({ Details, Target }, [input], []), /DetailsParsed/);
+            }
+        });
+
+        it("keeps a coerced string input where the parsed values can be equal", () => {
+            let calls = 0;
+            const count = z.coerce.number(), entry = z.object({ count }), kept = z.unknown(), bag = z.record(z.string(), kept);
+            const toNumber = z.unknown().transform(value => { calls++; return Number(value); });
+            const targets: z.ZodType[] = [
+                entry.and(z.object({})), entry.and(z.strictObject({ count })), entry.and(z.object({}).catchall(count)), entry.and(z.record(z.string(), count)),
+                entry.and(z.object({ count: toNumber })), entry.and(z.object({ count: kept.overwrite(value => { calls++; return Number(value); }) })),
+                entry.and(z.object({ count: kept.check(payload => { calls++; payload.value = Number(payload.value); }) })),
+                entry.and(z.object({ count: z.lazy(() => { calls++; return z.coerce.number(); }) })),
+                entry.and(z.object({ count: z.union([count, z.string()]) })), entry.and(z.union([z.object({ count: kept }), entry]).pipe(entry)),
+                entry.and(z.object({ count: count.default(() => { calls++; return 1; }).refine(() => { calls++; return true; }) })),
+                entry.and(z.object({}).or(bag)), z.record(z.string(), count).and(z.object({ count }).catchall(kept)),
+                z.record(z.string(), count).overwrite(() => { calls++; return {}; }).and(bag), entry.and(bag.overwrite(() => { calls++; return { count: 9 }; })),
+                entry.and(entry).overwrite(() => { calls++; return {} as { count: number }; }).and(bag), entry.and(bag.refine(value => { calls++; value.count = Number(value.count); return true; })),
+            ];
+            for (const Target of targets) {
+                const before = calls;
+                const out = getZodSchemaAsTypeScript({ Target });
+                assert.equal(calls, before, "schema emission must not run user code");
+                assert.ok(out.includes("number | `${number}`"), out);
+                assertIntersectionInputs({ Target }, [{ count: 9 }, { count: "9" }], []);
+            }
+            assertIntersectionInputs({ Target: entry.and(z.record(z.literal("name"), kept)) }, [{ count: "9", name: "a" }], []);
+            assertIntersectionInputs({ Target: count.and(z.codec(z.string(), z.number(), { decode: Number, encode: String })) }, ["9"], []);
+            assertIntersectionInputs({ Target: entry.and(z.any()) }, [{ count: 9, extra: true }], []);
+            assertIntersectionInputs({ Target: z.object({ text: count.transform(String) }).and(bag) }, [{ text: "9" }], []);
+            assertIntersectionInputs({ Target: z.record(z.string(), count).and(z.object({ name: kept })) }, [{ count: "9", name: 1 }], []);
+
+            // Zod 4.6 lets one side own a key that a constrained record on the other side rejects.
+            const keys = z.string().regex(/^x-/), refined = z.enum(["count"]).refine(() => { calls++; return true; });
+            const before = calls;
+            const out = schemasOf({
+                Counterpart: entry.and(z.record(keys, kept)), RefinedCounterpart: entry.and(z.record(refined, kept)),
+                Values: z.record(keys, count).and(bag), RefinedValues: z.record(refined, count).and(kept),
+            });
+            assert.equal(calls, before, "schema emission must not run user code");
+            assert.equal(out.split("number | `${number}`").length - 1, 4, out);
+        });
+
         it("preserves input precedence for pipelines in arrays and optional tuples", () => {
             const Element = z.union([z.string(), z.number()]).transform(String).pipe(z.string());
             const values = schemaOf("Values", z.array(Element));

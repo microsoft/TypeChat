@@ -152,6 +152,17 @@ defaults and transforms. For example, `count: z.number().default(1)` becomes
 `.transform()`, while a required input stays required. Generating the schema
 does not run default factories or transforms; validation still uses Zod's output.
 
+Coerced numbers and dates also show the input before coercion: `z.coerce.number()`
+becomes ``number | `${number}` `` and `z.coerce.date()` becomes `string | number`,
+which is date text or a timestamp in milliseconds. Text like `"nine"` or
+`"not a date"` still fails Zod validation. In an intersection, an input is left out
+when the other side is known to keep it unchanged, because Zod can't merge the two
+results: `z.coerce.number().and(z.unknown())` becomes `number & unknown`. This also
+covers the fields of objects, records and named types, but arrays, tuples and some
+other cases still show both inputs. A named type keeps its declaration, and the
+intersection can refer to a second one that narrows some fields, such as
+`EntryParsed` for `Entry`.
+
 ### Running the tests
 
 Run the test suite with `npm test`. Package tests verify named and default imports,
