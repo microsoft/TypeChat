@@ -285,9 +285,7 @@ test("am and pm share the Pacific day's balance, releasing unused credits only a
     const { github, context, state, env } = fixture(t);
     const morning = new Date("2026-12-31T14:17:00Z");
     const evening = new Date("2027-01-01T02:17:00Z");
-    github.rest.actions.getWorkflowRun = async ({ run_id }) => ({ data: {
-        id: run_id, head_branch: "main", path: ".github/workflows/pr-review.yml", event: "schedule", status: "completed",
-    } });
+    github.rest.actions.getWorkflowRun = async () => ({ data: state.reviewRun });
     const add = (name, id = context.runId) => state.artifacts.push({
         id: state.artifacts.length + 1, name, expired: false,
         workflow_run: { id, head_branch: "main", repository_id: REPOSITORY.id, head_repository_id: REPOSITORY.id },
@@ -310,6 +308,10 @@ test("am and pm share the Pacific day's balance, releasing unused credits only a
     next();
     add(await reserveWindow(github, context, env, [{ kind: "review", number: 19, head }], evening));
     env.TYPECHAT_PR = "19";
+    state.reviewRun.status = "in_progress";
+    await assert.rejects(nextCISlot(github, evening), /ambiguous morning/);
+    await assert.rejects(reserveReview(github, context, env, evening), /ambiguous morning/);
+    state.reviewRun.status = "completed";
     assert.equal(await reserveReview(github, context, env, evening), 1);
     add("typechat-pr-hold-1");
     next();
@@ -360,14 +362,25 @@ test("CI and scheduled reviews share the Pacific day even across activation and 
     assert.ok(await nextCISlot(github, new Date("2027-01-02T08:00:00Z")));
 });
 
-test("midday CI activation cannot overspend earlier review reservations", async t => {
-    const { state, github, context, env } = fixture(t);
-    const now = new Date("2027-01-01T14:17:00Z");
-    const window = await reserveWindow(github, context, env, [], now);
-    const names = [window, ...Array.from({ length: 19 }, (_, i) => `typechat-pr-hold-${i + 1}`)];
-    state.artifacts = names.map((name, id) => ({ name, id: id + 1, expired: false, workflow_run: state.receipt.workflow_run }));
-    github.rest.actions.getWorkflowRun = async () => ({ data: state.reviewRun });
-    assert.equal(await nextCISlot(github, now), null, "9975 credits already held");
+test("CI counts active review holds in either Pacific half-day without waiting for the pass to finish", async t => {
+    for (const now of [new Date("2027-01-01T14:17:00Z"), new Date("2027-01-02T02:17:00Z")]) {
+        const { state, github, context, env } = fixture(t);
+        const add = name => state.artifacts.push({
+            id: state.artifacts.length + 1, name, expired: false, workflow_run: state.receipt.workflow_run,
+        });
+        add(await reserveWindow(github, context, env, [], now));
+        add("typechat-pr-hold-1");
+        add("typechat-pr-hold-2");
+        github.rest.actions.getWorkflowRun = async () => ({ data: { ...state.reviewRun, status: "in_progress", conclusion: null } });
+        assert.equal(await nextCISlot(github, now), "typechat-pr-budget-2027-01-01-ci-1");
+
+        for (let i = 3; i <= 19; i++) add(`typechat-pr-hold-${i}`);
+        assert.equal(await nextCISlot(github, now), null, "9975 credits already held");
+        add("typechat-pr-used-1-425");
+        assert.ok(await nextCISlot(github, now), "checked usage releases exactly enough for one CI slot");
+        add("typechat-pr-hold-2");
+        await assert.rejects(nextCISlot(github, now), /Invalid review reservation/);
+    }
 });
 
 test("an actionable checked revision creates one assigned issue with evidence and a native closing link", async t => {

@@ -686,8 +686,12 @@ definition requires reviewing its workflow ID and blob pin before reuse.
 2. The assessment reserves **100 credits plus 25 for independent detection**.
    Up to **1,000** of the shared Pacific day's 10,000 credits are reserved
    for CI, leaving 9,000 for scheduled reviews. CI holds the full 125 per
-   admission, including failures. Earlier review reservations still count
-   when switching on mid-day. Pausing does not refund existing CI holds.
+   admission, including failures. CI and scheduled reviews reserve credits
+   under the same lock. CI can start during the current Pacific half-day's
+   review pass, counting each unsettled review at the full 525 credits.
+   An earlier pass that day must have finished before its balance is used.
+   Earlier reservations still count when switching on mid-day. Pausing
+   does not refund existing CI holds.
 3. Only after separate owner authorization, set
    `TYPECHAT_PR_CI_APPROVAL_ENABLED=true` for future events. The read-only
    model must classify every changed file and the overall change as routine;

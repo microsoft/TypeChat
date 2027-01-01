@@ -394,13 +394,16 @@ async function windowUsage(github, { runId, artifactId }) {
     return { spent, count: slots.size };
 }
 
-async function previousWindowUsage(github, name) {
+async function scheduledWindowUsage(github, currentWindow, period) {
+    const name = `${currentWindow.slice(0, -3)}-${period}`;
     const prior = await priorIntent(github, name);
     if (!prior) return 0;
     const { data: run } = await github.rest.actions.getWorkflowRun({ ...api, run_id: prior.runId });
+    // The shared admission lock keeps new holds out while CI counts the active pass.
+    const active = name === currentWindow && run.status === "in_progress";
     requireValue(run.id === prior.runId && run.head_branch === "main" && run.event === "schedule" &&
-        run.path === controller && run.status === "completed" && !await priorIntent(github, name, prior.artifactId),
-    `Unverified or ambiguous ${name.endsWith("-am") ? "morning" : "evening"} reservation.`);
+        run.path === controller && (run.status === "completed" || active) && !await priorIntent(github, name, prior.artifactId),
+    `Unverified or ambiguous ${period === "am" ? "morning" : "evening"} reservation.`);
     return (await windowUsage(github, prior)).spent;
 }
 
@@ -412,8 +415,8 @@ function ciSlot(window, slot) {
 // the full amount, including on failure, and cannot borrow from PR reviews.
 export async function nextCISlot(github, now = new Date()) {
     const window = windowName(now);
-    const morning = await previousWindowUsage(github, window.replace(/-pm$/, "-am"));
-    const evening = await previousWindowUsage(github, window.replace(/-am$/, "-pm"));
+    const morning = await scheduledWindowUsage(github, window, "am");
+    const evening = await scheduledWindowUsage(github, window, "pm");
     const limit = Math.min(ciBudget.daily, reviewBudget.daily - morning - evening);
     for (let slot = 1; slot * (ciBudget.reviewer + ciBudget.scan) <= limit; slot++) {
         const name = ciSlot(window, slot);
@@ -434,7 +437,7 @@ export async function reserveReview(github, context, env, now = new Date()) {
         remaining -= ciBudget.daily;
     }
     if (window.endsWith("-pm")) {
-        remaining -= await previousWindowUsage(github, window.replace(/-pm$/, "-am"));
+        remaining -= await scheduledWindowUsage(github, window, "am");
     }
     if (remaining < reservation) return null;
 
