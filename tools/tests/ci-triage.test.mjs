@@ -8,8 +8,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { parse } from "yaml";
-import { REPOSITORY, createCandidateScan, readJson, writeJson } from "../discussion-draft.mjs";
-import { ciBudget, ciWorkflows } from "../pr-queue.mjs";
+import { ACTIONS_BOT_ID, REPOSITORY, createCandidateScan, readJson, writeJson } from "../discussion-draft.mjs";
+import { ciBudget, ciWorkflows, intentName, marker } from "../pr-queue.mjs";
 import { authorizeCI, checkedAssessment, prepareAssessment, prepareCI, routineAssessment, stageTriage } from "../ci-triage.mjs";
 
 const workflow = name => parse(fs.readFileSync(new URL(`../../.github/workflows/${name}.yml`, import.meta.url), "utf8"));
@@ -67,13 +67,14 @@ function fixture(t) {
     const latest = structuredClone(pr);
     const exported = { id: 200, name: "assess / Check CI assessment", conclusion: "success", run_id: 100, run_attempt: 1, steps: [] };
     const artifacts = [];
+    const issues = [];
     const calls = [];
     const github = {
         graphql: async query => {
             const result = { databaseId: REPOSITORY.id, isPrivate: false, defaultBranchRef: { name: "main", target: { oid: main } } };
             if (query.includes("CIHead")) return { repository: { ...result, pullRequest: live } };
             assert.match(query, /ReviewInventory/);
-            return { repository: { ...result, page: connection([]) } };
+            return { repository: { ...result, page: connection(issues) } };
         },
         rest: {
             git: { getTree: async () => data({ tree: entries, truncated: false }) },
@@ -144,7 +145,7 @@ function fixture(t) {
         if (await routineAssessment(github, context, env)) env.TYPECHAT_CI_ROUTINE = env.TYPECHAT_SNAPSHOT;
         return result;
     }
-    return { context, env, pr, github, runs, live, files, entries, comparison, latest, calls, exported, artifacts,
+    return { context, env, pr, github, runs, live, files, entries, comparison, latest, calls, exported, artifacts, issues,
         prepare, reserve, assess, authorize: () => authorizeCI(github, context, env) };
 }
 
@@ -174,6 +175,48 @@ test("a newer head blocks the first approval or revokes the second without retar
     }
 });
 
+test("an owner decision, inbox task or reserved write stops CI immediately before either approval", async t => {
+    const target = { number: 31, head, kind: "ci" };
+    const interventions = [
+        f => { f.live.reviews = connection([{ commit: { oid: head } }]); },
+        f => f.issues.push({
+            number: 91, id: "I_91", author: { __typename: "Bot", id: ACTIONS_BOT_ID },
+            body: `${marker(target)}\n\nInspect CI.`, closed: false, locked: false, lastEditedAt: null,
+        }),
+        f => f.artifacts.push({
+            id: 333, name: intentName(target), workflow_run: { id: 99, repository_id: REPOSITORY.id },
+        }),
+    ];
+    for (const intervene of interventions) {
+        for (const index of [0, 1]) {
+            const f = fixture(t);
+            await f.assess();
+            const getRun = f.github.rest.actions.getWorkflowRun;
+            f.github.rest.actions.getWorkflowRun = async request => {
+                const response = await getRun(request);
+                if (request.run_id === f.runs[index].id) intervene(f);
+                return response;
+            };
+            await assert.rejects(f.authorize(), /owner decision|maintainer decision/);
+            assert.deepEqual(f.calls.filter(Number.isInteger), index === 0 ? [] : [500]);
+        }
+    }
+});
+
+test("an older decision and a running first job do not block the second pending run", async t => {
+    const f = fixture(t);
+    f.live.reviews = connection([{ commit: { oid: main } }]);
+    await f.assess();
+    const send = f.github.request;
+    f.github.request = async (...args) => {
+        const response = await send(...args);
+        f.runs[0].status = "in_progress";
+        f.runs[0].conclusion = null;
+        return response;
+    };
+    assert.deepEqual(await f.authorize(), [500, 501]);
+});
+
 test("workflow, build, dependency, hook, rename, executable and incomplete changes stay manual before spending", async t => {
     for (const file of [".github/workflows/ci.js.yml", "tools/pr-queue.mjs", "typescript/package-lock.json",
         "typescript/package.json", "python/pyproject.toml", "python/tests/conftest.py", "python/src/typechat/__about__.py",
@@ -197,6 +240,8 @@ test("workflow, build, dependency, hook, rename, executable and incomplete chang
         f => { f.live.potentialMergeCommit.tree.oid = main; },
         f => { f.live.locked = true; },
         f => { f.live.reviews = connection([{ commit: { oid: head } }]); },
+        f => { f.live.reviews = connection([{ commit: null }]); },
+        f => { f.live.reviews.totalCount++; },
         f => { f.runs[0].pull_requests = [{ number: 32 }]; },
         f => { f.runs[0].workflow_id = 42; },
         f => { f.runs[0].head_repository = { id: 999 }; },

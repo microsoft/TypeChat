@@ -62,7 +62,7 @@ const targetQuery = `query CIHead($number:Int!) {
                 tree { oid } associatedPullRequests(first:2) { totalCount nodes { id } }
             } } }
             potentialMergeCommit { oid tree { oid } parents(first:2) { totalCount nodes { oid } } }
-            reviews(last:1,author:"${OWNER.login}",states:[APPROVED,CHANGES_REQUESTED]) { nodes { commit { oid } } }
+            reviews(last:100,author:"${OWNER.login}",states:[APPROVED,CHANGES_REQUESTED]) { totalCount nodes { commit { oid } } }
         }
     }
 }`;
@@ -111,7 +111,7 @@ function matchesRun(run, workflow, pr) {
             run.pull_requests[0].base?.sha === pr.base.sha && run.pull_requests[0].base?.ref === "main");
 }
 
-async function evidence(github, context, target) {
+async function currentPR(github, context, target) {
     const pr = context.payload.pull_request;
     const { repository } = await github.graphql(targetQuery, { number: target.number });
     const live = repository?.pullRequest;
@@ -127,9 +127,23 @@ async function evidence(github, context, target) {
         live.headRepository.isPrivate === false && live.author?.__typename === "User" && live.author.databaseId === pr.user.id &&
         live.mergeable === "MERGEABLE" && merge && branch?.oid === target.head && sha.test(branch.tree?.oid) &&
         branch.tree.oid === live.potentialMergeCommit.tree?.oid && branch.associatedPullRequests?.totalCount === 1 &&
-        branch.associatedPullRequests.nodes?.[0]?.id === live.id && Array.isArray(live.reviews?.nodes) &&
-        !live.reviews.nodes.some(review => review.commit?.oid === target.head),
-    "The latest PR, test merge or fork association is stale, ambiguous or already reviewed.");
+        branch.associatedPullRequests.nodes?.[0]?.id === live.id,
+    "The latest PR, test merge or fork association is stale or ambiguous.");
+    eligible(Array.isArray(live.reviews?.nodes) && live.reviews.totalCount === live.reviews.nodes.length &&
+        live.reviews.nodes.every(review => sha.test(review?.commit?.oid) && review.commit.oid !== target.head),
+    "An owner decision exists for this head or the review history is incomplete.");
+    return { live, merge };
+}
+
+async function checkInbox(github, commit, target) {
+    const tasks = await reviewTasks(github, commit);
+    eligible(!tasks.has(revisionKey(target)) && !await priorIntent(github, intentName(target)),
+        "There is already a maintainer decision task or write intent for this head.");
+}
+
+async function evidence(github, context, target) {
+    const pr = context.payload.pull_request;
+    const { live, merge } = await currentPR(github, context, target);
     eligible(live.files?.totalCount > 0 && live.files.totalCount <= 12 && live.files.totalCount === live.files.nodes?.length &&
         live.files.nodes.every(file => routinePath(file.path, file.changeType)), "Changes require maintainer inspection.");
     const { data } = await github.rest.actions.listWorkflowRunsForRepo({
@@ -143,9 +157,7 @@ async function evidence(github, context, target) {
         return { id: run.id, workflow: workflow.id, path: workflow.path };
     });
     eligible(new Set(runs.map(run => run.id)).size === runs.length, "Ambiguous CI run IDs.");
-    const tasks = await reviewTasks(github, context.sha);
-    eligible(!tasks.has(revisionKey(target)) && !await priorIntent(github, intentName(target)),
-        "There is already a maintainer decision task or write intent for this head.");
+    await checkInbox(github, context.sha, target);
     const { fingerprints, policyText } = await readControls(github, context.sha, ["GOALS.md", ...ciWorkflows.map(w => w.path)]);
     eligible(ciWorkflows.every(w => fingerprints[w.path] === w.blob), "The trusted CI definitions have changed.");
     const files = await changes(github, context.sha, target.head);
@@ -276,6 +288,11 @@ export async function authorizeCI(github, context, env) {
         "The pending CI run changed. Inspect the workflow before approving.");
         const { data: branch } = await github.rest.repos.getBranch({ ...api, branch: "main" });
         requireValue(branch.commit?.sha === input.commit, "TypeChat main advanced. No further CI authorizations.");
+        // A maintainer can intervene without a push. Don't require an already
+        // released sibling run to still be pending when checking the next one.
+        await checkInbox(github, input.commit, input);
+        const { merge } = await currentPR(github, context, input);
+        requireValue(merge === input.merge, "The test merge changed. No further CI authorizations.");
         // The approval API has no expected-head parameter. Read the live PR last
         // for each run, and never retarget a decision to a replacement run ID.
         const { data: latest } = await github.rest.pulls.get({ ...api, pull_number: input.number });

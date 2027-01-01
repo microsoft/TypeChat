@@ -702,7 +702,10 @@ definition requires reviewing its workflow ID and blob pin before reuse.
    detection checks the patch and the exact verdict. Only the final trusted
    job has Actions write permission. It verifies the checked result, original
    reservations, run IDs, workflow definitions, `main` and latest PR head.
-   It reads the PR again immediately before **each** approval.
+   Immediately before **each** approval it rechecks the inbox, pending
+   inbox writes, owner decisions and latest PR revision. If a maintainer
+   intervenes between approvals, the remaining run stays pending even
+   when the commit has not changed. A run already released is not canceled.
    [GitHub's approval API](https://docs.github.com/en/rest/actions/workflow-runs#approve-a-workflow-run-for-a-fork-pull-request)
    takes a run ID, not an atomic expected SHA. A later push needs its own
    decision; clearance never transfers to a new run.
