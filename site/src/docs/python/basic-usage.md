@@ -298,6 +298,9 @@ attempt; cancellation propagates. HTTP failures do not expose raw provider
 payloads. Malformed provider replies do not cause a retry or a JSON repair.
 In Chat Completions, `message.content` must be a string. An empty string is
 text, but an explicit `null` now returns a `Failure` instead of empty text.
+A reply that reports content filtering or a refusal (`finish_reason: "content_filter"`,
+a nonempty `message.refusal`, or filtered `content_filter_results` or `prompt_filter_results`)
+also returns a fixed, payload-free `Failure` without a JSON repair, even alongside text.
 
 Automatic Responses-to-Chat fallback is deferred: there is no switch, URL
 inference, capability cache, or extra fallback request. Keep using default Chat
