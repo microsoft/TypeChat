@@ -184,9 +184,80 @@ for (const [name, body] of [["parts", splitAcrossParts], ["messages", splitAcros
     });
 }
 
+// A completed reply keeps every output_text fragment too, not just the first part or message.
+for (const [name, body] of [["parts", splitAcrossParts], ["messages", splitAcrossMessages]] as const) {
+    const completed = { ...body, status: "completed", incomplete_details: null };
+    const expected = '{"name":"Al';
+
+    test(`HTTP Responses: completed output keeps text split across ${name}`, async t => {
+        const { model } = httpModel(t, [completed]);
+        const result = await model.complete("request");
+        assert.ok(result.success);
+        assert.equal(result.data, expected);
+    });
+
+    test(`client Responses: completed output keeps text split across ${name}`, async () => {
+        const { model } = clientModel([completed]);
+        const result = await model.complete("request");
+        assert.ok(result.success);
+        assert.equal(result.data, expected);
+    });
+}
+
 test("HTTP Responses: completed replies with null incomplete_details are unchanged", async t => {
     const { model } = httpModel(t, [responseBody(complete, { incomplete_details: null })]);
     const result = await model.complete("request");
     assert.ok(result.success);
     assert.equal(result.data, complete);
 });
+
+// A completed reply must not drop a malformed output_text part and succeed on
+// the remaining fragments: missing or non-string text is a format error.
+const malformedParts: [string, Record<string, unknown>][] = [
+    ["non-string text", { type: "output_text", text: 0 }],
+    ["null text", { type: "output_text", text: null }],
+    ["missing text", { type: "output_text" }]
+];
+
+for (const [name, malformedPart] of malformedParts) {
+    const completed = {
+        status: "completed", incomplete_details: null,
+        output: [{ type: "message", role: "assistant", content: [
+            { type: "output_text", text: '{"qty":1' },
+            malformedPart,
+            { type: "output_text", text: "2}" }
+        ] }]
+    };
+
+    test(`HTTP Responses: completed output with ${name} between valid fragments is a format error`, async t => {
+        const { model } = httpModel(t, [completed]);
+        const result = await model.complete("request");
+        assert.ok(!result.success);
+        assert.ok(result.message.startsWith("REST API unexpected response format:"));
+    });
+
+    test(`client Responses: completed output with ${name} between valid fragments is a format error`, async () => {
+        const { model } = clientModel([completed]);
+        const result = await model.complete("request");
+        assert.ok(!result.success);
+        assert.ok(result.message.startsWith("REST API unexpected response format:"));
+    });
+
+    const incomplete = { ...completed, ...truncated };
+
+    test(`HTTP Responses: incomplete output with ${name} keeps the valid fragments`, async t => {
+        const { model } = httpModel(t, [incomplete]);
+        const result = await model.complete("request");
+        assert.ok(!result.success);
+        assert.equal(result.message, "REST API response was not completed: max_output_tokens");
+        assert.equal(result.responseText, '{"qty":12}');
+    });
+
+    test(`client Responses: incomplete output with ${name} keeps the valid fragments`, async () => {
+        const { model } = clientModel([incomplete]);
+        const result = await model.complete("request");
+        assert.ok(!result.success);
+        assert.equal(result.message, "REST API response was not completed: max_output_tokens");
+        assert.equal(result.responseText, '{"qty":12}');
+    });
+}
