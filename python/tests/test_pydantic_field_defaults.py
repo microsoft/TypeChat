@@ -780,7 +780,6 @@ def test_nested_and_self_types_match_the_validator(target: type[Any], value: Any
     assert isinstance(TypeChatValidator(target).validate_object(value), Success if accepted else Failure)
 
 
-@pytest.mark.xfail(reason="Nested overrides and inherited `Self` need the `Omit` that microsoft/TypeChat#605 adds.")
 @pytest.mark.parametrize(("target", "value", "accepted"), COMBINED)
 def test_nested_and_self_types_compile(target: type[Any], value: Any, accepted: bool, tmp_path: Path) -> None:
     check_assignment(target, value, accepted, tmp_path)
