@@ -993,6 +993,40 @@ describe("getZodSchemaAsTypeScript", () => {
             }
         });
 
+        it("reads recursive and repeated tag types once", () => {
+            let reads = 0;
+            const unionOf = (first: z.ZodType, getSecond: () => z.ZodType) => {
+                const options: [z.ZodType, z.ZodType] = [first, first];
+                return z.union(Object.defineProperty(options, 1, { get: () => { reads++; return getSecond(); } }));
+            };
+            const Loop: z.ZodType = unionOf(z.number(), () => LoopInput);
+            const LoopInput = Loop.catch(0);
+            const names: Record<string, z.ZodType> = {};
+            let Repeated: z.ZodType = z.number();
+            for (let i = 0; i < 16; i++) {
+                const inner = Repeated;
+                names[`Repeated${i}`] = Repeated = unionOf(inner, () => inner);
+            }
+            const Circle = z.object({ kind: z.literal("shape"), type: z.literal("circle") });
+            const Text = z.object({ kind: z.literal("text").optional(), text: z.string() });
+            const getText = (Square: z.ZodType) => {
+                const Shape = z.discriminatedUnion("type", [Circle, asBranch(Square)]);
+                const Item = z.discriminatedUnion("kind", [Shape, Text], { unionFallback: true });
+                reads = 0;
+                const text = getZodSchemaAsTypeScript({ ...names, Item });
+                assert.ok(reads < 1000, `${reads} reads`);
+                return `${text} const valid: Item = { kind: 5, type: "square" };`;
+            };
+            const type = z.literal("square");
+            generatedSchemas.push(getText(z.object({ kind: Loop, type })));
+            for (const Square of [z.object({ kind: Repeated, type }), z.object({ type }).catchall(Repeated), z.object({ type }).catchall(z.intersection(Repeated, Repeated))]) {
+                generatedSchemas.push(`${getText(Square)}
+                    // @ts-expect-error The tag is a number.
+                    const invalid: Item = { kind: "other", type: "square" };
+                `);
+            }
+        });
+
         it("does not run the factory of a lazy branch", () => {
             let calls = 0;
             const Add = z.object({ kind: z.literal("add").optional(), type: z.literal("a"), amount: z.number() });

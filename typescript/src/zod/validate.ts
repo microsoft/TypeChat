@@ -278,7 +278,15 @@ function addTagRule(tagRules: TagRules, tag: string, rule: TagRule | undefined):
 // Whether the input type of a schema has room for a tag value. Like the emitted types, this leaves checks to Zod, and a
 // schema with an unknown input, like a lazy one, counts as accepting the value. No user code runs. With `anyOfType`, the
 // value stands for its whole type, and a symbol for all but strings, numbers, booleans, bigints, null and undefined.
-function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive, anyOfType = false): boolean {
+function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive, anyOfType = false, results = new Map<z.core.$ZodType, boolean>()): boolean {
+    // Unions can share options and a schema can contain itself, so check each schema once.
+    const accepts = (inner: z.core.$ZodType): boolean => {
+        if (!results.has(inner)) {
+            results.set(inner, false);
+            results.set(inner, mayAcceptValue(inner, value, anyOfType, results));
+        }
+        return !!results.get(inner);
+    };
     const matches = (other: unknown) => other === value || (anyOfType && typeof other === typeof value);
     const def = getTypeDef(type);
     switch (def.type) {
@@ -295,17 +303,17 @@ function mayAcceptValue(type: z.core.$ZodType, value: z.core.util.Primitive, any
         case "enum":
             return z.core.util.getEnumValues(def.entries).some(matches);
         case "nullable":
-            return value === null || mayAcceptValue(def.innerType, value, anyOfType);
+            return value === null || accepts(def.innerType);
         case "optional":
-            return value === undefined || mayAcceptValue(def.innerType, value, anyOfType);
+            return value === undefined || accepts(def.innerType);
         case "default": case "prefault": case "readonly":
-            return mayAcceptValue(def.innerType, value, anyOfType);
+            return accepts(def.innerType);
         case "pipe":
-            return mayAcceptValue(def.in, value, anyOfType);
+            return accepts(def.in);
         case "union":
-            return def.options.some(option => mayAcceptValue(option, value, anyOfType));
+            return def.options.some(accepts);
         case "intersection":
-            return mayAcceptValue(def.left, value, anyOfType) && mayAcceptValue(def.right, value, anyOfType);
+            return accepts(def.left) && accepts(def.right);
         case "undefined": case "void":
             return value === undefined;
         case "never":
@@ -340,10 +348,13 @@ function limitTagRule(type: z.core.$ZodType, tag: string, rule: TagRule): TagRul
     return rule;
 }
 
-// Whether the emitted input type is `any`, also behind a wrapper or in a union.
-function isAnyInput(type: z.core.$ZodType): boolean {
+// Whether a schema is `z.any()`, also behind a wrapper, on the input side of a pipe or in a union.
+function isAnyInput(type: z.core.$ZodType, visited = new Set<z.core.$ZodType>()): boolean {
+    if (visited.has(type)) return false;
+    visited.add(type);
     const def = getTypeDef(type);
-    return def.type === "any" || (def.type === "union" ? def.options.some(isAnyInput) : "innerType" in def ? isAnyInput(def.innerType) : def.type === "pipe" && isAnyInput(def.in));
+    if (def.type === "union") return def.options.some(option => isAnyInput(option, visited));
+    return def.type === "any" || ("innerType" in def ? isAnyInput(def.innerType, visited) : def.type === "pipe" && isAnyInput(def.in, visited));
 }
 
 // Whether a branch rejects a tag that the rule leaves in. One rule next to the name of a union cannot express that,
