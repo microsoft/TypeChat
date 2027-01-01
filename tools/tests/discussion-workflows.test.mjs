@@ -727,6 +727,6 @@ test("CI covers helper changes and compiles the agent workflows with the pinned 
         assert.ok(checks.on[event].paths.includes(".github/workflows/**"));
     }
     const compile = checks.jobs.compile.steps.find(step => step.name === "Validate and compile agent workflows");
-    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage pr-triage issue-implementation --strict --no-check-update --no-logo/);
+    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage pr-triage ci-triage issue-implementation --strict --no-check-update --no-logo/);
     assert.match(compile.run, /--action-tag 32ecafbc061c9af57e9361942099e381102ae304/);
 });

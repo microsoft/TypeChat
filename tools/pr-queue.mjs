@@ -11,13 +11,15 @@ const repo = `${api.owner}/${api.repo}`;
 export const url = `https://github.com/${repo}`;
 export const reviewLabel = "pr-review";
 export const reviewBudget = Object.freeze({ reviewer: 500, scan: 25, daily: 10000 });
+export const ciBudget = Object.freeze({ reviewer: 100, scan: 25, daily: 1000 });
 const reservation = reviewBudget.reviewer + reviewBudget.scan;
 const controller = ".github/workflows/pr-review.yml";
 const quietMinutes = 30;
 const sha = /^[a-f0-9]{40}$/;
-const workflows = [
-    { name: "Node.js", path: ".github/workflows/ci.js.yml" },
-    { name: "Python", path: ".github/workflows/ci.python.yml" },
+// A change to either audited, read-only CI definition requires explicit review of the gate too.
+export const ciWorkflows = [
+    { name: "Node.js", path: ".github/workflows/ci.js.yml", id: 63770313, blob: "e26b441ae162ba12da3d1d5af19fe0a38e69ffee" },
+    { name: "Python", path: ".github/workflows/ci.python.yml", id: 87248034, blob: "b9a26ca01b82a308b69a82aa731388ea06b19fb6" },
 ];
 
 export function requireScheduled(context, env, publishing = false) {
@@ -101,7 +103,7 @@ export async function reviewTasks(github, commit) {
 }
 
 export function ciEvidence(pr, runs) {
-    return workflows.map(({ name, path }) => {
+    return ciWorkflows.map(({ name, path }) => {
         // GitHub frequently leaves pull_requests empty on fork runs. Match the fork, ref and exact SHA too.
         const relevant = runs.filter(run => run.path === path && run.event === "pull_request" &&
             run.repository?.id === REPOSITORY.id && run.head_repository?.id === pr.headRepository.databaseId &&
@@ -169,8 +171,20 @@ export function route(pr, task, now) {
 
 function overlap(pr, open) {
     const paths = new Set(pr.files.nodes.map(file => file.path));
-    return open.filter(other => other.number !== pr.number && !other.isDraft &&
-        other.files?.nodes.some(file => paths.has(file.path))).map(other => ({ number: other.number, head: other.headRefOid }));
+    const peers = [];
+    for (const other of open) {
+        if (other.number === pr.number || other.isDraft) continue;
+        const shared = other.files?.nodes.map(file => file.path).filter(file => paths.has(file));
+        if (shared?.length) peers.push({ number: other.number, head: other.headRefOid, paths: shared });
+    }
+    return peers;
+}
+
+// GitHub can still advertise a mergeable PR's test commit from a previous main.
+export function testMergeOid(merge, commit, head) {
+    const parents = merge?.parents;
+    return sha.test(merge?.oid) && parents?.totalCount === 2 && parents.nodes?.length === 2 &&
+        parents.nodes[0]?.oid === commit && parents.nodes[1]?.oid === head ? merge.oid : null;
 }
 
 export const revisionKey = item => `${item.number}-${item.head}`;
@@ -219,7 +233,11 @@ export async function currentTarget(github, commit, number) {
     const history = await reviewTasks(github, commit);
     const item = await assess(github, pr, open, history, Date.now());
     requireValue(!item.wait, `The queued PR is no longer actionable: ${item.wait}`);
-    return { pr, item };
+    if (item.kind === "ci") return { pr, item };
+    const peerHeads = Object.fromEntries(open
+        .filter(other => other.number !== number && other.state === "OPEN" && other.baseRefName === "main" && other.isDraft === false)
+        .map(other => [other.number, other.headRefOid]));
+    return { pr, item, peerHeads };
 }
 
 export function ciLinks(ci) {
@@ -301,7 +319,7 @@ export async function collectQueue(github, commit, publishing, now = Date.now())
 export function queueSummary(commit, rows) {
     const summary = [
         `## TypeChat PR queue - ${rows.length} open against main`,
-        `[Approved policy](${url}/blob/${commit}/GOALS.md) - advisory only. No CI or PR approvals.`,
+        `[Approved policy](${url}/blob/${commit}/GOALS.md) - this queue does not approve CI or PRs.`,
         "", "| PR | Routing | Exact-head workflows |", "| --- | --- | --- |",
     ];
     for (const { item } of rows) {
@@ -380,6 +398,37 @@ async function windowUsage(github, { runId, artifactId }) {
     return { spent, count: slots.size };
 }
 
+async function scheduledWindowUsage(github, currentWindow, period) {
+    const name = `${currentWindow.slice(0, -3)}-${period}`;
+    const prior = await priorIntent(github, name);
+    if (!prior) return 0;
+    const { data: run } = await github.rest.actions.getWorkflowRun({ ...api, run_id: prior.runId });
+    // The shared admission lock keeps new holds out while CI counts the active pass.
+    const active = name === currentWindow && run.status === "in_progress";
+    requireValue(run.id === prior.runId && run.head_branch === "main" && run.event === "schedule" &&
+        run.path === controller && (run.status === "completed" || active) && !await priorIntent(github, name, prior.artifactId),
+    `Unverified or ambiguous ${period === "am" ? "morning" : "evening"} reservation.`);
+    return (await windowUsage(github, prior)).spent;
+}
+
+function ciSlot(window, slot) {
+    return `${window.slice(0, -3)}-ci-${slot}`;
+}
+
+// Both admission jobs serialize through the same concurrency group. CI holds
+// the full amount, including on failure, and cannot borrow from PR reviews.
+export async function nextCISlot(github, now = new Date()) {
+    const window = windowName(now);
+    const morning = await scheduledWindowUsage(github, window, "am");
+    const evening = await scheduledWindowUsage(github, window, "pm");
+    const limit = Math.min(ciBudget.daily, reviewBudget.daily - morning - evening);
+    for (let slot = 1; slot * (ciBudget.reviewer + ciBudget.scan) <= limit; slot++) {
+        const name = ciSlot(window, slot);
+        if (!await priorIntent(github, name)) return name;
+    }
+    return null;
+}
+
 export async function reserveReview(github, context, env, now = new Date()) {
     requireScheduled(context, env);
     const window = windowName(now);
@@ -387,16 +436,12 @@ export async function reserveReview(github, context, env, now = new Date()) {
     requireValue(current?.runId === context.runId, "The review window is missing or no longer current.");
     const { spent, count } = await windowUsage(github, current);
     let remaining = reviewBudget.daily - spent;
+    // Disabling the CI pilot does not release today's existing reservations.
+    if (env.TYPECHAT_PR_CI_REVIEW_ENABLED === "true" || await priorIntent(github, ciSlot(window, 1))) {
+        remaining -= ciBudget.daily;
+    }
     if (window.endsWith("-pm")) {
-        const name = window.replace(/-pm$/, "-am");
-        const morning = await priorIntent(github, name);
-        if (morning) {
-            const { data: run } = await github.rest.actions.getWorkflowRun({ ...api, run_id: morning.runId });
-            requireValue(run.id === morning.runId && run.head_branch === "main" && run.event === "schedule" &&
-                run.path === controller && run.status === "completed" && !await priorIntent(github, name, morning.artifactId),
-            "Unverified or ambiguous morning reservation.");
-            remaining -= (await windowUsage(github, morning)).spent;
-        }
+        remaining -= await scheduledWindowUsage(github, window, "am");
     }
     if (remaining < reservation) return null;
 

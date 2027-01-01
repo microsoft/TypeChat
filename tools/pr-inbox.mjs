@@ -51,7 +51,11 @@ async function plan(github, context, env, current = {}) {
         }
     } else {
         text = "CI needs a maintainer decision. Inspect the changes before authorizing any run. " +
-            "No tests or AI review are claimed for this revision yet.\n\n" + ciLinks(item.ci);
+            "No tests or full PR review are claimed for this revision yet.\n\n" + ciLinks(item.ci);
+        if (env.TYPECHAT_PR_CI_REVIEW_ENABLED === "true") {
+            text += `\n\nCheck the [CI gate runs](${url}/actions/workflows/ci-approval.yml) for this PR and commit. ` +
+                "Confirm which runs still need authorization before acting.";
+        }
     }
     const names = {};
     const blocked = "Previous inbox write is unconfirmed. Inspect the task and retained intent before recovery.";
