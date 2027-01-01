@@ -174,6 +174,7 @@ function overlap(pr, open) {
 }
 
 export const revisionKey = item => `${item.number}-${item.head}`;
+export const decisionName = item => `typechat-pr-checked-${revisionKey(item)}`;
 // An uncertain CI task must also block a second creation if CI passes before the next sweep.
 export const intentName = item => `typechat-pr-${item.task ? "followup" : "create"}-intent-${revisionKey(item)}`;
 export const marker = item => `<!-- typechat-pr-review:v1:${item.number}:${item.head}:${item.kind} -->`;
@@ -227,6 +228,52 @@ export function ciLinks(ci) {
         `${run.name}: missing`).join(", ");
 }
 
+export function isDecisionArtifact(artifact, name) {
+    const run = artifact?.workflow_run;
+    return artifact?.name === name && Number.isSafeInteger(artifact.id) && artifact.id > 0 && artifact.expired === false &&
+        Number.isSafeInteger(artifact.size_in_bytes) && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= 65536 &&
+        Number.isSafeInteger(run?.id) && run.id > 0 && run.repository_id === REPOSITORY.id &&
+        run.head_repository_id === REPOSITORY.id && run.head_branch === "main" && sha.test(run.head_sha);
+}
+
+// Another matrix child can fail. Only this PR's successful report and upload establish completion.
+export function checkedExportJob(jobs, number) {
+    const exports = jobs.filter(job =>
+        job.conclusion === "success" && job.name.endsWith("Check independent review") &&
+        job.steps?.some(step => step.name === `Keep checked decision for PR ${number}` && step.conclusion === "success")
+    );
+    return exports.length === 1 ? exports[0] : null;
+}
+
+async function reviewProducer(github, id) {
+    const source = { ...api, run_id: id, attempt_number: 1 };
+    const { data: run } = await github.rest.actions.getWorkflowRunAttempt(source);
+    if (run.id !== id || run.run_attempt !== 1 || run.status !== "completed" || run.event !== "schedule" ||
+        run.path !== controller || run.head_branch !== "main" || run.repository?.id !== REPOSITORY.id ||
+        run.head_repository?.id !== REPOSITORY.id || !sha.test(run.head_sha)) return null;
+    const { data: workflow } = await github.rest.actions.getWorkflow({ ...api, workflow_id: path.posix.basename(controller) });
+    if (!Number.isSafeInteger(workflow.id) || workflow.id !== run.workflow_id || workflow.path !== controller) return null;
+    const jobs = await runPages(github.rest.actions.listJobsForWorkflowRunAttempt, source, "jobs");
+    return { commit: run.head_sha, jobs };
+}
+
+async function previouslyReviewed(github, item, producers) {
+    const name = decisionName(item);
+    const receipts = await runPages(github.rest.actions.listArtifactsForRepo, { ...api, name }, "artifacts");
+    for (const artifact of receipts) {
+        if (!isDecisionArtifact(artifact, name)) continue;
+        const source = artifact.workflow_run;
+        if (!producers.has(source.id)) producers.set(source.id, await reviewProducer(github, source.id));
+        const producer = producers.get(source.id);
+        if (producer?.commit !== source.head_sha) continue;
+        const job = checkedExportJob(producer.jobs, item.number);
+        const created = Date.parse(artifact.created_at);
+        if (job?.run_id === source.id && job.run_attempt === 1 && job.head_sha === producer.commit &&
+            created >= Date.parse(job.started_at) && created <= Date.parse(job.completed_at)) return true;
+    }
+    return false;
+}
+
 export async function collectQueue(github, commit, publishing, now = Date.now()) {
     await readControls(github, commit, ["GOALS.md"]);
     if (publishing) {
@@ -235,13 +282,13 @@ export async function collectQueue(github, commit, publishing, now = Date.now())
     }
     const open = await inventory(github, commit, pulls);
     const history = await reviewTasks(github, commit);
+    const producers = new Map();
     const rows = [];
     for (const pr of open) {
         const item = await assess(github, pr, open, history, now);
         if (item.kind && publishing && await priorIntent(github, intentName(item))) {
             item.wait = "Previous write reserved; inspect before retrying";
-        } else if (item.kind === "review" && !publishing &&
-            await priorIntent(github, `typechat-pr-checked-${revisionKey(item)}`)) {
+        } else if (item.kind === "review" && !publishing && await previouslyReviewed(github, item, producers)) {
             item.wait = "Already reviewed in Actions";
         }
         rows.push({ pr, item });

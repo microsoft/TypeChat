@@ -568,8 +568,11 @@ for credit accounting. Long-context pricing and actual token usage can vary.
    retain the full reservation. A PR that cannot fit waits for a later pass.
    These controls are not a billing guarantee. Do not delete reservation or
    usage artifacts to retry a run. No extra paid reruns.
-   Check the Actions summaries first. Checked review artifacts suppress
-   repeat previews of that PR revision while retained (requested: 30 days).
+   Check the Actions summaries first. With the inbox off, a retained decision
+   (requested: 30 days) suppresses another review of that PR and head only
+   if the scheduled queue on `main` successfully checked and exported it on
+   the first attempt. A matching artifact name alone is not proof of review.
+   Unconfirmed write intents still block automatic retries.
 3. Only after separate approval for public writes, create the `pr-review`
    label, verify the owner can be assigned, and set
    `TYPECHAT_PR_REVIEW_ISSUES_ENABLED=true`. This requires fresh checked

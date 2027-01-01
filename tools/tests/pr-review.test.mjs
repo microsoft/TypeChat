@@ -55,8 +55,18 @@ function fixture(t) {
         GITHUB_WORKFLOW_REF: "microsoft/TypeChat/.github/workflows/pr-review.yml@refs/heads/main",
         TYPECHAT_PR_REVIEW_ENABLED: "true", TYPECHAT_PR_REVIEW_ISSUES_ENABLED: "true",
     };
+    const run = { id: context.runId, head_repository_id: REPOSITORY.id, repository_id: REPOSITORY.id,
+        head_branch: "main", head_sha: base };
     const state = {
         pulls: [pull()], runs: runs(), issues: [], comments: [], links: [], artifacts: [], base,
+        receipt: { id: 20, name: `typechat-pr-checked-31-${head}`, workflow_run: run,
+            expired: false, size_in_bytes: 1024, created_at: "2020-12-01T12:00:03Z" },
+        reviewRun: { id: run.id, workflow_id: 900, path: ".github/workflows/pr-review.yml",
+            event: "schedule", status: "completed", conclusion: "success", run_attempt: 1, head_branch: "main", head_sha: base,
+            repository: { id: REPOSITORY.id }, head_repository: { id: REPOSITORY.id } },
+        exportJob: { id: 200, name: "Review PR 31 / Check independent review", conclusion: "success",
+            run_id: run.id, run_attempt: 1, head_sha: base, started_at: updatedAt, completed_at: "2020-12-01T12:00:05Z",
+            steps: [{ name: "Keep checked decision for PR 31", conclusion: "success" }] },
         availableLabels: ["Bug", "Language: TypeScript", "breaking-change", "migration-required"], labelWrites: [],
         thread: { id: "PR_31", headRefOid: head, updatedAt, body: "Fix this case.", comments: page([]),
             reviews: page([{ state: "CHANGES_REQUESTED", body: "Add a test." }]), reviewThreads: page([]) },
@@ -75,10 +85,9 @@ function fixture(t) {
         setOutput(key, value) { outputs[key] = value; },
         summary: { addRaw(text) { return { async write() { state.summary = text; } }; } },
     };
-    const run = { id: context.runId, head_repository_id: REPOSITORY.id, repository_id: REPOSITORY.id, head_sha: base };
-    function artifacts(name) {
+    function artifacts(name, page = 1, perPage = 2) {
         const matches = state.artifacts.filter(item => item.name === name);
-        return data({ artifacts: matches.slice(0, 2), total_count: matches.length });
+        return data({ artifacts: matches.slice((page - 1) * perPage, page * perPage), total_count: matches.length });
     }
     const github = {
         graphql: async (query, variables) => {
@@ -127,17 +136,27 @@ function fixture(t) {
                     assert.ok(state.pulls.some(pr => pr.headRefOid === request.head_sha));
                     return data({ workflow_runs: state.runs, total_count: state.runs.length });
                 },
-                listArtifactsForRepo: async ({ name }) => artifacts(name),
+                listArtifactsForRepo: async ({ name, page, per_page }) => artifacts(name, page, per_page),
+                getWorkflow: async ({ workflow_id }) => {
+                    assert.equal(workflow_id, "pr-review.yml");
+                    return data({ id: 900, path: ".github/workflows/pr-review.yml" });
+                },
+                getWorkflowRunAttempt: async ({ run_id, attempt_number }) => {
+                    assert.equal(run_id, run.id);
+                    assert.equal(attempt_number, 1);
+                    return data(state.reviewRun);
+                },
                 listWorkflowRunArtifacts: async ({ name, run_id, page, per_page }) => {
                     if (name) return artifacts(name);
                     const matches = state.artifacts.filter(item => item.workflow_run.id === run_id);
                     return data({ artifacts: matches.slice((page - 1) * per_page, page * per_page), total_count: matches.length });
                 },
                 getArtifact: async ({ artifact_id }) => data(state.artifacts.find(artifact => artifact.id === artifact_id)),
-                listJobsForWorkflowRunAttempt: async () => data({ total_count: 1, jobs: [{
-                    id: 200, name: "Review PR 31 / Check independent review", conclusion: "success",
-                    steps: [{ name: "Keep checked decision for PR 31", conclusion: "success" }],
-                }] }),
+                listJobsForWorkflowRunAttempt: async ({ run_id, attempt_number }) => {
+                    assert.equal(run_id, run.id);
+                    assert.equal(attempt_number, 1);
+                    return data({ total_count: 1, jobs: [state.exportJob] });
+                },
             },
             issues: {
                 getLabel: async () => data({ name: "pr-review" }),
@@ -186,7 +205,7 @@ function fixture(t) {
         await prepareReview(github, context, env);
         stage();
         const text = await checkedReview(github, context, env);
-        state.artifacts.push({ id: 20, name: `typechat-pr-checked-31-${head}`, workflow_run: run, expired: false, size_in_bytes: 1024 });
+        state.artifacts.push(state.receipt);
         assert.equal(await decisionArtifact(github, context, env), 20);
         return text;
     };
@@ -375,6 +394,57 @@ test("labels can be enabled without creating issues, and never act on CI-only ta
     assert.deepEqual(state.comments, []);
     assert.deepEqual(state.links, []);
     assert.equal(await plan(), undefined);
+});
+
+test("only checked exports from the scheduled main controller suppress a repeat review", async t => {
+    const { state, github } = fixture(t);
+    const { receipt, reviewRun, exportJob } = state;
+    state.artifacts.push(receipt);
+    const stillDue = async mismatch => {
+        const rows = await collectQueue(github, base, false);
+        assert.equal(rows[0].item.wait, undefined, JSON.stringify(mismatch));
+    };
+    for (const mismatch of [
+        { event: "pull_request" }, { event: "workflow_dispatch" }, { path: ".github/workflows/other.yml" },
+        { workflow_id: 901 }, { head_branch: "feature" }, { head_repository: { id: 123 } },
+        { head_sha: old }, { status: "in_progress" }, { run_attempt: 2 },
+    ]) {
+        state.reviewRun = { ...reviewRun, ...mismatch };
+        await stillDue(mismatch);
+    }
+    state.reviewRun = reviewRun;
+    for (const mismatch of [
+        { conclusion: "failure" }, { name: "Unrelated job" }, { run_attempt: 2 }, { head_sha: old }, { steps: [] },
+        { steps: [{ name: "Keep checked decision for PR 31", conclusion: "skipped" }] },
+        { steps: [{ name: "Keep checked decision for PR 32", conclusion: "success" }] },
+    ]) {
+        state.exportJob = { ...exportJob, ...mismatch };
+        await stillDue(mismatch);
+    }
+    state.exportJob = exportJob;
+    for (const mismatch of [
+        { expired: true }, { size_in_bytes: 0 }, { workflow_run: { ...receipt.workflow_run, head_repository_id: 123 } },
+        { created_at: "2020-12-02T12:00:00Z" },
+    ]) {
+        state.artifacts = [{ ...receipt, ...mismatch }];
+        await stillDue(mismatch);
+    }
+});
+
+test("unrelated matches cannot hide a retained checked review, even if another matrix child failed", async t => {
+    const { state, github } = fixture(t);
+    const { receipt } = state;
+    state.reviewRun.conclusion = "failure";
+    state.base = "d".repeat(40);
+    state.artifacts = Array.from({ length: 100 }, (_, i) => ({
+        ...receipt, id: 500 + i, workflow_run: { ...receipt.workflow_run, id: 300 + i, head_repository_id: 123 },
+    }));
+    const wait = async () => (await collectQueue(github, state.base, false))[0].item.wait;
+    assert.equal(await wait(), undefined);
+    state.artifacts.push(receipt);
+    assert.equal(await wait(), "Already reviewed in Actions");
+    receipt.name = `typechat-pr-checked-31-${old}`;
+    assert.equal(await wait(), undefined);
 });
 
 test("label-only reviews with nothing missing do not reserve a write", async t => {

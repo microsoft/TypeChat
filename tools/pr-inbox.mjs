@@ -6,10 +6,12 @@ import {
     ACTIONS_BOT_ID, MAX_COMMENT_BYTES, OWNER, REPOSITORY, digest, exactKeys, priorIntent, readJson,
     requireValue, writeDiscussionComment, writeJson,
 } from "./discussion-draft.mjs";
-import { api, ciLinks, intentName, marker, requireScheduled, reviewLabel, revisionKey, runPages, url } from "./pr-queue.mjs";
+import {
+    api, checkedExportJob, ciLinks, decisionName, intentName, isDecisionArtifact, marker, requireScheduled, reviewLabel,
+    revisionKey, runPages, url,
+} from "./pr-queue.mjs";
 import { missingLabels, recheck, reviewText } from "./pr-triage.mjs";
 
-// A different matrix child can fail. Check this PR's trusted export, not the aggregate job or an artifact name alone.
 export async function decisionArtifact(github, context, env) {
     requireScheduled(context, env, true);
     const number = Number(env.TYPECHAT_PR);
@@ -19,18 +21,12 @@ export async function decisionArtifact(github, context, env) {
     const jobs = await runPages(github.rest.actions.listJobsForWorkflowRunAttempt, { ...source, attempt_number: 1 }, "jobs");
     if (jobs.some(job => job.conclusion === "success" && job.name.endsWith(`Reserve review credits for PR ${number}`) &&
         job.steps?.some(step => step.name === `Hold credits for PR ${number}` && step.conclusion === "skipped"))) return null;
-    requireValue(jobs.filter(job =>
-        job.conclusion === "success" && job.name.endsWith("Check independent review") &&
-        job.steps?.some(step => step.name === `Keep checked decision for PR ${number}` && step.conclusion === "success")
-    ).length === 1, "Missing or incomplete checked review job. No issue will be created.");
-    const name = `typechat-pr-checked-${number}-${env.TYPECHAT_HEAD}`;
+    requireValue(checkedExportJob(jobs, number), "Missing or incomplete checked review job. No issue will be created.");
+    const name = decisionName({ number, head: env.TYPECHAT_HEAD });
     const { data } = await github.rest.actions.listWorkflowRunArtifacts({ ...source, name, per_page: 2 });
     const artifact = data.artifacts?.[0];
-    requireValue(data.total_count === 1 && data.artifacts.length === 1 && artifact.name === name &&
-        Number.isSafeInteger(artifact.id) && artifact.id > 0 && artifact.expired === false &&
-        artifact.size_in_bytes > 0 && artifact.size_in_bytes <= 65536 &&
-        artifact.workflow_run?.id === context.runId && artifact.workflow_run.repository_id === REPOSITORY.id &&
-        artifact.workflow_run.head_repository_id === REPOSITORY.id && artifact.workflow_run.head_sha === context.sha,
+    requireValue(data.total_count === 1 && data.artifacts.length === 1 && isDecisionArtifact(artifact, name) &&
+        artifact.workflow_run.id === context.runId && artifact.workflow_run.head_sha === context.sha,
     "Unverified review artifact.");
     return artifact.id;
 }
