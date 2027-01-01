@@ -132,6 +132,18 @@ TypeChat does not infer capabilities, disable reasoning, or retry a rejected
 temperature with a different value. See the
 [temperature guide](https://microsoft.github.io/TypeChat/docs/typescript/basic-usage/#configuring-temperature).
 
+### Zod schema names
+
+Use top-level names that TypeScript can declare and reference as types. For
+example, pass `{ LineItem: z.object({ "part-number": z.string() }) }` and use
+`"LineItem"` as the target name. A top-level name like `"line-item"` makes
+`getZodSchemaAsTypeScript()` and the validator's `getSchemaText()` throw.
+Object property names can still contain punctuation.
+
+You can name a schema `Record`, `Readonly`, or `Date`. When the name is taken,
+TypeChat qualifies the corresponding built-in type (for example,
+`globalThis.Record<string, Record>`) and keeps references to your schema intact.
+
 ### Zod input properties
 
 The generated TypeScript schema describes the JSON input, before Zod applies

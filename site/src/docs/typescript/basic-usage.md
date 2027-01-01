@@ -462,6 +462,12 @@ and provide it, along with our expected type name, to `createZodJsonValidator`:
 const validator = createZodJsonValidator(SentimentSchema, "SentimentResponse");
 ```
 
+Each top-level key becomes a TypeScript type name. If you use `"line-item"`,
+`getSchemaText()` throws when it renders the prompt. Use `LineItem` for the
+schema key and target name instead. Fields inside `z.object()` can still use
+names like `"part-number"`. A schema named `Record` is valid: TypeChat uses
+`globalThis.Record` for the built-in utility when the two names overlap.
+
 The generated TypeScript schema keeps `null` in nullable values. For example,
 `z.record(z.string(), z.number().nullable())` becomes `Record<string, number | null>`.
 
