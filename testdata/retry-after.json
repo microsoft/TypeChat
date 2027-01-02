@@ -1,0 +1,128 @@
+{
+    "2026-12-25T15:00:00Z": [
+        { "header": null, "seconds": 1 },
+        { "header": "", "seconds": 1 },
+        { "header": " \t ", "seconds": 1 },
+        { "header": "invalid", "seconds": 1 },
+        { "header": "soon", "seconds": 1 },
+        { "header": "0", "seconds": 0 },
+        { "header": "2", "seconds": 2 },
+        { "header": "5", "seconds": 3 },
+        { "header": "120", "seconds": 3 },
+        { "header": "10", "seconds": 10, "maxAttempts": 12 },
+        { "header": " 10 ", "seconds": 10, "maxAttempts": 12 },
+        { "header": " \t002\t ", "seconds": 2 },
+        { "header": "0.5", "seconds": 1 },
+        { "header": "1.5", "seconds": 1 },
+        { "header": "10.5", "seconds": 1, "maxAttempts": 12 },
+        { "header": "10abc", "seconds": 1, "maxAttempts": 12 },
+        { "header": "5oops", "seconds": 1, "maxAttempts": 12 },
+        { "header": "+10", "seconds": 1, "maxAttempts": 12 },
+        { "header": "-1", "seconds": 1 },
+        { "header": "-0", "seconds": 1 },
+        { "header": "0x10", "seconds": 1 },
+        { "header": "2, 5", "seconds": 1 },
+        { "header": "2e1", "seconds": 1 },
+        { "header": "2 5", "seconds": 1 },
+        { "header": "\u0662", "seconds": 1 },
+        { "header": "2\uff10", "seconds": 1 },
+        { "header": "\u00a02", "seconds": 1 },
+        { "header": "2\n", "seconds": 1 },
+
+        { "header": "Mon, 01 Jan 0001 00:00:00 GMT", "seconds": 1 },
+        { "header": "Mon Jan  1 00:00:00 0001", "seconds": 1 },
+        { "header": "Mon, 01 Jan 1900 00:00:00 GMT", "seconds": 0 },
+        { "header": "Fri, 25 Dec 2026 14:59:59 GMT", "seconds": 0 },
+        { "header": "Fri, 25 Dec 2026 15:00:00 GMT", "seconds": 0 },
+        { "header": "Fri, 25 Dec 2026 15:00:02 GMT", "seconds": 2 },
+        { "header": " \tFri, 25 Dec 2026 15:00:02 GMT\t", "seconds": 2 },
+        { "header": "Sunday, 06-Nov-94 08:49:37 GMT", "seconds": 0 },
+        { "header": "Sun Nov  6 08:49:37 1994", "seconds": 0 },
+        { "header": "Friday, 25-Dec-26 15:00:02 GMT", "seconds": 2 },
+        { "header": "Friday, 25-Dec-76 15:00:00 GMT", "seconds": 3 },
+        { "header": "Friday, 25-Dec-76 15:00:01 GMT", "seconds": 1 },
+        { "header": "Saturday, 25-Dec-76 15:00:00 GMT", "seconds": 0 },
+        { "header": "Sunday, 26-Dec-76 15:00:00 GMT", "seconds": 0 },
+        { "header": "Monday, 26-Dec-77 15:00:00 GMT", "seconds": 0 },
+        { "header": "Sunday, 26-Dec-77 15:00:00 GMT", "seconds": 1 },
+        { "header": "Fri Dec 25 15:00:02 2026", "seconds": 2 },
+        { "header": "Tue, 31 Feb 2026 15:00:00 GMT", "seconds": 1 },
+        { "header": "Fri, 31 Apr 2026 15:00:00 GMT", "seconds": 1 },
+        { "header": "Fri, 25 Foo 2026 15:00:00 GMT", "seconds": 1 },
+        { "header": "Fri, 25 Dec 2026 25:00:00 GMT", "seconds": 1 },
+        { "header": "Fri, 25 Dec 2026 15:60:00 GMT", "seconds": 1 },
+        { "header": "Fri, 25 Dec 2026 15:00:61 GMT", "seconds": 1 },
+        { "header": "Fri, 25 Dec 2026 15:00:60 GMT", "seconds": 1 },
+        { "header": "Sat, 31 Dec 2016 23:59:60 GMT", "seconds": 0 },
+        { "header": "Tue, 30 Jun 2015 23:59:60 GMT", "seconds": 0 },
+        { "header": "Wed, 30 Jun 1982 23:59:60 GMT", "seconds": 0 },
+        { "header": "Saturday, 31-Dec-16 23:59:60 GMT", "seconds": 0 },
+        { "header": "Sat Dec 31 23:59:60 2016", "seconds": 0 },
+        { "header": "Sun, 31 Dec 2017 23:59:60 GMT", "seconds": 1 },
+        { "header": "Sunday, 30-Jun-24 23:59:60 GMT", "seconds": 1 },
+        { "header": "Sun Dec 31 23:59:60 2017", "seconds": 1 },
+        { "header": "Sat, 31 Dec 2016 22:59:60 GMT", "seconds": 1 },
+        { "header": "Sat, 31 Dec 2016 23:58:60 GMT", "seconds": 1 },
+        { "header": "Sat, 31 Dec 2016 23:59:61 GMT", "seconds": 1 },
+        { "header": "Thu, 25 Dec 2026 15:00:00 GMT", "seconds": 1 },
+        { "header": "Thursday, 25-Dec-26 15:00:02 GMT", "seconds": 1 },
+        { "header": "Thu Dec 25 15:00:02 2026", "seconds": 1 },
+        { "header": "Fri, 25 Dec 2026 15:00:00 UTC", "seconds": 1 },
+        { "header": "Tuesday, 31-Feb-26 15:00:00 GMT", "seconds": 1 },
+        { "header": "Fri Apr 31 15:00:00 2026", "seconds": 1 },
+        { "header": "Fri, \u06625 Dec 2026 15:00:02 GMT", "seconds": 1 },
+        { "header": "Friday, 25-Dec-\u06626 15:00:02 GMT", "seconds": 1 },
+        { "header": "Fri Dec 25 15:00:0\u0662 2026", "seconds": 1 }
+    ],
+    "1994-11-06T08:49:37Z": [
+        { "header": "Sun, 06 Nov 1994 08:49:39 GMT", "seconds": 2 },
+        { "header": "Sunday, 06-Nov-94 08:49:39 GMT", "seconds": 2 },
+        { "header": "Sun Nov  6 08:49:39 1994", "seconds": 2 },
+        { "header": "Sun, 06 Nov 1994 08:51:37 GMT", "seconds": 3 },
+        { "header": "Monday, 05-Nov-40 08:49:37 GMT", "seconds": 3 },
+        { "header": "Sunday, 06-Nov-44 08:49:36 GMT", "seconds": 3 },
+        { "header": "Tuesday, 29-Feb-00 08:49:39 GMT", "seconds": 3 },
+        { "header": "Sun, 06 Nov 1994 08:49:37 GMT", "seconds": 0 },
+        { "header": "Sun, 06 Nov 1994 08:40:00 GMT", "seconds": 0 },
+        { "header": "Wednesday, 06-Nov-68 08:49:37 GMT", "seconds": 0 },
+        { "header": "Thu, 30 Jun 1994 23:59:60 GMT", "seconds": 0 },
+        { "header": "Sun, 06 Nov 1994 25:49:37 GMT", "seconds": 1 },
+        { "header": "Mon, 32 Nov 1994 08:49:37 GMT", "seconds": 1 },
+        { "header": "Sun, 06 Nov 1994 08:49 GMT", "seconds": 1 },
+        { "header": "Sun, 06 Nov 1994 08:49:39", "seconds": 1 },
+        { "header": "Sun, 06 Nov 1994 08:49:39 +0000", "seconds": 1 },
+        { "header": "6 Nov 1994 08:49:39 GMT", "seconds": 1 },
+        { "header": "Sun, 06 Nov 1994 08:49:61 GMT", "seconds": 1 }
+    ],
+    "2016-12-31T23:59:58Z": [
+        { "header": "Sat, 31 Dec 2016 23:59:60 GMT", "seconds": 2 }
+    ],
+    "2150-01-01T00:00:00Z": [
+        { "header": "Friday, 01-Jan-00 00:00:00 GMT", "seconds": 0 }
+    ],
+    "2151-01-01T00:00:00Z": [
+        { "header": "Wednesday, 01-Jan-00 00:00:00 GMT", "seconds": 3 }
+    ],
+    "2150-12-25T15:00:00Z": [
+        { "header": "Wednesday, 01-Jan-00 00:00:00 GMT", "seconds": 3 },
+        { "header": "Friday, 01-Jan-00 00:00:00 GMT", "seconds": 0 },
+        { "header": "Thursday, 25-Dec-00 15:00:00 GMT", "seconds": 3 },
+        { "header": "Friday, 26-Dec-00 15:00:00 GMT", "seconds": 1 }
+    ],
+    "2028-02-29T23:59:59Z": [
+        { "header": "Tuesday, 01-Mar-78 12:00:00 GMT", "seconds": 1 }
+    ],
+    "2028-03-01T00:00:00Z": [
+        { "header": "Tuesday, 01-Mar-78 12:00:00 GMT", "seconds": 1 }
+    ],
+    "2028-03-01T12:00:00Z": [
+        { "header": "Tuesday, 01-Mar-78 12:00:00 GMT", "seconds": 3 }
+    ],
+    "2350-12-25T15:00:00Z": [
+        { "header": "Tuesday, 29-Feb-00 00:00:00 GMT", "seconds": 3 }
+    ],
+    "2050-12-25T15:00:00Z": [
+        { "header": "Tuesday, 29-Feb-00 00:00:00 GMT", "seconds": 0 },
+        { "header": "Wednesday, 29-Feb-00 00:00:00 GMT", "seconds": 1 }
+    ]
+}

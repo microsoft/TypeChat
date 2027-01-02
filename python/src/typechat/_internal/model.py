@@ -2,8 +2,10 @@ import asyncio
 import json
 import math
 import re
+import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from inspect import isawaitable
 from types import TracebackType
@@ -196,7 +198,7 @@ def _response_field(value: object, name: str) -> object:
     return getattr(value, name, None)
 
 def _responses_completion_result(response: object) -> Result[str]:
-    if _response_field(response, "status") != "completed":
+    if _response_field(response, "status") not in (None, "completed"):
         return Failure("Responses API returned a response that was not completed.")
     if _response_field(response, "error") is not None or _response_field(response, "incomplete_details") is not None:
         return Failure("Responses API returned an error or incomplete response.")
@@ -207,14 +209,12 @@ def _responses_completion_result(response: object) -> Result[str]:
     text_parts: list[str] = []
     for item in cast(list[object], output):
         item_type = _response_field(item, "type")
+        if _response_field(item, "status") not in (None, "completed"):
+            return Failure("Responses API returned output that was not completed.")
         if item_type == "reasoning":
-            if _response_field(item, "status") not in (None, "completed"):
-                return Failure("Responses API returned output that was not completed.")
             continue
         if item_type != "message" or _response_field(item, "role") != "assistant":
             return Failure("Responses API returned unsupported output.")
-        if _response_field(item, "status") != "completed":
-            return Failure("Responses API returned output that was not completed.")
         content = _response_field(item, "content")
         if not isinstance(content, list) or not content:
             return Failure("Responses API returned missing or malformed message content.")
@@ -341,11 +341,86 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
     if not isinstance(message, dict) or "content" not in message:
         return Failure("REST API completion returned a missing or malformed message.")
     content = cast(dict[str, object], message)["content"]
-    if content is None:
-        return Success("")
     if not isinstance(content, str):
         return Failure("REST API completion returned non-text content.")
     return Success(content)
+
+_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+_IMF_FIXDATE = re.compile(r"(\w{3}), (\d{2}) (\w{3}) (\d{4}) (\d{2}):(\d{2}):(\d{2}) GMT", re.ASCII)
+_RFC_850_DATE = re.compile(r"(\w+), (\d{2})-(\w{3})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT", re.ASCII)
+_ASCTIME_DATE = re.compile(r"(\w{3}) (\w{3}) (\d{2}| \d) (\d{2}):(\d{2}):(\d{2}) (\d{4})", re.ASCII)
+
+# Positive leap seconds: https://www.nist.gov/pml/time-and-frequency-division/time-realization/leap-seconds
+_LEAP_SECOND_YEARS: dict[tuple[int, int], set[int]] = {
+    (6, 30): {1972, 1981, 1982, 1983, 1985, 1992, 1993, 1994, 1997, 2012, 2015},
+    (12, 31): {1972, 1973, 1974, 1975, 1976, 1977, 1978, 1979, 1987, 1989, 1990, 1995, 1998, 2005, 2008, 2016},
+}
+
+
+def _parse_http_date(value: str) -> datetime | None:
+    """
+    Parses an HTTP-date in one of the three formats RFC 9110 section 5.6.7 allows (IMF-fixdate,
+    RFC 850 and asctime), all in GMT. Returns None for anything else.
+    """
+    two_digit_year = False
+    if match := _IMF_FIXDATE.fullmatch(value):
+        weekday, day, month, year, hour, minute, second = match.groups()
+    elif match := _RFC_850_DATE.fullmatch(value):
+        weekday, day, month, year, hour, minute, second = match.groups()
+        two_digit_year = True
+    elif match := _ASCTIME_DATE.fullmatch(value):
+        weekday, month, day, hour, minute, second, year = match.groups()
+    else:
+        return None
+    if month not in _MONTHS:
+        return None
+    month, day, year = _MONTHS.index(month) + 1, int(day), int(year)
+    hour, minute, second = int(hour), int(minute), int(second)
+    years = (year,)
+    if two_digit_year:
+        now = datetime.fromtimestamp(time.time(), timezone.utc)
+        # Pick the latest matching year at most 50 years ahead. Compare UTC fields
+        # directly so a February 29 cutoff never rolls over into March.
+        cutoff = now.year + 50
+        year = cutoff - (cutoff - year) % 100
+        now_fields = (now.month, now.day, now.hour, now.minute, now.second)
+        if year == cutoff and (month, day, hour, minute, second) > now_fields:
+            year -= 100
+        # At +/-50 years, the weekday or a leap day can identify the other century.
+        years = (year, year - 100) if year == cutoff else (year,)
+
+    leap_second = second == 60
+    for candidate in years:
+        if candidate < 1900:
+            continue
+        if leap_second and (
+            (hour, minute) != (23, 59) or candidate not in _LEAP_SECOND_YEARS.get((month, day), ())
+        ):
+            continue
+        try:
+            parsed = datetime(candidate, month, day, hour, minute, 59 if leap_second else second, tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        expected = _WEEKDAYS[parsed.weekday()]
+        if weekday == (expected if two_digit_year else expected[:3]):
+            return parsed + timedelta(seconds=1) if leap_second else parsed
+    return None
+
+
+def _retry_delay_seconds(response: httpx.Response, default: float, maximum: float) -> float:
+    """
+    A transient response's `Retry-After` (whole seconds or an HTTP-date) overrides the default
+    pause, capped at `maximum` for each retry. Dates at or before the current time mean no wait.
+    Missing or invalid headers use `default`.
+    """
+    retry_after: str = response.headers.get("retry-after", "").strip(" \t")
+    if re.fullmatch(r"[0-9]+", retry_after):
+        return min(float(retry_after), maximum)
+    retry_at = _parse_http_date(retry_after)
+    if retry_at is None:
+        return default
+    return min(max(retry_at.timestamp() - time.time(), 0.0), maximum)
 
 class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
     url: str
@@ -354,7 +429,8 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
     temperature: float | None
     # Specifies the maximum number of retry attempts.
     max_retry_attempts: int = 3
-    # Specifies the delay before retrying in milliseconds.
+    # Default retry pause in seconds. A valid Retry-After overrides the pause, capped
+    # at retry_pause_seconds * max_retry_attempts for each retry.
     retry_pause_seconds: float = 1.0
     # Specifies how long a request should wait in seconds
     # before timing out with a Failure.
@@ -452,6 +528,9 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                         if self._use_responses_api:
                             return Failure(f"Responses API request failed with HTTP status {response.status_code}.")
                         return Failure(f"REST API error {response.status_code}: {response.reason_phrase}")
+                    retry_delay = _retry_delay_seconds(
+                        response, self.retry_pause_seconds, self.retry_pause_seconds * self.max_retry_attempts
+                    )
             except _ResponseTooLargeError as e:
                 return Failure(str(e))
             except Exception as e:
@@ -459,8 +538,9 @@ class HttpxLanguageModel(TypeChatLanguageModel, AsyncContextManager):
                     if self._use_responses_api:
                         return Failure("Responses API request failed.")
                     return Failure(str(e) or f"{repr(e)} raised from within internal TypeChat language model.")
+                retry_delay = self.retry_pause_seconds
 
-            await asyncio.sleep(self.retry_pause_seconds)
+            await asyncio.sleep(retry_delay)
             retry_count += 1
 
     async def _read_capped(self, response: httpx.Response) -> bytes:
@@ -515,14 +595,15 @@ def create_language_model(
     Creates a language model encapsulation of an OpenAI or Azure OpenAI REST API endpoint
     chosen by a dictionary of variables (typically just `os.environ`).
 
-    If an `OPENAI_API_KEY` environment variable exists, an OpenAI model is constructed.
+    If `OPENAI_API_KEY` is set to a nonempty value, an OpenAI model is constructed.
     OPENAI_MODEL is required unless model is supplied explicitly. OPENAI_ENDPOINT defaults to
     the Chat Completions endpoint, but must be supplied in Responses mode.
 
-    If an `AZURE_OPENAI_API_KEY` environment variable exists, an Azure OpenAI model is constructed.
+    Otherwise, if `AZURE_OPENAI_API_KEY` is set to a nonempty value, an Azure OpenAI model is constructed.
     AZURE_OPENAI_ENDPOINT is required. Responses mode also requires an explicit model/deployment name.
 
-    If none of these key variables are defined, an exception is thrown.
+    If neither key variable is set, an exception is thrown. A blank or whitespace-only value, such as
+    `NAME=` in a `.env` file, is treated as unset for every variable. Other values are used as given.
     @returns An instance of `TypeChatLanguageModel`.
 
     Args:
@@ -534,22 +615,27 @@ def create_language_model(
             A finite number is sent with either API; None omits the parameter.
     """
     
-    def required_var(name: str) -> str:
+    def optional_var(name: str) -> str | None:
         val = vals.get(name, None)
+        # Spaces or tabs alone are as unset as an empty or missing value.
+        return None if not val or val.isspace() else val
+
+    def required_var(name: str) -> str:
+        val = optional_var(name)
         if val is None:
             raise ValueError(f"Missing environment variable {name}.")
         return val
 
-    if "OPENAI_API_KEY" in vals:
+    if optional_var("OPENAI_API_KEY") is not None:
         api_key = required_var("OPENAI_API_KEY")
         model_name = model if model is not None else required_var("OPENAI_MODEL")
-        endpoint = vals.get("OPENAI_ENDPOINT", None) or None
-        org = vals.get("OPENAI_ORGANIZATION", None) or vals.get("OPENAI_ORG", None) or ""
+        endpoint = optional_var("OPENAI_ENDPOINT")
+        org = optional_var("OPENAI_ORGANIZATION") or optional_var("OPENAI_ORG") or ""
         return create_openai_language_model(
             api_key, model_name, endpoint, org, use_responses_api=use_responses_api, temperature=temperature,
         )
 
-    elif "AZURE_OPENAI_API_KEY" in vals:
+    elif optional_var("AZURE_OPENAI_API_KEY") is not None:
         api_key=required_var("AZURE_OPENAI_API_KEY")
         endpoint=required_var("AZURE_OPENAI_ENDPOINT")
         return create_azure_openai_language_model(

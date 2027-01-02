@@ -328,8 +328,6 @@ def test_completions_remain_text_only(model_factory: ModelFactory, content: obje
     result = asyncio.run(harness.model.complete(_image_context()))
     if isinstance(content, str):
         assert result == typechat.Success(content)
-    elif content is None and harness.http_model is not None:
-        assert result == typechat.Success("")
     else:
         assert isinstance(result, typechat.Failure)
         assert "content" in result.message

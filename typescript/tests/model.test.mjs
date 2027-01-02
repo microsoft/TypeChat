@@ -796,16 +796,64 @@ describe("createLanguageModel environment variable routing", () => {
         assert.equal(capturedRequests[0].url, customUrl);
     });
 
-    test("blank OPENAI_ENDPOINT uses the default endpoint", async () => {
-        setupFetch([makeChatCompletionsResponse("OK")]);
-        const model = createLanguageModel({
-            OPENAI_API_KEY: "sk-test",
-            OPENAI_MODEL: "gpt-4",
-            OPENAI_ENDPOINT: "",
+    const azure = {
+        AZURE_OPENAI_API_KEY: "azure-test-key",
+        AZURE_OPENAI_ENDPOINT: "https://example.test/azure/chat/completions",
+    };
+
+    for (const blank of ["", "   ", "\t"]) {
+        const label = JSON.stringify(blank);
+
+        test(`OPENAI_API_KEY=${label} falls back to Azure`, async () => {
+            setupFetch([makeChatCompletionsResponse("OK")]);
+            const model = createLanguageModel({ ...azure, OPENAI_API_KEY: blank });
+            await model.complete("test");
+            assert.equal(capturedRequests[0].url, azure.AZURE_OPENAI_ENDPOINT);
+            assert.equal(capturedRequests[0].options.headers["api-key"], azure.AZURE_OPENAI_API_KEY);
         });
-        const result = await model.complete("test");
-        assert.equal(result.success, true);
-        assert.equal(capturedRequests[0].url, "https://api.openai.com/v1/chat/completions");
+
+        test(`uses OpenAI defaults when endpoint and organization are ${label}`, async () => {
+            setupFetch([makeChatCompletionsResponse("OK")]);
+            const model = createLanguageModel({
+                OPENAI_API_KEY: "sk-test",
+                OPENAI_MODEL: "gpt-4",
+                OPENAI_ENDPOINT: blank,
+                OPENAI_ORGANIZATION: blank,
+            });
+            const result = await model.complete("test");
+            assert.equal(result.success, true);
+            assert.equal(capturedRequests[0].url, "https://api.openai.com/v1/chat/completions");
+            assert.equal(capturedRequests[0].options.headers["OpenAI-Organization"], "");
+        });
+
+        for (const [name, env] of [
+            ["OPENAI_API_KEY or AZURE_OPENAI_API_KEY", { OPENAI_API_KEY: blank, AZURE_OPENAI_API_KEY: blank }],
+            ["OPENAI_MODEL", { OPENAI_API_KEY: "sk-test", OPENAI_MODEL: blank }],
+            ["AZURE_OPENAI_ENDPOINT", { AZURE_OPENAI_API_KEY: "test", AZURE_OPENAI_ENDPOINT: blank }],
+        ]) {
+            test(`reports ${name} as missing for ${label}`, () => {
+                setupFetch([]);
+                assert.throws(() => createLanguageModel(env), { message: `Missing environment variable: ${name}` });
+                assert.equal(capturedRequests.length, 0);
+            });
+        }
+    }
+
+    test("nonblank OpenAI settings take precedence over Azure and are passed through unchanged", async () => {
+        setupFetch([makeChatCompletionsResponse("OK")]);
+        const env = {
+            ...azure,
+            OPENAI_API_KEY: " sk-test ",
+            OPENAI_MODEL: " test-model ",
+            OPENAI_ENDPOINT: " https://example.test/openai/chat/completions ",
+            OPENAI_ORGANIZATION: " test-org ",
+        };
+        await createLanguageModel(env).complete("test");
+        const { url, options } = capturedRequests[0];
+        assert.equal(url, env.OPENAI_ENDPOINT);
+        assert.equal(options.headers.Authorization, `Bearer ${env.OPENAI_API_KEY}`);
+        assert.equal(options.headers["OpenAI-Organization"], env.OPENAI_ORGANIZATION);
+        assert.equal(JSON.parse(options.body).model, env.OPENAI_MODEL);
     });
 
     test("OPENAI_ENDPOINT pointing to custom /responses URL uses Responses API", async () => {

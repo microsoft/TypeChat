@@ -2,19 +2,19 @@ import fs from "fs";
 import readline from "readline/promises";
 
 /**
- * A request processor for interactive input or input from a text file. If an input file name is specified,
- * the callback function is invoked for each line in file. Otherwise, the callback function is invoked for
- * each line of interactive input until the user types "quit" or "exit".
+ * Processes nonblank lines from a text file or interactive input.
+ * File input skips lines that equal "#" or start with "# ".
+ * Interactive input stops on "quit" or "exit", ignoring case and surrounding whitespace.
  * @param interactivePrompt Prompt to present to user.
  * @param inputFileName Input text file name, if any.
- * @param processRequest Async callback function that is invoked for each interactive input or each line in text file.
+ * @param processRequest Async callback that receives each request without its line ending but otherwise unchanged.
  */
 export async function processRequests(interactivePrompt: string, inputFileName: string | undefined, processRequest: (request: string) => Promise<void>) {
     if (inputFileName) {
         const content = await fs.promises.readFile(inputFileName, "utf-8");
         const lines = content.split(/\r?\n/);
         for (const line of lines) {
-            if (line.length && line !== "#" && !line.startsWith("# ")) {
+            if (line.trim().length && line !== "#" && !line.startsWith("# ")) {
                 console.log(interactivePrompt + line);
                 await processRequest(line);
             }
@@ -33,10 +33,11 @@ export async function processRequests(interactivePrompt: string, inputFileName: 
         stdio.setPrompt(interactivePrompt);
         stdio.prompt();
         for await (const input of stdio) {
-            if (input.toLowerCase() === "quit" || input.toLowerCase() === "exit") {
+            const normalized = input.trim().toLowerCase();
+            if (normalized === "quit" || normalized === "exit") {
                 break;
             }
-            else if (input.length) {
+            else if (normalized.length) {
                 await processRequest(input);
             }
             if (!closed && !paused) {

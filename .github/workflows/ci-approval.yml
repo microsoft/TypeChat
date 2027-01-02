@@ -1,0 +1,183 @@
+# Copyright (c) Microsoft Corporation.
+# Licensed under the MIT License.
+
+name: TypeChat fork CI gate
+run-name: "CI assessment for PR #${{ github.event.number }} at ${{ github.event.pull_request.head.sha }}"
+
+# Only trusted default-branch code runs here. Never check out the PR or run its code.
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions: {}
+concurrency:
+  group: typechat-fork-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+env:
+  TYPECHAT_PR_REVIEW_ENABLED: ${{ vars.TYPECHAT_PR_REVIEW_ENABLED }}
+  TYPECHAT_PR_REVIEW_ISSUES_ENABLED: ${{ vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED }}
+  TYPECHAT_PR_CI_REVIEW_ENABLED: ${{ vars.TYPECHAT_PR_CI_REVIEW_ENABLED }}
+  TYPECHAT_PR_CI_APPROVAL_ENABLED: ${{ vars.TYPECHAT_PR_CI_APPROVAL_ENABLED }}
+
+jobs:
+  settle:
+    if: >-
+      github.repository == 'microsoft/TypeChat' && github.repository_id == '655948482' &&
+      github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
+      github.event.pull_request.base.sha == github.sha && github.event.pull_request.head.repo.fork &&
+      github.event.pull_request.user.type == 'User' && !github.event.pull_request.draft &&
+      !github.event.pull_request.locked && github.event.sender.id == github.event.pull_request.user.id &&
+      vars.TYPECHAT_PR_REVIEW_ENABLED == 'true' && vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED == 'true' &&
+      vars.TYPECHAT_PR_CI_REVIEW_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Allow new pushes to supersede this revision and wait for pending CI
+        run: sleep 600
+
+  prepare:
+    needs: settle
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+      issues: read
+    concurrency:
+      group: typechat-pr-admission
+      queue: max
+    outputs:
+      snapshot: ${{ steps.plan.outputs.snapshot }}
+      budget: ${{ steps.budget.outputs.artifact-id }}
+      intent: ${{ steps.intent.outputs.artifact-id }}
+      slot: ${{ steps.plan.outputs.slot }}
+    steps:
+      - &checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /tools/discussion-draft.mjs
+            /tools/pr-queue.mjs
+            /tools/pr-triage.mjs
+            /tools/ci-triage.mjs
+      - id: plan
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const gate = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "ci-triage.mjs")).href);
+            const plan = await gate.prepareCI(github, context, process.env);
+            if (plan.manual) {
+              core.notice(plan.manual);
+              await core.summary.addRaw(`Manual CI authorization: ${plan.manual}`).write();
+              return;
+            }
+            core.setOutput("snapshot", plan.snapshot);
+            core.setOutput("slot", plan.slot);
+            core.setOutput("intent", plan.intent);
+      - id: budget
+        if: steps.plan.outputs.slot != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.slot }}
+          path: ${{ runner.temp }}/typechat-ci/intent.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 7
+      - id: intent
+        if: steps.budget.outputs.artifact-id != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ steps.plan.outputs.intent }}
+          path: ${{ runner.temp }}/typechat-ci/intent.json
+          if-no-files-found: error
+          overwrite: false
+          retention-days: 31
+
+  assess:
+    needs: prepare
+    if: >-
+      github.run_attempt == 1 && needs.prepare.outputs.snapshot != '' &&
+      needs.prepare.outputs.budget != '' && needs.prepare.outputs.intent != ''
+    permissions:
+      contents: read
+      actions: read
+      issues: read
+      pull-requests: read
+      copilot-requests: write
+    uses: ./.github/workflows/ci-triage.lock.yml
+    with:
+      snapshot: ${{ needs.prepare.outputs.snapshot }}
+      budget: ${{ needs.prepare.outputs.budget }}
+      slot: ${{ needs.prepare.outputs.slot }}
+      intent: ${{ needs.prepare.outputs.intent }}
+
+  # The pinned compiler does not export workflow_call outputs. Check GitHub's
+  # same-attempt report step, not an artifact or a message supplied by the model.
+  verify:
+    needs: [prepare, assess]
+    if: >-
+      github.run_attempt == 1 && needs.assess.result == 'success' &&
+      vars.TYPECHAT_PR_REVIEW_ENABLED == 'true' && vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED == 'true' &&
+      vars.TYPECHAT_PR_CI_REVIEW_ENABLED == 'true'
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      routine: ${{ steps.proof.outputs.routine }}
+    steps:
+      - *checkout
+      - id: proof
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TYPECHAT_SNAPSHOT: ${{ needs.prepare.outputs.snapshot }}
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const gate = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "ci-triage.mjs")).href);
+            if (await gate.routineAssessment(github, context, process.env)) core.setOutput("routine", process.env.TYPECHAT_SNAPSHOT);
+            else core.notice("The assessment requires a maintainer.");
+
+  authorize:
+    needs: [prepare, verify]
+    if: >-
+      github.run_attempt == 1 && needs.verify.result == 'success' &&
+      vars.TYPECHAT_PR_REVIEW_ENABLED == 'true' && vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED == 'true' &&
+      vars.TYPECHAT_PR_CI_REVIEW_ENABLED == 'true' && vars.TYPECHAT_PR_CI_APPROVAL_ENABLED == 'true' &&
+      needs.verify.outputs.routine != '' && needs.verify.outputs.routine == needs.prepare.outputs.snapshot
+    permissions:
+      actions: write
+      contents: read
+      issues: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - name: Revalidate each pending run and its PR immediately before approving CI
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          TYPECHAT_SNAPSHOT: ${{ needs.prepare.outputs.snapshot }}
+          TYPECHAT_CI_BUDGET_ID: ${{ needs.prepare.outputs.budget }}
+          TYPECHAT_CI_SLOT: ${{ needs.prepare.outputs.slot }}
+          TYPECHAT_CI_INTENT_ID: ${{ needs.prepare.outputs.intent }}
+          TYPECHAT_CI_ROUTINE: ${{ needs.verify.outputs.routine }}
+        with:
+          github-token: ${{ github.token }}
+          retries: 0
+          script: |
+            const { pathToFileURL } = require("node:url");
+            const gate = await import(pathToFileURL(require("node:path").join(process.env.GITHUB_WORKSPACE, "tools", "ci-triage.mjs")).href);
+            const runs = await gate.authorizeCI(github, context, process.env);
+            await core.summary.addRaw(`Authorized CI only for PR #${context.payload.number} at ${context.payload.pull_request.head.sha}: ${runs.join(", ")}.`).write();

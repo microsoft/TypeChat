@@ -63,7 +63,9 @@ npm run build-all
 
 ## Step 3: Configure environment variables
 
-Currently, the examples are running on OpenAI or Azure OpenAI endpoints.
+Choose **one** provider. Copy its section from [`.env.example`](../../.env.example)
+into `.env` in the repository root and fill in both values. Do not commit `.env`.
+
 To use an OpenAI endpoint, include the following environment variables:
 
 | Variable | Value |
@@ -80,17 +82,8 @@ To use an Azure OpenAI endpoint, include the following environment variables:
 | `AZURE_OPENAI_ENDPOINT` | The full URL of the Azure OpenAI REST API (e.g. `https://YOUR_RESOURCE_NAME.openai.azure.com/openai/deployments/YOUR_DEPLOYMENT_NAME/chat/completions?api-version=2023-05-15`) |
 | `AZURE_OPENAI_API_KEY` | Your Azure OpenAI API key |
 
-Copy [`.env.example`](../../.env.example) to `.env` in the repository root, then fill in the values for the endpoint you want to use:
-
-```ini
-# For OpenAI
-OPENAI_MODEL=...
-OPENAI_API_KEY=...
-
-# For Azure OpenAI
-AZURE_OPENAI_ENDPOINT=...
-AZURE_OPENAI_API_KEY=...
-```
+A nonblank `OPENAI_API_KEY` takes precedence, including one set in your shell.
+If it is missing, empty, or whitespace-only, TypeChat checks `AZURE_OPENAI_API_KEY`.
 
 Examples that search for `.env` look in the current working directory and its parent directories. If no file is found, they print a setup message and exit with status `1`, without an assertion stack trace.
 
