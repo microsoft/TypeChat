@@ -258,6 +258,8 @@ class _ClientLanguageModel(TypeChatLanguageModel):
         )
         if not completion.choices:
             return Failure("Client completion returned no choices.")
+        if _chat_reply_filtered(completion, completion.choices[0]):
+            return Failure("Client completion was filtered or refused.")
         content = completion.choices[0].message.content
         if not isinstance(content, str):
             return Failure("Client completion returned no text content.")
@@ -327,6 +329,30 @@ class _ResponseTooLargeError(Exception):
     def __init__(self, max_bytes: int):
         super().__init__(f"REST API response exceeded the maximum allowed size of {max_bytes} bytes")
 
+def _filter_results_blocked(results: object) -> bool:
+    """Whether provider filter results mark any category, or any rule in a list of rules, as filtered."""
+    if not isinstance(results, Mapping):
+        return False
+    for rule in cast(Mapping[str, object], results).values():
+        rules = cast(list[object], rule) if isinstance(rule, list) else [rule]
+        if any(_response_field(item, "filtered") is True for item in rules):
+            return True
+    return False
+
+def _chat_reply_filtered(response: object, choice: object) -> bool:
+    """Whether a Chat Completions reply reports content filtering or a refusal, as the TypeScript adapter checks."""
+    if _response_field(choice, "finish_reason") == "content_filter":
+        return True
+    refusal = _response_field(_response_field(choice, "message"), "refusal")
+    if isinstance(refusal, str) and refusal:
+        return True
+    if _filter_results_blocked(_response_field(choice, "content_filter_results")):
+        return True
+    prompt_results = _response_field(response, "prompt_filter_results")
+    return isinstance(prompt_results, list) and any(
+        _filter_results_blocked(_response_field(item, "content_filter_results")) for item in cast(list[object], prompt_results)
+    )
+
 def _chat_completion_result(raw: bytes) -> Result[str]:
     # A malformed success response is not transient, so it is reported instead of retried.
     try:
@@ -337,6 +363,8 @@ def _chat_completion_result(raw: bytes) -> Result[str]:
     choices = _response_field(response_body, "choices")
     if not isinstance(choices, list) or not choices:
         return Failure("REST API completion returned no choices.")
+    if _chat_reply_filtered(response_body, cast(list[object], choices)[0]):
+        return Failure("REST API completion was filtered or refused.")
     message = _response_field(cast(list[object], choices)[0], "message")
     if not isinstance(message, dict) or "content" not in message:
         return Failure("REST API completion returned a missing or malformed message.")
