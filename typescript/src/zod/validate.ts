@@ -219,6 +219,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
     let lazyObjects = 0;
     // The type whose alias is being written, except inside an object, where TypeScript allows any reference to it.
     let declaredAlias: object | undefined;
+    let inElement = false;
     const keyAliases = new Map<string, KeyExpression>();
     let coercedNumberRecordAlias: string | undefined;
     let recursiveCoercedNumberRecordAlias: string | undefined;
@@ -304,11 +305,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
             (def.type === "pipe" && startsWithLazy(def.in));
     }
 
-    // Follow the same lazy types as the emitted text: the first one, and any that returns a registered type.
+    // Follow the first lazy type, and any that is registered or returns a registered type. Others might never end.
     function inspectLazyInner(type: z.core.$ZodType, lazies: readonly z.core.$ZodType[]): z.ZodType | undefined {
         if (getTypeDef(type).type !== "lazy" || lazies.includes(type)) return undefined;
         const inner = getLazyInner(type as z.ZodType);
-        return inner && (!lazies.length || namedTypes.has(getTypeIdentity(inner))) ? inner : undefined;
+        return inner && (!lazies.length || namedTypes.has(getTypeIdentity(inner)) || namedTypes.has(type)) ? inner : undefined;
     }
 
     // Inspect the type a lazy type returns. The result is undefined if the type repeats or can't be followed.
@@ -452,22 +453,39 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
     }
 
     function appendArrayType(arrayType: z.ZodType) {
-        appendType((arrayType._zod.def as z.core.$ZodArrayDef).element as z.ZodType, TypePrecedence.Object);
+        appendElements(() => appendType((arrayType._zod.def as z.core.$ZodArrayDef).element as z.ZodType, TypePrecedence.Object));
         append("[]");
+    }
+
+    function appendElements(appendInner: () => void) {
+        const outer = inElement;
+        inElement = true;
+        appendInner();
+        inElement = outer;
+    }
+
+    // Write a part of the type where TypeScript allows any reference to the declared alias.
+    function appendDeferred(appendInner: () => void) {
+        const outerAlias = declaredAlias;
+        declaredAlias = undefined;
+        appendInner();
+        declaredAlias = outerAlias;
     }
 
     function appendSetType(setType: z.ZodType) {
         append("globalThis.Set<");
-        appendType((setType._zod.def as z.core.$ZodSetDef).valueType as z.ZodType);
+        appendDeferred(() => appendType((setType._zod.def as z.core.$ZodSetDef).valueType as z.ZodType));
         append(">");
     }
 
     function appendMapType(mapType: z.ZodType) {
         const mapDef = mapType._zod.def as z.core.$ZodMapDef;
         append("globalThis.Map<");
-        appendType(mapDef.keyType as z.ZodType);
-        append(", ");
-        appendType(mapDef.valueType as z.ZodType);
+        appendDeferred(() => {
+            appendType(mapDef.keyType as z.ZodType);
+            append(", ");
+            appendType(mapDef.valueType as z.ZodType);
+        });
         append(">");
     }
 
@@ -535,11 +553,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
         for (let type of tupleDef.items as z.ZodType[]) {
             if (!first) append(", ");
             if (getTypeKind(type) === "optional") {
-                appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, TypePrecedence.Object);
+                appendElements(() => appendType((type._zod.def as z.core.$ZodOptionalDef).innerType as z.ZodType, TypePrecedence.Object));
                 append("?");
             }
             else {
-                appendType(type);
+                appendElements(() => appendType(type));
             }
             first = false;
         }
@@ -547,7 +565,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
         if (rest) {
             if (!first) append(", ");
             append("...");
-            appendType(rest as z.ZodType, TypePrecedence.Object);
+            appendElements(() => appendType(rest as z.ZodType, TypePrecedence.Object));
             append("[]");
         }
         append("]");
@@ -861,6 +879,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
             appendType(type as z.ZodType);
             return append(">");
         }
+        // TypeScript rejects `Readonly<T>[]` inside T but allows `T[]`, and `readonly` makes no difference to JSON.
+        if (inElement) return appendType(type as z.ZodType);
         // Write the arrays and tuples out, even if they are named. `any` is left for a type that is only itself.
         const identity = getTypeIdentity(type);
         if (visited.includes(identity)) return append("any");

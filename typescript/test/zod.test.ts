@@ -152,7 +152,9 @@ describe("getZodSchemaAsTypeScript", () => {
         it("requires a lazy property unless a missing value is known to be accepted", () => {
             const Name = z.string().optional();
             const Loop: z.ZodType = z.lazy(() => Loop).readonly();
+            const LazyName = z.lazy(() => z.string().optional());
             const Row = z.object({
+                lazyNamed: z.lazy(() => LazyName),
                 lazyInput: z.lazy(() => z.string().optional()).pipe(z.string()),
                 lazyFilled: z.lazy(() => z.string().default("none")).pipe(z.string()),
                 named: z.lazy(() => z.lazy(() => Name)),
@@ -160,10 +162,11 @@ describe("getZodSchemaAsTypeScript", () => {
                 filled: z.lazy(() => z.string().default("none").pipe(z.string())),
                 mapped: z.lazy(() => z.string().optional().transform(value => value ?? "none"))
             });
-            const out = lazySchemasOf({ Name, Row });
+            const out = lazySchemasOf({ Name, LazyName, Row });
             assert.match(out, /lazyInput: string \| undefined;/);
             assert.match(out, /lazyFilled\?: string;/);
             assert.match(out, /named\?: Name;/);
+            assert.match(out, /lazyNamed\?: LazyName;/);
             assert.match(getZodSchemaAsTypeScript({ Loop, Box: z.object({ value: Loop }) }, { evaluateLazy: true }), /value: Loop;/);
             assert.match(out, /piped: string \| undefined;/);
             assert.match(out, /filled\?: string;/);
@@ -189,6 +192,12 @@ const badNumber: N = { 1: 42 };
 // @ts-expect-error
 const badKey: N = { a: "b" };`]);
             assert.ok(!D.safeParse({ child: 42 }).success);
+        });
+
+        it("lets a record key be missing when its lazy value accepts that", () => {
+            const Row = z.record(z.enum(["a"]), z.lazy(() => z.string().optional()));
+            assert.match(lazySchemasOf({ Row }), /type Row = globalThis\.Partial<Record<"a", string \| undefined>>;/);
+            assert.ok(Row.safeParse({}).success);
         });
 
         it("uses the keys of a lazy record key", () => {
@@ -315,6 +324,22 @@ const badCount: Counts = { a: 1 };`]);
             assert.match(out, /type Frozen = \(readonly Frozen\[\]\);/);
             assert.match(out, /type Rows = \(readonly \[string, Rows \| null\]\);/);
             assert.match(out, /type Wrapped = string \| \(\(readonly Wrapped\[\]\) \| null\);/);
+        });
+
+        it("keeps the element type of an array of readonly references", () => {
+            const Tree: z.ZodType = z.union([z.string(), z.array(z.lazy(() => Tree).readonly())]);
+            const Pair: z.ZodType = z.union([z.string(), z.tuple([z.lazy(() => Pair).nullable().readonly()])]);
+            const Group: z.ZodType = z.union([z.string(), z.set(z.lazy(() => Group).readonly())]);
+            const out = lazySchemasOf({ Tree, Pair, Group });
+            assert.match(out, /type Pair = string \| \[Pair \| null\];/);
+            assert.match(out, /type Group = string \| globalThis\.Set<Readonly<Group>>;/);
+            assertSchemasCompile([`${out}
+const tree: Tree = [["a"], "b"];
+// @ts-expect-error
+const badTree: Tree = [[42]];
+// @ts-expect-error
+const badPair: Pair = [[42]];`]);
+            assert.ok(!Tree.safeParse([[42]]).success);
         });
 
         it("does not confuse recursive types with schemas named after built-in types", () => {
