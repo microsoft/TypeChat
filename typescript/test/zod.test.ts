@@ -25,7 +25,7 @@ function schemasOf(schema: Record<string, z.ZodType>): string {
     return text;
 }
 
-function assertSchemasCompile(schemas: readonly string[]): void {
+function assertSchemasCompile(schemas: readonly string[], exactOptionalPropertyTypes = false): void {
     const directory = mkdtempSync(join(tmpdir(), "typechat-zod-schema-"));
     try {
         const files = schemas.map((schema, index) => {
@@ -39,6 +39,7 @@ function assertSchemasCompile(schemas: readonly string[]): void {
                 lib: ["es2021"],
                 module: "node16",
                 strict: true,
+                exactOptionalPropertyTypes,
                 skipLibCheck: true,
                 noEmit: true,
                 types: []
@@ -514,6 +515,255 @@ describe("getZodSchemaAsTypeScript", () => {
 
         it("emits Record<K, V>", () => {
             assert.match(schemaOf("T", z.record(z.string(), z.number())), /type T = Record<string, number>;/);
+        });
+
+        it("checks recursive and sibling-supplied XOR keys against the installed Zod", () => {
+            const n = z.number();
+            const B = z.strictObject({ b: n });
+            const T = z.record(z.xor([z.string(), z.literal("b")]), z.object({
+                get child(): z.ZodType {
+                    return T.and(z.object({ b: z.number().optional() }));
+                }
+            }));
+            const cases = {
+                T,
+                Duplicate: z.record(z.xor([z.literal("b"), z.literal("b")]), n).and(B),
+                Strings: B.and(z.record(z.xor([z.string(), z.string()]), n)),
+                Fresh: z.record(z.xor([z.string(), z.literal("b")]), n).and(z.object({ b: z.number() })),
+                Method: z.partialRecord(z.xor([z.literal("a"), z.literal("toString")]), n),
+                UnknownValue: z.partialRecord(z.xor([z.literal("valueOf"), z.literal("a")]), z.unknown()),
+                AnyValue: z.partialRecord(z.xor([z.literal("valueOf"), z.literal("a")]), z.any()),
+                Proto: z.record(z.xor([z.string(), z.literal("__proto__")]), n),
+            };
+            const checks = [
+                ["T", { a: { child: {} } }],
+                ["T", { a: { child: { b: 1 } } }],
+                ["Duplicate", { b: 1 }],
+                ["Strings", { b: 1 }],
+                ["Fresh", { b: 1, x: "bad" }],
+                ["Fresh", { b: 1, x: 2 }],
+                ["Method", { other: 1 }],
+                ["Method", { toString: 1 }],
+                ["UnknownValue", 1],
+                ["UnknownValue", true],
+                ["UnknownValue", { valueOf: 1 }],
+                ["AnyValue", 1],
+                ["AnyValue", false],
+                ["AnyValue", { valueOf: false }],
+                ["Proto", { ["__proto__"]: 1 }],
+            ] as const;
+            const assignments = checks.map(([name, input], i) => {
+                const expected = cases[name].safeParse(input).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                const value = JSON.stringify(input).replace('"__proto__":', '["__proto__"]:');
+                return `const input${i} = ${value};\n${expected}const output${i}: ${name} = input${i};`;
+            });
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n");
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("matches exclusive string record keys against strict assignments", () => {
+            const finite = z.xor([z.enum(["a", "b"]), z.literal(["b", "c"])]);
+            const cases = {
+                Empty: z.record(z.xor([z.string(), z.string()]), z.number()),
+                Except: z.record(z.xor([z.string(), z.literal("b")]), z.number()),
+                Methods: z.record(z.xor([z.string(), z.enum(["toString", "constructor", "b"])]), z.number()),
+                OptionalMethods: z.partialRecord(z.xor([z.literal("toString"), z.literal("a")]), z.number()),
+                OptionalLength: z.partialRecord(z.xor([z.literal("length"), z.literal("a")]), z.number()),
+                Required: z.record(finite, z.number()),
+                PartialKeys: z.partialRecord(finite, z.number()),
+                Disjoint: z.record(z.xor([z.literal("a"), z.literal("c")]), z.number()),
+                MissingValue: z.record(z.xor([z.literal("a"), z.literal("c")]), z.number().optional()),
+                Inclusive: z.record(z.union([z.string(), z.string()]), z.number()),
+            };
+            const inputs: unknown[] = [
+                {}, { a: 1 }, { b: 1 }, { a: 1, c: 2 }, { a: 1, b: 2, c: 3 }, { d: 1 }, { a: "wrong" },
+                { toString: 1 }, { constructor: 1 }, { toString: "wrong" },
+                1, "text", true, false, null, [], [1, 2], { length: 2 },
+            ];
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                inputs.map((value, i) => {
+                    const expected = schema.safeParse(value).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    return `${expected}const ${name}${i}: ${name} = ${JSON.stringify(value)};`;
+                })
+            );
+            assertSchemasCompile([getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const shared = { a: 1, b: 2 };
+                // @ts-expect-error b matches both options even in a non-literal assignment
+                const indirect: PartialKeys = shared;
+            `]);
+        });
+
+        it("matches exclusive record inputs through intersections, unions and variables", () => {
+            const n = z.number();
+            const R = z.record(z.xor([z.string(), z.literal("b")]), n);
+            const required = z.object({ b: n });
+            const cases = {
+                R,
+                Left: R.and(required),
+                Right: required.and(R),
+                Alternative: R.or(z.string()),
+                Finite: z.partialRecord(z.xor([z.literal("a"), z.literal("c")]), n),
+                Proto: z.record(z.xor([z.literal("__proto__"), z.literal("__proto__")]), n.optional()),
+                Overlap: z.record(z.xor([z.literal("b"), z.literal("b")]), n.optional()),
+            };
+            const inputs: unknown[] = [{}, { b: 1 }, { b: "wrong" }, { toString: 1 }, { toString: "wrong" }];
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                inputs.map((value, i) => {
+                    // Zod versions differ on reconciled keys and the special __proto__ key.
+                    const expected = schema.safeParse(value).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    return `${expected}const ${name}${i}: ${name} = ${JSON.stringify(value)};`;
+                })
+            );
+            assert.ok(!cases.Finite.safeParse({ other: 1 }).success);
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const input = { other: 1 };
+                // @ts-expect-error no declared key in common with the partial record
+                const unrelated: Finite = input;
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("reuses named finite XOR records in recursive intersections", () => {
+            const T = z.partialRecord(z.xor([z.literal("a"), z.literal("b")]), z.object({
+                get child(): z.ZodType { return T.and(z.object({})); }
+            }));
+            const U = z.partialRecord(z.xor([z.enum(["a", "b"]), z.literal("b")]), z.object({
+                get child(): z.ZodType { return U.and(z.object({ b: z.number().optional() })); }
+            }));
+            for (const schema of [T, U]) {
+                assert.ok(schema.safeParse({ a: { child: {} } }).success);
+            }
+            const source = getZodSchemaAsTypeScript({ T, U }) + `
+                const first: T = { a: { child: {} } };
+                const second: U = { a: { child: {} } };
+                ${U.safeParse({ a: { child: { b: 3 } } }).success ? "" : "// @ts-expect-error Rejected before Zod 4.5"}
+                const supplied: U = { a: { child: { b: 3 } } };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("compares XOR stripping, defaults and ignored keys with Zod", () => {
+            const key = z.xor([z.string(), z.literal("b")]);
+            const R = z.record(key, z.number());
+            const ordinary = z.object({ a: z.number() });
+            const strict = z.strictObject({ a: z.number() });
+            const cases = {
+                R, Left: R.and(ordinary), Right: ordinary.and(R),
+                StrictLeft: R.and(strict), StrictRight: strict.and(R),
+                D: z.record(key, z.number().default(0)),
+                V: z.partialRecord(z.xor([z.literal("valueOf"), z.literal("a")]), z.number()),
+                Empty: z.record(z.xor([z.string(), z.string()]), z.number()),
+            };
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                [{ a: 1 }, { a: 1, b: 2 }, { a: 1, b: "stripped" }, { b: 1 }, 1, "text", true].map((input, i) => {
+                    const expected = schema.safeParse(input).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    return `${expected}const ${name}${i}: ${name} = ${JSON.stringify(input)};`;
+                })
+            );
+            assert.deepEqual(cases.D.parse({ a: undefined }), { a: 0 });
+            assert.ok(!cases.R.safeParse({ a: undefined }).success);
+            assert.ok(!cases.V.safeParse({ other: 1 }).success);
+            assert.ok(cases.Empty.safeParse({ ["__proto__"]: 1 }).success);
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const other = { other: 1 };
+                // @ts-expect-error No recognized own key.
+                const bad: V = other;
+                const ignored: Empty = { ["__proto__"]: 1 };
+                const defaulted: D = { a: undefined };
+                // @ts-expect-error An index with no default still requires a number.
+                const required: R = { a: undefined };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("compares sibling values, ignored keys and primitive properties with Zod", () => {
+            const n = z.number();
+            const record = z.record(z.xor([z.string(), z.literal("b")]), n);
+            const other = z.object({ b: z.string() });
+            const extra = other.extend({ c: z.string() });
+            const numeric = other.extend({ c: n });
+            const cases = {
+                Left: record.and(other),
+                Right: other.and(record),
+                LeftExtra: record.and(extra),
+                RightExtra: extra.and(record),
+                LeftNumeric: record.and(numeric),
+                RightNumeric: numeric.and(record),
+                Excluded: z.partialRecord(z.xor([z.literal("toString"), z.literal("toString")]), n),
+                ExcludedMethod: z.partialRecord(z.xor([z.enum(["valueOf", "a"]), z.literal("valueOf")]), n),
+                Proto: z.record(z.xor([z.literal("__proto__"), z.literal("__proto__")]), n.optional()),
+                Length: z.record(z.xor([z.literal("__proto__"), z.literal("length")]), n),
+                Methods: z.partialRecord(z.xor([z.literal("toFixed"), z.literal("a")]), z.unknown()),
+            };
+            const inputs: unknown[] = [
+                {}, { b: "ok" }, { b: "ok", x: 1 }, { b: "ok", x: "wrong" }, { b: 1 },
+                { ["__proto__"]: 1 }, { length: 2 }, { length: 2, ["__proto__"]: 1 },
+                { toFixed: 1 }, 1, "text", [1, 2], true, { a: 1 }, { toString: 1 },
+                { b: "ok", c: 2 }, { b: "ok", c: "wrong" },
+            ];
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                inputs.map((input, i) => {
+                    const expected = schema.safeParse(input).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    const source = JSON.stringify(input).replace('"__proto__":', '["__proto__"]:');
+                    return `${expected}const ${name}${i}: ${name} = ${source};`;
+                })
+            );
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const indirect = { other: 1 };
+                // @ts-expect-error A numeric method key should not admit unrelated variables.
+                const unrelated: Methods = indirect;
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("keeps allowed method entries available in separately rendered unions", () => {
+            const values = z.record(z.xor([z.string(), z.literal("other")]), z.number()).or(z.string());
+            const first = getZodSchemaAsTypeScript({ First: values, FirstStringRecord: z.boolean() });
+            const second = getZodSchemaAsTypeScript({ Second: values });
+            generatedSchemas.push(first + second + `
+                const one: First = { toString: 1 };
+                const two: Second = { valueOf: 2 };
+                const existing: FirstStringRecord = true;
+            `);
+        });
+
+        it("keeps numeric-key retries for coercing string branches", () => {
+            const key = z.xor([z.string(), z.coerce.string()]);
+            const Counts = z.record(key, z.number());
+            assert.ok(Counts.safeParse({ "1": 1 }).success);
+            assertSchemasCompile([getZodSchemaAsTypeScript({ Counts }) + `
+                const numeric: Counts = { "1": 1 };
+                // @ts-expect-error coercing a key must not widen the value
+                const invalid: Counts = { "1": "wrong" };
+            `]);
+        });
+
+        it("does not run key refinements or transforms to infer overlap", () => {
+            let calls = 0;
+            const refined = z.string().refine(() => { calls++; return false; });
+            const transformed = z.string().transform(s => { calls++; return s; });
+            for (const key of [refined, transformed, z.email(), z.string().min(1)]) {
+                const text = schemaOf("T", z.record(z.xor([z.string(), key]), z.number()));
+                assert.doesNotMatch(text, /never/);
+            }
+            assert.equal(calls, 0);
+        });
+
+        it("keeps named value types in scope for optional method keys", () => {
+            const K = z.number();
+            const Counts = z.partialRecord(z.xor([z.literal("toString"), z.literal("a")]), K);
+            assertSchemasCompile([getZodSchemaAsTypeScript({ K, Counts }) + `
+                const empty: Counts = {};
+                const inherited: Counts = { a: 1 };
+                const own: Counts = { toString: 1 };
+                // @ts-expect-error explicit property values must still be numbers
+                const invalid: Counts = { toString: "toString" };
+            `]);
         });
 
         it("accepts an optional empty name alongside numeric inputs for unconstrained coerced keys", () => {
