@@ -12,6 +12,9 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
   [#551](https://github.com/microsoft/TypeChat/pull/551)
 - The Zod schema renderer describes `z.set()` and `z.map()` with typed `Set`
   and `Map` declarations instead of `any`. [#535](https://github.com/microsoft/TypeChat/pull/535)
+- Pass `{ evaluateLazy: true }` to the Zod schema renderer to run `z.lazy()` getters
+  and describe the types they return. By default no getter runs and a lazy type
+  stays `any`. [#620](https://github.com/microsoft/TypeChat/pull/620)
 
 ### Changed
 
