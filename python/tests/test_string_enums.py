@@ -52,6 +52,12 @@ def test_string_enum_at_root() -> None:
     assert schema.typescript_schema_str.strip() == 'type Channel = "email" | "chat"'
 
 
+def test_invalid_enum_name_reports_conversion_error() -> None:
+    invalid = Enum("Bad-Name", {"OPEN": "open"})
+    result = python_type_to_typescript_schema(invalid)
+    assert any("Invalid TypeScript type name 'Bad-Name'" in error for error in result.errors)
+
+
 def test_unsupported_enums_do_not_advertise_partial_unions() -> None:
     class Mixed(Enum):
         TEXT = "text"

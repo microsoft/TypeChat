@@ -102,11 +102,11 @@ def test_malformed_message_is_a_failure_without_a_retry(choice: object, mock_cli
     assert len(requests) == 1
 
 
-def test_text_null_and_non_text_content_keep_their_results(mock_client: MockClient):
+def test_text_including_empty_strings_is_distinct_from_non_text_content(mock_client: MockClient):
     _serve(mock_client, httpx.Response(200, json=_completion('{"name": "Ada"}')))
     assert asyncio.run(_model().complete("hi")) == typechat.Success('{"name": "Ada"}')
 
-    _serve(mock_client, httpx.Response(200, json=_completion(None)))
+    _serve(mock_client, httpx.Response(200, json=_completion("")))
     assert asyncio.run(_model().complete("hi")) == typechat.Success("")
 
     _serve(mock_client, httpx.Response(200, json=_completion([{"type": "text", "text": "{}"}])))
@@ -127,10 +127,17 @@ class _Person(TypedDict):
     name: str
 
 
-def test_translator_sends_one_request_for_a_malformed_response(mock_client: MockClient):
-    requests = _serve(mock_client, httpx.Response(200, json={"choices": []}))
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ({"choices": []}, "REST API completion returned no choices."),
+        (_completion(None), "REST API completion returned non-text content."),
+    ],
+)
+def test_translator_sends_one_request_for_a_malformed_response(body: object, message: str, mock_client: MockClient):
+    requests = _serve(mock_client, httpx.Response(200, json=body))
     translator = typechat.TypeChatJsonTranslator(_model(), typechat.TypeChatValidator(_Person), _Person)
     result = asyncio.run(translator.translate("Ada"))
-    assert result == typechat.Failure("REST API completion returned no choices.")
+    assert result == typechat.Failure(message)
     assert len(requests) == 1
     assert json.loads(requests[0].content)["messages"][-1] == {"role": "user", "content": "Ada"}

@@ -1,6 +1,6 @@
 # TypeChat owner cheat sheet
 
-**For @robgruen. Pilot snapshot: 2026-11-03 (UTC). Discussion support updated: 2026-12-28 (UTC).**
+**For @robgruen. Pilot snapshot: 2026-11-03 (UTC). Discussion support updated: 2026-12-28 (UTC). PR reviews updated: 2027-01-01 (UTC).**
 
 [Issues](https://github.com/microsoft/TypeChat/issues) |
 [Discussions](https://github.com/microsoft/TypeChat/discussions) |
@@ -88,9 +88,12 @@ preview; prefer a fresh public proposal for development.
 
 | I want to... | My next action | What I get |
 | --- | --- | --- |
+| Check PRs that need my judgment | Check [my open `pr-review` issues](https://github.com/microsoft/TypeChat/issues?q=is%3Aissue%20is%3Aopen%20label%3Apr-review%20assignee%3Arobgruen). Scheduled reviews and [inbox mentions](./AUTOMATION.md#issue-lifecycle) are enabled. Verify assignment, mention and closing link on the first issue and check for duplicates on the next pass. | The [first scheduled run](https://github.com/microsoft/TypeChat/actions/runs/53150959837) verified reviews and credit accounting before the inbox was enabled. Manual runs preview metadata only. PR decisions remain yours. |
+| Label reviewed PRs | [PR labels](./AUTOMATION.md#pr-labels) are enabled. Check the first live additions against the checked report. | Only missing compatibility and descriptive labels are added. Remove `TYPECHAT_PR_REVIEW_LABELS_ENABLED` to pause labeling without stopping reviews or inbox issues. |
+| Handle fork CI requests | The [CI gate](./AUTOMATION.md#fork-ci-gate) is off. Confirm GitHub policy first, then separately authorize assessment and automatic CI runs. | When enabled, a new push supersedes the old assessment and restarts the ten-minute wait. Only the checked head's Node.js and Python runs can be released. Inspect pending exceptions in the inbox. This never approves a PR. |
 | See who needs to act on a changed issue | Open **Actions > TypeChat issue triage** and select the latest run for the issue. [Issue triage](./AUTOMATION.md#event-driven-issue-triage) is enabled. | A checked advisory summary, not a public reply. No backfill. |
 | See whether a Q&A or General user needs help | [Enabled on 2026-12-28](./AUTOMATION.md#event-driven-discussion-support). Open **Actions > TypeChat discussion support** and check the latest run. | A support assessment and, when needed, a suggested reply with source links. Review before responding. No automatic answers or backlog sweep. |
-| Get a mention when a reply or decision needs review | [Separate opt-in, currently off](./AUTOMATION.md#optional-discussion-owner-mentions). After merge and explicit owner approval, set `TYPECHAT_DISCUSSION_MENTIONS_ENABLED=true` alongside the support gate. | One public Actions-bot mention linking to the checked report, not the suggested reply itself. Remove the variable to pause new notifications. |
+| Get a mention when a reply or decision needs review | [Enabled on 2026-12-28](./AUTOMATION.md#optional-discussion-owner-mentions). Check **Actions > Notify TypeChat Discussion owner** for the first live delivery. | One public Actions-bot mention linking to the checked report, not the suggested reply itself. Remove `TYPECHAT_DISCUSSION_MENTIONS_ENABLED` to pause new notifications without stopping assessments. |
 | Decide what to tackle | [Run a backlog assessment](#refresh-the-backlog-live). | An advisory report, not acceptance. Artifacts follow public repository visibility. |
 | Have the agent answer an issue or Discussion | [Request one direct reply](#reply-directly); the Issue path is live-verified. | One checked conversational response, without accepting work. |
 | Have the agent recommend an implementation | Post `/typechat propose` on the Issue, then discuss its public version and repeat as needed. | A concrete recommendation, not agreed or accepted work. |

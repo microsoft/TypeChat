@@ -79,7 +79,19 @@ was enabled on 2026-12-28 (UTC). It checks whether Q&A and General users still
 need help and suggests a reply with source links when appropriate. Both
 assessments are read-only: they do not post replies, mark answers, change
 labels or authorize work. Separate [owner mentions](./AUTOMATION.md#optional-discussion-owner-mentions)
-are off by default.
+were enabled on 2026-12-28 (UTC) for suggested replies and questions requiring
+maintainer judgment. The notification links to the checked report without
+posting the suggested reply.
+
+Scheduled [PR reviews and the maintainer inbox](./AUTOMATION.md#pr-review-inbox)
+were enabled on 2027-01-01 (UTC). The pilot can open a public `pr-review`
+issue and mention the maintainer when CI needs authorization or a checked
+recommendation is ready. These are not official PR reviews. Contributors do
+not need to open review issues themselves. Automatic
+[PR labeling](./AUTOMATION.md#pr-labels) was also enabled on 2027-01-01.
+It can add missing descriptive or compatibility labels, not set priorities.
+The separate [fork CI gate](./AUTOMATION.md#fork-ci-gate) is off by default.
+It concerns running checks, not approving or merging a PR.
 
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)
@@ -194,6 +206,24 @@ provided by the bot. You will only need to do this once across all repos using o
 This project has adopted the [Microsoft Open Source Code of Conduct](https://opensource.microsoft.com/codeofconduct/).
 For more information see the [Code of Conduct FAQ](https://opensource.microsoft.com/codeofconduct/faq/) or
 contact [opencode@microsoft.com](mailto:opencode@microsoft.com) with any additional questions or comments.
+
+### Package changelogs
+
+Document notable changes under `Unreleased` in the [Python changelog](./python/CHANGELOG.md)
+or [TypeScript changelog](./typescript/CHANGELOG.md). Update both if both packages
+are affected. Include the entry in the **same pull request** as the change and
+link to the PR once it has a number. Use the relevant
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/)
+headings: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`.
+
+Every breaking change needs an entry, including changes to defaults, validation,
+or repair behavior even when signatures stay the same. Start it with **Breaking:**
+and explain who is affected, what changed and why, and how to migrate. Maintainers
+use `breaking-change` to flag compatibility risks and `migration-required` when
+callers need to take action.
+
+When a package ships, move its entries under `## X.Y.Z - YYYY-MM-DD` with the
+release date. Keep `## Unreleased` at the top and list releases newest first.
 
 ### Website changes
 

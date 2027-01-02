@@ -20,7 +20,7 @@ is available today.
 
 ## Status and implementation history
 
-**Last updated: 2026-11-03 (UTC).** The read-only
+**Backlog assessment snapshot: 2026-11-03 (UTC).** The read-only
 [Backlog assessment workflow](https://github.com/microsoft/TypeChat/actions/workflows/backlog-assessment.lock.yml)
 is available for manual dispatch on `main`. The
 [latest run](https://github.com/microsoft/TypeChat/actions/runs/40997369231)
@@ -82,7 +82,11 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | Prepared, not live-verified | [Public proposal rounds](#public-proposal-rounds-prepared) | Owner-triggered Issue proposals, visible-version acceptance/build commands, and preserved legacy review mode. Requires review, merge, and controlled owner-commanded live verification. |
 | 2026-12-21 | [Event-driven issue triage](#event-driven-issue-triage) | Merged via [#583](https://github.com/microsoft/TypeChat/pull/583) and enabled with owner authorization. [Run 51156474992](https://github.com/microsoft/TypeChat/actions/runs/51156474992) produced a checked assessment on 2026-12-22. |
 | 2026-12-28 | [Discussion support](#event-driven-discussion-support) | Merged via [#585](https://github.com/microsoft/TypeChat/pull/585); [post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/51713860146) passed. Read-only Q&A and General assessments enabled with owner authorization. First live assessment pending. |
-| Prepared, default-off | [Discussion owner mentions](#optional-discussion-owner-mentions) | A separate notification for a checked reply suggestion or maintainer decision. Not enabled or live-verified. |
+| 2026-12-28 | [Discussion owner mentions](#optional-discussion-owner-mentions) | Merged via [#614](https://github.com/microsoft/TypeChat/pull/614). [Post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/52396609719) passed. Both gates verified on after separate owner approval; live delivery not yet verified. |
+| 2027-01-01 | [Scheduled PR reviews](#pr-review-inbox) | Merged via [#632](https://github.com/microsoft/TypeChat/pull/632). After the [metadata preview](https://github.com/microsoft/TypeChat/actions/runs/53116555241), the owner authorized reviews at 09:09 UTC. The [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837) verified reservations, reviews, scans and usage for two PRs. Publication was skipped. |
+| 2027-01-01 | [PR review inbox](#issue-lifecycle) | Enabled at 17:52 UTC with separate owner authorization. Verified the `pr-review` label and owner assignment eligibility. First live issue, mention, closing link and duplicate suppression pending verification. |
+| 2027-01-01 | [PR labels](#pr-labels) | Enabled at 18:13 UTC with separate owner authorization after the [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837). Verified the switch and all ten allowed labels. First live write pending verification. |
+| Prepared, default-off | [Fork CI gate](#fork-ci-gate) | The event-driven assessment and the separate workflow-run authorization both require activation. Neither is live-verified. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -479,13 +483,15 @@ gh-aw **v0.93.5**. Maintainers should regenerate and commit the
 [compiled assessment](./.github/workflows/backlog-assessment.lock.yml),
 [compiled discussion drafter](./.github/workflows/discussion-draft.lock.yml),
 [compiled issue triage](./.github/workflows/issue-triage.lock.yml),
-[compiled Discussion support](./.github/workflows/discussion-triage.lock.yml), and
+[compiled Discussion support](./.github/workflows/discussion-triage.lock.yml),
+[compiled independent PR reviewer](./.github/workflows/pr-triage.lock.yml),
+[compiled CI assessor](./.github/workflows/ci-triage.lock.yml), and
 the [compiled implementation pilot](./.github/workflows/issue-implementation.lock.yml), with
 [compiler action pins](./.github/aw/actions-lock.json) together, rather than
 edit the generated workflow directly:
 
 ```shell
-gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
+gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage pr-triage ci-triage issue-implementation --strict --no-check-update --no-logo --action-tag 32ecafbc061c9af57e9361942099e381102ae304
 ```
 
 The action reference above pins the v0.93.5 runtime. Keep the compiler pin file
@@ -505,6 +511,210 @@ The assessment itself remains report-only and does not change existing
 maintenance and deployment workflows. The separate
 [Copilot review rule](#github-copilot-pr-reviews) is enabled. Changes to stricter
 human-review enforcement remain a separate owner decision.
+
+## PR review inbox
+
+**Scheduled reviews, inbox issues and PR labeling enabled on 2027-01-01 (UTC).** This
+pilot is separate from automatic Copilot reviews. The reviewer produces
+read-only [Actions summaries](https://github.com/microsoft/TypeChat/actions/workflows/pr-review.yml).
+A separate writer assigns and mentions the owner in
+[ordinary TypeChat issues](https://github.com/microsoft/TypeChat/issues?q=is%3Aissue%20is%3Aopen%20label%3Apr-review%20assignee%3Arobgruen)
+for decisions and can add [missing labels](#pr-labels) to the PR. Issues, comments, Actions logs and
+artifacts are public. Do not copy private deliberations, credentials or
+sensitive findings into them. Use [private security reporting](./SECURITY.md)
+when appropriate.
+
+### Selection and review
+
+The [queue](./.github/workflows/pr-review.yml) checks open PRs against `main`
+at **6:17 AM and 6:17 PM Pacific** (including daylight saving time). GitHub
+may delay a scheduled run. A PR must be quiet for 30 minutes. Drafts, bots,
+the owner's own PRs, locked or conflicting PRs and revisions already approved
+or awaiting contributor changes are not sent to the reviewer.
+
+The [selector](./tools/pr-queue.mjs) compares the owner's last decision with
+the current commit. An old change request does not block a re-review. P1 is
+an updated submission, P2 a fix with test changes, P3 other new work and P4
+documentation or refactoring. A maintainer can override this order with one
+`P0` through `P4` label on the PR, reserving P0 for critical regressions.
+Older activity goes first within each priority. These are routing hints, not
+acceptance criteria or a judgment on contributors.
+
+The queue checks the latest Node.js and Python PR workflows for the actual
+head SHA, fork and branch, not the combined status. `action_required` can
+produce a factual CI task without spending credits. Pending, missing or
+unsuccessful checks are not a pass. The independent [reviewer](./.github/workflows/pr-triage.md)
+uses the pinned policy, change set, linked issues, prior feedback and
+overlapping PRs. It inspects code and test coverage, never runs PR code,
+and submits no GitHub review. If a PR changes during collection or a linked
+issue or CI task exceeds the thread limits, the queue flags that PR for
+manual review and continues with the others. Policy and API failures still
+stop collection. Stale evidence cannot authorize publication. The checked
+recommendation is advisory.
+
+Each report separates the effect on the pinned `main` commit from interactions
+with other open PRs. The reviewer compares the patch with current code and
+tests, using GitHub's test merge only when its parents match that `main` and
+the submitted head. An older PR base is not the current baseline. Problems
+already resolved upstream are not blockers. The reviewer checks shared paths
+at the recorded peer heads and looks for cross-file dependencies, duplicate
+work, conflicting behavior and useful merge order or regression tests. Sharing
+a file alone is not a conflict. Queue advice links to the exact revision of
+each PR it relies on, including PRs with no files in common. Before reporting,
+reserving writes and publishing, the workflow checks those revisions are still
+open, non-draft and targeting `main`. A push to an unrelated PR with no shared
+files does not invalidate the review. Missing evidence is a limitation, not a pass.
+
+The PR reviewer pins `gpt-6.2-sol` with `max` reasoning. The separate
+threat scan uses the same model with its default effort. Other pilots keep
+their existing models. The pinned compiler lacks GPT-6.2 Sol pricing, so the PR workflow
+supplies [Copilot's default-tier rates](https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing)
+for credit accounting. Long-context pricing and actual token usage can vary.
+
+### Rollout and cost
+
+1. The owner can manually run **TypeChat PR review queue** on
+   `main` for a metadata-only preview. This never calls a model or publishes.
+   The [January 1 preview](https://github.com/microsoft/TypeChat/actions/runs/53116555241)
+   ran the selector and skipped credit reservation, review and publication.
+   Before enabling inference, [verify Actions model access](https://github.github.com/gh-aw/reference/billing/#ai-inference).
+   The [December 31 preview](https://github.com/microsoft/TypeChat/actions/runs/53045560104)
+   verified GPT-6.2 Sol with maximum reviewer effort and a separate scan
+   on one PR. No fallback is configured. The preview did not run the scheduler.
+2. The repository Actions variable `TYPECHAT_PR_REVIEW_ENABLED=true` enables
+   scheduled reviews and requires explicit owner authorization for spending.
+   The [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837)
+   recorded 65 credits for [#603](https://github.com/microsoft/TypeChat/pull/603)
+   and 80 for [#601](https://github.com/microsoft/TypeChat/pull/601) after review
+   and detection. Both passes and the optional [fork CI gate](#fork-ci-gate)
+   share a **10,000 AI-credit daily safety limit** (Pacific time).
+   Before each review the scheduler reserves 500 credits for the reviewer
+   and 25 for the scan. After a checked result, it counts the combined usage
+   rounded up and releases the unused balance. Failed or unmetered reviews
+   retain the full reservation. A PR that cannot fit waits for a later pass.
+   These controls are not a billing guarantee. Do not delete reservation or
+   usage artifacts to retry a run. No extra paid reruns.
+   Check the Actions summaries first. With the inbox off, a retained decision
+   (requested: 30 days) suppresses another review of that PR and head only
+   if the scheduled queue on `main` successfully checked and exported it on
+   the first attempt. A matching artifact name alone is not proof of review.
+   Unconfirmed write intents still block automatic retries.
+3. Only after separate approval for public writes, create the `pr-review`
+   label, verify the owner can be assigned, and set
+   `TYPECHAT_PR_REVIEW_ISSUES_ENABLED=true`. Enabling the inbox does not
+   publish old reports. An eligible revision reviewed with the inbox off
+   needs a fresh checked review before publication. Verify assignment,
+   mention, link and duplicate suppression on a genuine eligible submission.
+4. To opt into [PR labeling](#pr-labels) after separate owner approval, set
+   `TYPECHAT_PR_REVIEW_LABELS_ENABLED=true`. This requires the review gate,
+   not the issue gate. Verify the first label write on an eligible PR.
+5. Remove either write variable to pause that action, or the review variable
+   to stop both. Cancel in-flight runs too. A manual preview never writes.
+   Record confirmed activation and first live results separately.
+
+### PR labels
+
+The reviewer suggests missing labels with a reason for each, or none if the
+evidence is unclear. Suggestions appear in the checked review even when label
+writes are off. Only the trusted writer can apply them, and only to the
+reviewed PR, not the `pr-review` issue. It rechecks the head and available
+labels, adds only missing names and verifies GitHub's response. It never
+creates, removes or replaces labels. CI-only tasks do not label PRs.
+
+- `breaking-change` flags a compatibility risk, including changes to defaults,
+  validation or repair. `migration-required` means existing callers need to
+  change code or configuration. The reviewer also checks the affected
+  packages' changelog entries for breaking changes.
+- `Language: Python`, `Language: TypeScript`, `Bug`, `Documentation`, `Website`,
+  `dependencies`, `github_actions` and `experimental` describe the change.
+  Priority and disposition labels remain manual.
+
+Each label write has its own reservation for the PR and head commit, whether
+or not the inbox is enabled. Switching modes does not retry a reserved label
+write. If a new issue or CI follow-up is due, it can still publish the checked
+review with a reminder to verify the missing labels manually. If labeling fails
+or the result is uncertain, inspect the PR and the retained intent before
+recovery. The inbox issue may already have been published.
+
+### Issue lifecycle
+
+The [trusted writer](./tools/pr-inbox.mjs) rechecks the same PR, evidence
+and successful scan before posting. It assigns and mentions `@robgruen` once
+in a new issue for each actionable PR revision. An open CI task can receive
+the checked review as a comment after CI passes, without another mention.
+The queue itself cannot authorize CI. Only the separately enabled
+[fork CI gate](#fork-ci-gate) may release the two specified workflows.
+Neither workflow can approve a PR, request changes or merge.
+Human comments on these bot tasks do not start the ordinary issue triage agent.
+
+Leave notes or close the task as usual. Closing it does not change the PR
+or invite another task for the same commit. A later revision can get a new
+issue. Each new task uses a [native closing link](https://docs.github.com/en/issues/tracking-your-work-with-issues/using-issues/linking-a-pull-request-to-an-issue)
+so GitHub can close linked tasks on merge into `main` without editing the
+contributor's PR. At ten linked issues, review manually. An unmerged closure
+is not a merge. If a write or link is uncertain, inspect the issue, its
+Development sidebar and the retained 30-day intent; reconcile manually
+instead of rerunning or deleting the intent.
+
+### Fork CI gate
+
+**Off by default.** This pilot concerns permission to **run CI**, not PR
+approval. The [controller](./.github/workflows/ci-approval.yml) uses
+`pull_request_target` on `main` when a fork PR opens, reopens, becomes ready
+or receives a push. It waits ten minutes and cancels superseded work for
+that PR. Only trusted default-branch code is checked out. Neither the gate
+nor its [assessor](./.github/workflows/ci-triage.md) executes contributor
+code. The CI jobs themselves **do** run that code. Passing a screen is not
+a guarantee of safety.
+
+The [eligibility checks](./tools/ci-triage.mjs) require an author-updated,
+open, unlocked, non-draft public fork PR with a unique head association,
+up-to-date with `main` and an exact test merge. Only the pinned Node.js and
+Python workflows may be pending, both first-attempt `pull_request` runs
+for that fork, branch and SHA. A previous owner decision, inbox task or
+reserved attempt for the revision prevents automatic clearance.
+
+Only ordinary edits to existing TypeScript and Python library modules,
+conventional test files and selected Markdown documentation qualify. The
+limit is 12 regular files, 1,200 changed lines and 96 KiB of patch evidence.
+Workflow, build, dependency, configuration, rename, deletion, non-regular
+file and incomplete changes require a maintainer. Changing either CI
+definition requires reviewing its workflow ID and blob pin before reuse.
+
+1. Confirm organization and repository policy permit automated fork CI
+   authorization. Keep the existing fork policy intact. After explicit
+   owner approval for assessment spending, set `TYPECHAT_PR_CI_REVIEW_ENABLED=true`
+   with the PR review and inbox switches on. Leave
+   `TYPECHAT_PR_CI_APPROVAL_ENABLED` unset. Compare assessments and manual
+   decisions in Actions before allowing writes.
+2. The assessment reserves **100 credits plus 25 for independent detection**.
+   Up to **1,000** of the shared Pacific day's 10,000 credits are reserved
+   for CI, leaving 9,000 for scheduled reviews. CI holds the full 125 per
+   admission, including failures. CI and scheduled reviews reserve credits
+   under the same lock. CI can start during the current Pacific half-day's
+   review pass, counting each unsettled review at the full 525 credits.
+   An earlier pass that day must have finished before its balance is used.
+   Earlier reservations still count when switching on mid-day. Pausing
+   does not refund existing CI holds.
+3. Only after separate owner authorization, set
+   `TYPECHAT_PR_CI_APPROVAL_ENABLED=true` for future events. The read-only
+   model must classify every changed file and the overall change as routine;
+   detection checks the patch and the exact verdict. Only the final trusted
+   job has Actions write permission. It verifies the checked result, original
+   reservations, run IDs, workflow definitions, `main` and latest PR head.
+   Immediately before **each** approval it rechecks the inbox, pending
+   inbox writes, owner decisions and latest PR revision. If a maintainer
+   intervenes between approvals, the remaining run stays pending even
+   when the commit has not changed. A run already released is not canceled.
+   [GitHub's approval API](https://docs.github.com/en/rest/actions/workflow-runs#approve-a-workflow-run-for-a-fork-pull-request)
+   takes a run ID, not an atomic expected SHA. A later push needs its own
+   decision; clearance never transfers to a new run.
+4. On uncertainty, denied access, budget exhaustion or stale evidence, do
+   not retry automatically. Still-pending eligible runs follow the normal
+   scheduled inbox path. Inspect both run IDs if one was already released.
+   Disable the approval switch to return to assessment only, or disable
+   assessment to stop both. Cancel in-flight runs too. Do not delete intents
+   or supply a more privileged token to get around a policy denial.
 
 ## Event-driven issue triage
 
@@ -584,11 +794,12 @@ issues.
 
 ### Optional Discussion owner mentions
 
-**Prepared, not enabled.** The separate [notification workflow](./.github/workflows/discussion-notify.yml)
+**Enabled on 2026-12-28 at 22:15 UTC.** The separate [notification workflow](./.github/workflows/discussion-notify.yml)
 requires both the support gate and `TYPECHAT_DISCUSSION_MENTIONS_ENABLED=true`.
-Enable the latter only after review, merge and separate owner approval for
-public comments. Leave it unset or `false` to keep assessments read-only.
-Cancel pending notification runs as well when stopping work in progress.
+Both settings were verified on GitHub. The first public mention and email
+delivery still need live verification. Remove the mentions variable or set it
+to `false` to pause notifications without stopping assessments. Cancel pending
+notification runs as well. Re-enable only with owner approval for public comments.
 
 Only a checked **Reply suggested** or **Maintainer judgment needed** report
 can request a notification. A trusted writer mentions `@robgruen` in one
@@ -1255,6 +1466,11 @@ npm. TypeScript validation explicitly builds the root before the workspaces,
 then runs the existing tests. Python uses Hatch tests and the existing Pyright
 check; site changes use the existing site build. Documentation-only changes do
 not require unrelated language builds.
+
+List shared test fixtures outside the package directories explicitly in the
+[sandbox archive](./tools/implementation-sandbox.mjs). Both language suites
+read the [Retry-After cases](./testdata/retry-after.json) from the frozen
+source commit. Including a fixture does not make it an editable candidate path.
 
 The first pilot supports at most 20 ordinary UTF-8/LF text-file changes under
 `typescript/`, `python/`, or `site/`, plus the root `README.md`. Candidate JSON

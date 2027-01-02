@@ -266,8 +266,10 @@ environment configuration is needed. The supplied instance owns authentication,
 base URL, API version, transport limits, retries, and cleanup. Exceptions and
 cancellation propagate unchanged; TypeChat adds no client retries or timeouts.
 
-Both paths send `input`, `model`, and `stream=False`, not Chat Completions'
-`messages`, `temperature`, or `n`. String prompts and tagged text parts work in
+Both paths send `input`, `model`, and `stream=False`, not `messages` or `n`.
+They omit `temperature` unless you [set a numeric value](#configuring-temperature).
+
+String prompts and tagged text parts work in
 system/user/assistant sections; image parts work only in user sections. Use the
 same public `text` and `image_url` prompt types shown in
 [text and image prompts](#text-and-image-prompts). Responses models map user/system
@@ -277,8 +279,11 @@ message/part order, and caller-owned data. They validate prompts before
 authentication or dispatch. Tools, streaming, and remote conversation-state
 management remain outside this integration.
 
-Responses must have a completed canonical envelope and completed assistant
-messages. Ordered `output_text` parts are concatenated; known reasoning items
+Responses must have a canonical envelope and assistant messages. For compatible
+providers, the response and its output items may omit `status` or set it to
+`null`. Any non-null status must be `completed`. A non-null `error` or
+`incomplete_details` still fails the request even without a status.
+Ordered `output_text` parts are concatenated; known reasoning items
 do not contribute text. An explicitly empty text string is allowed, but missing
 or malformed content, refusals/blocking, incomplete/failed/nonterminal responses,
 and unsupported output (including tool calls) return a fixed, payload-free
@@ -290,8 +295,9 @@ HTTP models retain three retries, a one-second retry pause, a ten-second timeout
 and a 100 MiB response limit by default, including incremental response-size
 checks. These controls remain configurable. Token providers run afresh on each
 attempt; cancellation propagates. HTTP failures do not expose raw provider
-payloads, and malformed Responses or Chat Completions output does not cause a
-retry.
+payloads. Malformed provider replies do not cause a retry or a JSON repair.
+In Chat Completions, `message.content` must be a string. An empty string is
+text, but an explicit `null` now returns a `Failure` instead of empty text.
 
 Automatic Responses-to-Chat fallback is deferred: there is no switch, URL
 inference, capability cache, or extra fallback request. Keep using default Chat
@@ -354,10 +360,12 @@ reasoning effort, infer capabilities from names, switch APIs, or silently retry
 after removing a rejected temperature. Other client settings, ownership,
 authentication, retries, validation, and repair remain unchanged.
 
-**Compatibility note:** Responses previously ignored explicit numeric
-temperatures. It now honors them. Calls without this option still omit it; remove
-the option or pass `None` if you previously passed a number while relying on
-omission.
+**Responses migration:** Source builds before [#551](https://github.com/microsoft/TypeChat/pull/551)
+ignored `temperature` for Responses. Since TypeChat 0.3.0, the HTTP and
+configured-client adapters send explicit numbers, including `0.0`. A provider
+may sample differently or reject the request. If you relied on omission, remove
+the argument or pass `temperature=None`. For Chat Completions, leaving out the
+argument still sends `0.0`; pass `temperature=None` to omit the field.
 
 #### Using OpenAI-compatible gateways
 
@@ -607,6 +615,17 @@ a concrete type, redeclare the key on the child, for example `value: ReadOnly[in
 TypeChat converts a NewType through its `__supertype__`, so the TypeScript schema uses the underlying JSON type: `NewType("UserId", str)` becomes `string`, and a NewType built on another NewType follows the chain.
 Runtime validation still uses the declared Python type; NewType itself does not add checks beyond that underlying type.
 
+A dictionary whose keys are string literals lists those keys in the schema:
+`dict[Literal["small", "large"], int]` becomes `globalThis.Partial<Record<"small" | "large", number>>`.
+`Partial` is there because validation accepts a dictionary that leaves some of the keys out.
+
+Class, alias, and type parameter names must work as TypeScript type names.
+For example, `TypedDict("LineItem", {"part-number": int})` can use a hyphen
+in the JSON key but not in the type name. Invalid names are reported during
+schema conversion, before a translator calls the model. If you name a type or
+parameter `Record` or `Array`, TypeChat uses `globalThis.Record` or
+`globalThis.Array` for the built-in type where needed.
+
 TypeChat omits dataclass fields declared with `field(init=False)` and no default or
 default factory, including inherited fields. Their annotations and generic arguments
 used only by those fields need no TypeScript representation, even when passed
@@ -615,7 +634,8 @@ optional.
 
 The prompt uses a subclass's own annotations for inherited inputs. If you
 narrow a field, decorate the subclass with `@dataclass` too; otherwise
-Pydantic may still validate against the base field's type.
+Pydantic may still validate against the base field's type. If the new type cannot
+extend the inherited one, the schema removes the inherited property with `Omit`.
 
 Dataclass `InitVar[T]` constructor inputs are included in the prompt schema as `T`;
 `ClassVar` annotations are excluded. When an `InitVar` constructor input is redeclared
