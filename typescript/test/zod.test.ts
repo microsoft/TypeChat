@@ -150,17 +150,28 @@ describe("getZodSchemaAsTypeScript", () => {
         });
 
         it("requires a lazy property unless a missing value is known to be accepted", () => {
+            const Name = z.string().optional();
+            const Loop: z.ZodType = z.lazy(() => Loop).readonly();
             const Row = z.object({
+                lazyInput: z.lazy(() => z.string().optional()).pipe(z.string()),
+                lazyFilled: z.lazy(() => z.string().default("none")).pipe(z.string()),
+                named: z.lazy(() => z.lazy(() => Name)),
                 piped: z.lazy(() => z.string().optional().pipe(z.string())),
                 filled: z.lazy(() => z.string().default("none").pipe(z.string())),
                 mapped: z.lazy(() => z.string().optional().transform(value => value ?? "none"))
             });
-            const out = lazySchemasOf({ Row });
+            const out = lazySchemasOf({ Name, Row });
+            assert.match(out, /lazyInput: string \| undefined;/);
+            assert.match(out, /lazyFilled\?: string;/);
+            assert.match(out, /named\?: Name;/);
+            assert.match(getZodSchemaAsTypeScript({ Loop, Box: z.object({ value: Loop }) }, { evaluateLazy: true }), /value: Loop;/);
             assert.match(out, /piped: string \| undefined;/);
             assert.match(out, /filled\?: string;/);
             assert.match(out, /mapped\?: string \| undefined;/);
             assert.ok(!Row.safeParse({}).success);
-            assert.ok(Row.safeParse({ piped: "a" }).success);
+            assert.ok(!Row.safeParse({ piped: "a" }).success);
+            assert.ok(!Row.safeParse({ lazyInput: "a" }).success);
+            assert.ok(Row.safeParse({ lazyInput: "a", piped: "a" }).success);
         });
 
         it("keeps the value type of a recursive record of readonly values", () => {
@@ -178,6 +189,28 @@ const badNumber: N = { 1: 42 };
 // @ts-expect-error
 const badKey: N = { a: "b" };`]);
             assert.ok(!D.safeParse({ child: 42 }).success);
+        });
+
+        it("uses the keys of a lazy record key", () => {
+            const keys = z.enum(["a", "b"]);
+            const Flags = z.record(z.lazy(() => keys), z.number());
+            const Counts = z.record(z.lazy(() => z.coerce.number()), z.number());
+            const Loop: z.ZodType = z.union([z.literal("a"), z.lazy(() => Loop)]);
+            const Looped = z.record(Loop as z.ZodType<string>, z.number());
+            assert.match(schemasOf({ Flags }), /type Flags = Record<string \| number, number>;/);
+            const out = lazySchemasOf({ Flags, Counts });
+            assertSchemasCompile([`${out}
+const empty: Flags = {};
+const flag: Flags = { a: 1 };
+// @ts-expect-error
+const badFlag: Flags = { c: 1 };
+const counts: Counts = { 1: 1, "": 1 };
+// @ts-expect-error
+const badCount: Counts = { a: 1 };`]);
+            for (const value of [{}, { a: 1 }]) assert.ok(Flags.safeParse(value).success);
+            assert.ok(!Flags.safeParse({ c: 1 }).success);
+            assert.ok(Counts.safeParse({ 1: 1, "": 1 }).success);
+            assert.match(getZodSchemaAsTypeScript({ Looped }, { evaluateLazy: true }), /type Looped = /);
         });
 
         it("keeps nested recursive records with coerced keys short", () => {

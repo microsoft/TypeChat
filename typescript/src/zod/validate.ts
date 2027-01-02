@@ -211,6 +211,9 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
     }
     const expandingTypes = new Set<object>();
     const lazyInners = new Map<z.ZodType, z.ZodType>();
+    // The lazy types being inspected, to stop at one that repeats.
+    const keyLazies: z.core.$ZodType[] = [];
+    const missingValueLazies: z.core.$ZodType[] = [];
     let lazyDepth = 0;
     let lazyObjectDepth = 0;
     let lazyObjects = 0;
@@ -273,22 +276,49 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
     return result;
 
     // Inspect the input side only. Calling isOptional() can run default factories and transforms.
-    function getOptionalInput(type: z.ZodType, inLazy = false): z.ZodType | undefined {
+    function getOptionalInput(type: z.ZodType, lazies: readonly z.core.$ZodType[] = []): z.ZodType | undefined {
         switch (getTypeKind(type)) {
             case "optional":
             case "default":
                 return type;
             case "readonly":
-                return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, inLazy);
-            case "pipe":
-                // Behind a lazy type, keep the property required unless the whole pipe is known to accept a missing value.
-                if (inLazy && !acceptsMissing(missingValue(type))) return undefined;
-                return getOptionalInput((type._zod.def as z.core.$ZodPipeDef).in as z.ZodType, inLazy);
+                return getOptionalInput((type._zod.def as z.core.$ZodReadonlyDef).innerType as z.ZodType, lazies);
+            case "pipe": {
+                const input = (type._zod.def as z.core.$ZodPipeDef).in as z.ZodType;
+                const optional = getOptionalInput(input, lazies);
+                // With a lazy type around the pipe or at its start, keep the property required unless the whole pipe is
+                // known to accept a missing value.
+                const usesLazy = lazies.length > 0 || startsWithLazy(input);
+                return usesLazy && !acceptsMissing(missingValue(type)) ? undefined : optional;
+            }
             case "lazy": {
-                const inner = inLazy ? undefined : getLazyInner(type);
-                return inner && getOptionalInput(inner, true);
+                const inner = inspectLazyInner(type, lazies);
+                return inner && getOptionalInput(inner, [...lazies, type]);
             }
         }
+    }
+
+    function startsWithLazy(type: z.core.$ZodType): boolean {
+        const def = getTypeDef(type);
+        return def.type === "lazy" || (def.type === "readonly" && startsWithLazy(def.innerType)) ||
+            (def.type === "pipe" && startsWithLazy(def.in));
+    }
+
+    // Follow the same lazy types as the emitted text: the first one, and any that returns a registered type.
+    function inspectLazyInner(type: z.core.$ZodType, lazies: readonly z.core.$ZodType[]): z.ZodType | undefined {
+        if (getTypeDef(type).type !== "lazy" || lazies.includes(type)) return undefined;
+        const inner = getLazyInner(type as z.ZodType);
+        return inner && (!lazies.length || namedTypes.has(getTypeIdentity(inner))) ? inner : undefined;
+    }
+
+    // Inspect the type a lazy type returns. The result is undefined if the type repeats or can't be followed.
+    function inspectLazy<T>(type: z.core.$ZodType, lazies: z.core.$ZodType[], inspect: (inner: z.ZodType) => T): T | undefined {
+        const inner = inspectLazyInner(type, lazies);
+        if (!inner) return undefined;
+        lazies.push(type);
+        const result = inspect(inner);
+        lazies.pop();
+        return result;
     }
 
     // Call the getter directly. Zod stores the result when `_zod.innerType` is read, which could change later parsing.
@@ -539,7 +569,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
                 // Unlike a default, a prefault must still pass the inner checks.
                 return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "unknown";
             case "catch": case "transform": return "handled";
-            case "custom": case "lazy": return "unknown";
+            case "custom": return "unknown";
+            case "lazy": return inspectLazy(type, missingValueLazies, missingValue) ?? "unknown";
             case "string": case "boolean":
                 // Coercion produces "undefined" or false, but a subsequent check can reject it.
                 if (!def.coerce) return "rejected";
@@ -554,7 +585,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
                 const target = getTypeDef(def.out);
                 if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
                 // A replacement is not proof that a downstream literal or refinement will accept it.
-                const source = getTypeDef(def.in);
+                const source = getTypeDef(inspectLazyInner(def.in, missingValueLazies) ?? def.in);
                 const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;
                 return supplied.type === target.type && isUnconstrainedPrimitive(def.out) ? input : "unknown";
             }
@@ -627,6 +658,11 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
             case "optional": case "nullable": {
                 const key = recordKey(def.innerType);
                 return { ...key, reference: key.reference ?? "narrow" };
+            }
+            case "lazy": {
+                // Zod does not check for missing keys when the key type is lazy.
+                const key = inspectLazy(type, keyLazies, recordKey);
+                return key ? { ...key, enumerated: false } : { expression: "string | number", reference: "inline" };
             }
             case "string":
                 return def.coerce ? { expression: "string | number", reference: "inline" } : { expression: "string" };
@@ -768,8 +804,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>, opti
         // Inspect the definitions only, without evaluating a default factory.
         let inputKey: z.core.$ZodType = keyType;
         let keyDef = getTypeDef(inputKey);
-        while ((keyDef.type === "readonly" || keyDef.type === "default") && !keyDef.checks?.length) {
-            inputKey = keyDef.innerType;
+        const lazies: z.core.$ZodType[] = [];
+        while ((keyDef.type === "readonly" || keyDef.type === "default" || keyDef.type === "lazy") && !keyDef.checks?.length) {
+            const inner = keyDef.type === "lazy" ? inspectLazyInner(inputKey, lazies) : keyDef.innerType;
+            if (!inner) break;
+            if (keyDef.type === "lazy") lazies.push(inputKey);
+            inputKey = inner;
             keyDef = getTypeDef(inputKey);
         }
         // Blank input coerces to zero. Keep only that extra property optional;
