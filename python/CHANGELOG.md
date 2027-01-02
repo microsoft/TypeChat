@@ -45,7 +45,7 @@ and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/
   a nonempty `message.refusal`, or filtered `content_filter_results` or
   `prompt_filter_results`, matching the TypeScript adapter. If you need the
   text anyway, inspect the provider's filter results in your client wrapper
-  before passing the reply to TypeChat.
+  before passing the reply to TypeChat. [#639](https://github.com/microsoft/TypeChat/pull/639)
 - **Breaking:** To avoid sending blank credentials, `create_language_model`
   treats empty or whitespace-only settings as unset. An empty `OPENAI_API_KEY`
   previously selected OpenAI but can now select Azure OpenAI if configured.
