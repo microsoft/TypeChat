@@ -30,7 +30,29 @@ jobs:
         # See supported Node.js release schedule at https://nodejs.org/en/about/releases/
 
     steps:
+    - name: Verify the queued fork test merge before checkout
+      id: fork-merge
+      if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.id != github.repository_id
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      with:
+        result-encoding: string
+        script: |
+          const { number, pull_request: pr } = context.payload;
+          const ref = `refs/pull/${number}/merge`;
+          const resolve = async ref => (await github.rest.git.getRef({ ...context.repo, ref })).data.object.sha;
+          const [main, head, { data: merge }] = await Promise.all([
+            resolve("heads/main"), resolve(`pull/${number}/head`),
+            github.rest.repos.getCommit({ ...context.repo, ref, per_page: 1 }),
+          ]);
+          if (!main || !head || pr.base.ref !== "main" || pr.head.sha !== head ||
+              context.ref !== ref || context.sha !== merge.sha || merge.parents.length !== 2 ||
+              merge.parents[0].sha !== main || merge.parents[1].sha !== head) {
+            throw new Error("Stale fork test merge. Start fresh CI for the current PR and main.");
+          }
+          return merge.sha;
     - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      with:
+        ref: ${{ steps.fork-merge.outputs.result }}
     - name: Use Node.js ${{ matrix.node-version }}
       uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
       with:

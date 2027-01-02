@@ -15,6 +15,7 @@ const repo = `${api.owner}/${api.repo}`;
 const controller = ".github/workflows/ci-approval.yml";
 const sha = /^[a-f0-9]{40}$/;
 const filename = "ci-triage.json";
+const maxFiles = 12;
 const reasons = {
     ordinary: "Ordinary library, test or documentation change.",
     execution: "Review possible changes to code execution.",
@@ -41,7 +42,7 @@ function request(context, env) {
         env.TYPECHAT_PR_CI_REVIEW_ENABLED === "true", "Expected an opted-in first CI assessment on trusted TypeChat main.");
     requireValue(Number.isSafeInteger(number) && number > 0 && pr?.number === number && pr.node_id &&
         pr.state === "open" && pr.locked === false && pr.draft === false && pr.base?.repo?.id === REPOSITORY.id &&
-        pr.base.ref === "main" && pr.base.sha === context.sha && sha.test(pr.head?.sha) &&
+        pr.base.ref === "main" && sha.test(pr.base.sha) && sha.test(pr.head?.sha) &&
         (action !== "synchronize" || after === pr.head.sha) && pr.head.ref &&
         pr.head.repo?.fork === true && pr.head.repo.private === false && pr.head.repo.id !== REPOSITORY.id &&
         Number.isSafeInteger(pr.head.repo.id) && pr.head.repo.id > 0 && pr.user?.type === "User" &&
@@ -57,11 +58,11 @@ const targetQuery = `query CIHead($number:Int!) {
             id state baseRefName headRefOid headRefName isDraft locked mergeable
             headRepository { databaseId isPrivate isFork }
             author { __typename ... on User { databaseId } }
-            files(first:12) { totalCount nodes { path changeType } }
+            files(first:${maxFiles}) { totalCount nodes { path changeType } }
             headRef { target { oid ... on Commit {
                 tree { oid } associatedPullRequests(first:2) { totalCount nodes { id } }
             } } }
-            potentialMergeCommit { oid tree { oid } parents(first:2) { totalCount nodes { oid } } }
+            potentialMergeCommit { oid committedDate tree { oid } parents(first:2) { totalCount nodes { oid } } }
             reviews(last:100,author:"${OWNER.login}",states:[APPROVED,CHANGES_REQUESTED]) { totalCount nodes { commit { oid } } }
         }
     }
@@ -79,12 +80,10 @@ function routinePath(name, change) {
         /^python\/src\/typechat\/_internal\/(?:ts_conversion\/)?[a-zA-Z]\w*\.py$/.test(name));
 }
 
-async function changes(github, commit, head) {
-    const { data } = await github.rest.repos.compareCommitsWithBasehead({ ...api, basehead: `${commit}...${head}`, per_page: 1 });
-    eligible(data.status === "ahead" && data.base_commit?.sha === commit && data.merge_base_commit?.sha === commit &&
-        Array.isArray(data.files) && data.files.length > 0 && data.files.length <= 12, "The branch is behind main or the comparison is incomplete.");
+function checkedFiles(changes) {
+    eligible(Array.isArray(changes) && changes.length > 0 && changes.length <= maxFiles, "Missing or oversized CI file list.");
     let lines = 0;
-    const files = data.files.map(({ filename, previous_filename, sha: blob, status, patch, additions, deletions }) => {
+    const files = changes.map(({ filename, previous_filename, sha: blob, status, patch, additions, deletions }) => {
         eligible(!previous_filename && sha.test(blob) && ["modified", "added"].includes(status) &&
             routinePath(filename, status.toUpperCase()) && typeof patch === "string" && /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/.test(patch) &&
             !patch.includes("\0"), "A file is outside the allowed paths or lacks a text patch.");
@@ -98,7 +97,34 @@ async function changes(github, commit, head) {
     return files;
 }
 
-function matchesRun(run, workflow, pr) {
+// The commit endpoint returns the delta from the first parent. Read one extra
+// file so pagination cannot turn an oversized merge into a qualifying one.
+async function mergePatch(github, commit, number, head) {
+    const { data } = await github.rest.repos.getCommit({ ...api, ref: `refs/pull/${number}/merge`, per_page: maxFiles + 1 });
+    eligible(sha.test(data.sha) && sha.test(data.commit?.tree?.sha) && data.parents?.length === 2 &&
+        data.parents[0]?.sha === commit && data.parents[1]?.sha === head, "The test merge no longer matches main and the PR head.");
+    const files = checkedFiles(data.files);
+    eligible(data.stats?.total === data.files.reduce((sum, file) => sum + file.additions + file.deletions, 0),
+        "The test merge patch is incomplete.");
+    return { merge: data.sha, tree: data.commit.tree.sha, files, patchHash: digest({ merge: data.sha, files }) };
+}
+
+async function treeBlobs(github, oid) {
+    const { data } = await github.rest.git.getTree({ ...api, tree_sha: oid, recursive: "1" });
+    eligible(data.sha === oid && data.truncated === false && Array.isArray(data.tree), "Incomplete or mismatched CI tree.");
+    const blobs = new Map(data.tree.filter(entry => entry.mode === "100644" && entry.type === "blob").map(entry => [entry.path, entry.sha]));
+    eligible(ciWorkflows.every(w => blobs.get(w.path) === w.blob), "The guarded CI definitions are not verified.");
+    return blobs;
+}
+
+function verifyPaths(files, blobs, paths) {
+    const expected = new Map(paths.map(file => [file.path, file.changeType]));
+    eligible(files.length === paths.length && files.every(file => blobs.get(file.filename) === file.blob &&
+        expected.get(file.filename) === file.status.toUpperCase() && expected.delete(file.filename)),
+    "Changed paths, file modes or blobs are not verified.");
+}
+
+function matchesRun(run, workflow, pr, commit) {
     return Number.isSafeInteger(run?.id) && run.id > 0 && run.workflow_id === workflow.id && run.path === workflow.path &&
         run.run_attempt === 1 && run.status === "completed" && run.conclusion === "action_required" &&
         run.event === "pull_request" && run.repository?.id === REPOSITORY.id &&
@@ -108,7 +134,7 @@ function matchesRun(run, workflow, pr) {
         Date.parse(run.created_at) >= Date.parse(pr.created_at) &&
         Array.isArray(run.pull_requests) && (run.pull_requests.length === 0 || run.pull_requests.length === 1 &&
             run.pull_requests[0].number === pr.number && run.pull_requests[0].head?.sha === pr.head.sha &&
-            run.pull_requests[0].base?.sha === pr.base.sha && run.pull_requests[0].base?.ref === "main");
+            run.pull_requests[0].base?.sha === commit && run.pull_requests[0].base?.ref === "main");
 }
 
 async function currentPR(github, context, target) {
@@ -126,7 +152,7 @@ async function currentPR(github, context, target) {
         live.headRepository?.databaseId === pr.head.repo.id && live.headRepository.isFork === true &&
         live.headRepository.isPrivate === false && live.author?.__typename === "User" && live.author.databaseId === pr.user.id &&
         live.mergeable === "MERGEABLE" && merge && branch?.oid === target.head && sha.test(branch.tree?.oid) &&
-        branch.tree.oid === live.potentialMergeCommit.tree?.oid && branch.associatedPullRequests?.totalCount === 1 &&
+        sha.test(live.potentialMergeCommit.tree?.oid) && branch.associatedPullRequests?.totalCount === 1 &&
         branch.associatedPullRequests.nodes?.[0]?.id === live.id,
     "The latest PR, test merge or fork association is stale or ambiguous.");
     eligible(Array.isArray(live.reviews?.nodes) && live.reviews.totalCount === live.reviews.nodes.length &&
@@ -144,7 +170,7 @@ async function checkInbox(github, commit, target) {
 async function evidence(github, context, target) {
     const pr = context.payload.pull_request;
     const { live, merge } = await currentPR(github, context, target);
-    eligible(live.files?.totalCount > 0 && live.files.totalCount <= 12 && live.files.totalCount === live.files.nodes?.length &&
+    eligible(live.files?.totalCount > 0 && live.files.totalCount <= maxFiles && live.files.totalCount === live.files.nodes?.length &&
         live.files.nodes.every(file => routinePath(file.path, file.changeType)), "Changes require maintainer inspection.");
     const { data } = await github.rest.actions.listWorkflowRunsForRepo({
         ...api, event: "pull_request", head_sha: target.head, per_page: 100,
@@ -152,24 +178,38 @@ async function evidence(github, context, target) {
     eligible(data.total_count === ciWorkflows.length && data.workflow_runs?.length === data.total_count,
         "Expected only the two pending TypeChat CI runs.");
     const runs = ciWorkflows.map(workflow => {
-        const run = data.workflow_runs.find(candidate => matchesRun(candidate, workflow, pr));
-        eligible(run, "Missing or unverified first-attempt CI run.");
-        return { id: run.id, workflow: workflow.id, path: workflow.path };
+        const run = data.workflow_runs.find(candidate => matchesRun(candidate, workflow, pr, context.sha));
+        // A timestamp can rule out an old run, not prove its checkout. Both
+        // pinned workflows check the queued merge again before running code.
+        eligible(run && Date.parse(run.created_at) >= Date.parse(live.potentialMergeCommit.committedDate),
+            "Missing, stale or unverified first-attempt CI run.");
+        return { id: run.id, workflow: workflow.id, path: workflow.path, createdAt: run.created_at };
     });
     eligible(new Set(runs.map(run => run.id)).size === runs.length, "Ambiguous CI run IDs.");
     await checkInbox(github, context.sha, target);
     const { fingerprints, policyText } = await readControls(github, context.sha, ["GOALS.md", ...ciWorkflows.map(w => w.path)]);
     eligible(ciWorkflows.every(w => fingerprints[w.path] === w.blob), "The trusted CI definitions have changed.");
-    const files = await changes(github, context.sha, target.head);
-    const { data: tree } = await github.rest.git.getTree({ ...api, tree_sha: target.head, recursive: "1" });
-    eligible(tree.truncated === false && Array.isArray(tree.tree), "Incomplete fork tree.");
-    const blobs = new Map(tree.tree.filter(entry => entry.mode === "100644" && entry.type === "blob").map(entry => [entry.path, entry.sha]));
-    const expected = new Map(live.files.nodes.map(file => [file.path, file.changeType]));
-    eligible(ciWorkflows.every(w => blobs.get(w.path) === w.blob) && files.length === live.files.totalCount &&
-        files.every(file => blobs.get(file.filename) === file.blob &&
-            expected.get(file.filename) === file.status.toUpperCase() && expected.delete(file.filename)),
-    "Changed paths, file modes or workflow definitions are not verified.");
-    return { ...target, commit: context.sha, merge, runs, policy: policyText, files, patchHash: digest(files) };
+
+    // Screen the submission too: integrating upstream changes must not hide
+    // a disallowed file or mode. Only the effective patch goes to both models.
+    const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+        ...api, basehead: `${context.sha}...${target.head}`, per_page: 1,
+    });
+    const forkPoint = comparison.merge_base_commit?.sha;
+    const headTree = live.headRef.target.tree.oid;
+    const mergeTree = live.potentialMergeCommit.tree.oid;
+    eligible(comparison.base_commit?.sha === context.sha && sha.test(forkPoint) &&
+        (pr.base.sha === context.sha || pr.base.sha === forkPoint) &&
+        (comparison.status === "ahead" && forkPoint === context.sha && headTree === mergeTree ||
+         comparison.status === "diverged" && forkPoint !== context.sha && forkPoint !== target.head && comparison.behind_by > 0),
+    "The submitted comparison does not match the PR and current main.");
+    const submitted = checkedFiles(comparison.files);
+    const headBlobs = await treeBlobs(github, headTree);
+    verifyPaths(submitted, headBlobs, live.files.nodes);
+    const patch = await mergePatch(github, context.sha, target.number, target.head);
+    eligible(patch.merge === merge && patch.tree === mergeTree, "The test merge changed during assessment.");
+    verifyPaths(patch.files, headTree === mergeTree ? headBlobs : await treeBlobs(github, mergeTree), live.files.nodes);
+    return { ...target, commit: context.sha, forkPoint, runs, policy: policyText, ...patch };
 }
 
 const intentNameForCI = target => `typechat-ci-intent-${revisionKey(target)}`;
@@ -193,7 +233,7 @@ export async function prepareCI(github, context, env) {
     if (!slot) return { manual: "Insufficient CI review credits today." };
     const snapshot = assessmentSnapshot(input, context, env);
     writeJson(path.join(env.RUNNER_TEMP, "typechat-ci"), "intent.json", {
-        ...target, commit: context.sha, runId: context.runId, runs: input.runs, slot, snapshot,
+        ...target, commit: context.sha, merge: input.merge, runId: context.runId, runs: input.runs, slot, snapshot,
         approvalEnabled: env.TYPECHAT_PR_CI_APPROVAL_ENABLED === "true",
     });
     return { intent, slot, snapshot };
@@ -222,10 +262,10 @@ export async function prepareAssessment(github, context, env) {
     writeJson(path.join(env.GITHUB_WORKSPACE, ".typechat-ci"), "context.json", input);
 }
 
-function validate(report, context, files) {
+function validate(report, context, { files, patchHash }) {
     exactKeys(report, ["number", "head", "patchHash", "files", "decision", "reason"], "Unexpected CI assessment fields.");
     requireValue(report.number === context.payload.number && report.head === context.payload.pull_request.head.sha &&
-        report.patchHash === digest(files) && Array.isArray(report.files) &&
+        report.patchHash === patchHash && Array.isArray(report.files) &&
         digest([...report.files].sort()) === digest(files.map(file => file.filename).sort()),
     "The assessment does not cover this exact PR and every changed file.");
     requireValue(["routine", "manual"].includes(report.decision) && typeof report.reason === "string" &&
@@ -235,10 +275,10 @@ function validate(report, context, files) {
 
 export async function stageTriage(temp, directory, context, env, github) {
     requireValue(context.eventName === "pull_request_target" && env.GITHUB_RUN_ATTEMPT === "1", "CI reruns cannot spend credits.");
-    const files = await changes(github, context.sha, context.payload.pull_request.head.sha);
+    const patch = await mergePatch(github, context.sha, context.payload.number, context.payload.pull_request.head.sha);
     const hash = stageJsonForDetection(path.join(temp, "typechat-ci-triage"), filename, 8192, directory,
-        "ci-triage", report => validate(report, context, files));
-    stageDetectionContent(directory, "ci-changes", JSON.stringify(files));
+        "ci-triage", report => validate(report, context, patch));
+    stageDetectionContent(directory, "ci-changes", JSON.stringify(patch.files));
     return hash;
 }
 
@@ -250,10 +290,11 @@ export async function checkedAssessment(github, context, env) {
     const report = readDetectedJson(path.join(env.RUNNER_TEMP, "typechat-ci-triage"), filename, 8192, scan,
         context.runId, env.GITHUB_RUN_ATTEMPT);
     const input = await recheck(github, context, env);
-    validate(report, context, input.files);
+    validate(report, context, input);
     return {
         routine: report.decision === "routine",
-        summary: `CI assessment for PR #${input.number} at ${input.head}: ${reasons[report.reason]} ` +
+        summary: `CI assessment for PR #${input.number} at ${input.head}, test merge ${input.merge} with main ${input.commit}: ` +
+            `${reasons[report.reason]} ` +
             `${credits} credits (rounded). This assessment does not approve the PR.`,
     };
 }
@@ -283,22 +324,24 @@ export async function authorizeCI(github, context, env) {
         const source = { ...api, run_id: run.id };
         const { data: jobs } = await github.rest.actions.listJobsForWorkflowRunAttempt({ ...source, attempt_number: 1, per_page: 1 });
         const { data: current } = await github.rest.actions.getWorkflowRun(source);
-        requireValue(jobs.total_count === 0 && jobs.jobs?.length === 0 && current.id === run.id &&
-            matchesRun(current, ciWorkflows.find(workflow => workflow.id === run.workflow), pr),
+        requireValue(jobs.total_count === 0 && jobs.jobs?.length === 0 && current.id === run.id && current.created_at === run.createdAt &&
+            matchesRun(current, ciWorkflows.find(workflow => workflow.id === run.workflow), pr, input.commit),
         "The pending CI run changed. Inspect the workflow before approving.");
         const { data: branch } = await github.rest.repos.getBranch({ ...api, branch: "main" });
         requireValue(branch.commit?.sha === input.commit, "TypeChat main advanced. No further CI authorizations.");
         // A maintainer can intervene without a push. Don't require an already
         // released sibling run to still be pending when checking the next one.
         await checkInbox(github, input.commit, input);
-        const { merge } = await currentPR(github, context, input);
-        requireValue(merge === input.merge, "The test merge changed. No further CI authorizations.");
+        const { live, merge } = await currentPR(github, context, input);
+        requireValue(merge === input.merge && live.potentialMergeCommit.tree.oid === input.tree,
+            "The test merge changed. No further CI authorizations.");
         // The approval API has no expected-head parameter. Read the live PR last
         // for each run, and never retarget a decision to a replacement run ID.
         const { data: latest } = await github.rest.pulls.get({ ...api, pull_number: input.number });
         requireValue(latest.node_id === pr.node_id && latest.number === input.number && latest.state === "open" &&
             latest.draft === false && latest.locked === false && latest.mergeable === true && latest.user?.id === pr.user.id &&
-            latest.base?.repo?.id === REPOSITORY.id && latest.base.ref === "main" && latest.base.sha === input.commit &&
+            latest.base?.repo?.id === REPOSITORY.id && latest.base.ref === "main" &&
+            (latest.base.sha === input.commit || latest.base.sha === input.forkPoint) &&
             latest.head?.repo?.id === pr.head.repo.id && latest.head.repo.fork === true && latest.head.repo.private === false &&
             latest.head.ref === pr.head.ref && latest.head.sha === input.head &&
             latest.merge_commit_sha === input.merge, "The latest PR revision changed. No further CI authorizations.");

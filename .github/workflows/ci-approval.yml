@@ -25,7 +25,7 @@ jobs:
     if: >-
       github.repository == 'microsoft/TypeChat' && github.repository_id == '655948482' &&
       github.ref == 'refs/heads/main' && github.run_attempt == 1 &&
-      github.event.pull_request.base.sha == github.sha && github.event.pull_request.head.repo.fork &&
+      github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.repo.fork &&
       github.event.pull_request.user.type == 'User' && !github.event.pull_request.draft &&
       !github.event.pull_request.locked && github.event.sender.id == github.event.pull_request.user.id &&
       vars.TYPECHAT_PR_REVIEW_ENABLED == 'true' && vars.TYPECHAT_PR_REVIEW_ISSUES_ENABLED == 'true' &&

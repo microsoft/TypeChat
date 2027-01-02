@@ -19,19 +19,21 @@ const main = "a".repeat(40);
 const head = "b".repeat(40);
 const merge = "c".repeat(40);
 const tree = "d".repeat(40);
+const mergedTree = "e".repeat(40);
+const forkPoint = "f".repeat(40);
 const author = { type: "User", id: 15 };
 const repository = { id: REPOSITORY.id, full_name: "microsoft/TypeChat", default_branch: "main", private: false };
 const policy = "The project direction owner is **@robgruen**.";
 const data = value => ({ data: value });
 const connection = nodes => ({ nodes, totalCount: nodes.length, pageInfo: { hasNextPage: false } });
 
-function fixture(t) {
+function fixture(t, { behind = false } = {}) {
     const temp = fs.mkdtempSync(path.join(os.tmpdir(), "typechat-fork-ci-"));
     t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
     const pr = {
         number: 31, node_id: "PR_31", user: author, state: "open", draft: false, locked: false, mergeable: true,
         created_at: "2026-12-31T10:00:00Z", merge_commit_sha: merge,
-        base: { repo: repository, ref: "main", sha: main },
+        base: { repo: repository, ref: "main", sha: behind ? forkPoint : main },
         head: { repo: { id: 321, private: false, fork: true }, ref: "topic", sha: head },
     };
     const context = {
@@ -53,17 +55,31 @@ function fixture(t) {
         headRepository: { databaseId: 321, isPrivate: false, isFork: true }, isDraft: false, locked: false,
         author: { __typename: "User", databaseId: author.id }, mergeable: "MERGEABLE", reviews: connection([]),
         headRef: { target: { oid: head, tree: { oid: tree }, associatedPullRequests: connection([{ id: pr.node_id }]) } },
-        potentialMergeCommit: { oid: merge, tree: { oid: tree }, parents: connection([{ oid: main }, { oid: head }]) },
+        potentialMergeCommit: { oid: merge, tree: { oid: behind ? mergedTree : tree }, committedDate: "2026-12-31T10:01:00Z",
+            parents: connection([{ oid: main }, { oid: head }]) },
         files: connection(files.map(f => ({ path: f.filename, changeType: f.status.toUpperCase() }))),
     };
     const runs = ciWorkflows.map((w, i) => ({
         id: 500 + i, workflow_id: w.id, path: w.path, event: "pull_request", repository, head_repository: pr.head.repo,
         head_branch: pr.head.ref, head_sha: head, head_commit: { id: head }, actor: author, triggering_actor: author,
-        created_at: pr.created_at, run_attempt: 1, status: "completed", conclusion: "action_required", pull_requests: [],
+        created_at: "2026-12-31T10:01:01Z", run_attempt: 1, status: "completed", conclusion: "action_required", pull_requests: [],
     }));
     const controls = [{ path: "GOALS.md", sha: main }, ...ciWorkflows.map(w => ({ path: w.path, sha: w.blob }))];
-    const entries = [...controls, ...files.map(f => ({ path: f.filename, sha: f.sha }))].map(f => ({ ...f, mode: "100644", type: "blob" }));
-    const comparison = { status: "ahead", base_commit: { sha: main }, merge_base_commit: { sha: main }, files };
+    const trusted = controls.map(f => ({ ...f, mode: "100644", type: "blob" }));
+    const entries = [...structuredClone(trusted), ...files.map(f => ({ path: f.filename, sha: f.sha, mode: "100644", type: "blob" }))];
+    const comparison = { status: behind ? "diverged" : "ahead", base_commit: { sha: main },
+        merge_base_commit: { sha: pr.base.sha }, behind_by: behind ? 2 : 0, files };
+    const integrated = {
+        sha: merge, parents: [{ sha: main }, { sha: head }], commit: { tree: { sha: live.potentialMergeCommit.tree.oid } },
+        files: structuredClone(files), stats: { total: 5 },
+    };
+    const mergedEntries = structuredClone(entries);
+    if (behind) {
+        integrated.files[0].patch = "@@ -3 +3 @@\n-upstream\n+integrated";
+        integrated.files[0].sha = "4".repeat(40);
+        mergedEntries.find(entry => entry.path === files[0].filename).sha = integrated.files[0].sha;
+    }
+    const trees = new Map([[main, trusted], [tree, entries], [mergedTree, mergedEntries]]);
     const latest = structuredClone(pr);
     const exported = { id: 200, name: "assess / Check CI assessment", conclusion: "success", run_id: 100, run_attempt: 1, steps: [] };
     const artifacts = [];
@@ -77,7 +93,10 @@ function fixture(t) {
             return { repository: { ...result, page: connection(issues) } };
         },
         rest: {
-            git: { getTree: async () => data({ tree: entries, truncated: false }) },
+            git: { getTree: async ({ tree_sha }) => {
+                assert.ok(trees.has(tree_sha));
+                return data({ sha: tree_sha, tree: trees.get(tree_sha), truncated: false });
+            } },
             repos: {
                 getBranch: async () => data({ commit: { sha: main } }),
                 getContent: async () => data({ type: "file", encoding: "base64", sha: main, size: policy.length,
@@ -85,6 +104,11 @@ function fixture(t) {
                 compareCommitsWithBasehead: async ({ basehead }) => {
                     assert.equal(basehead, `${main}...${head}`);
                     return data(comparison);
+                },
+                getCommit: async ({ ref, per_page }) => {
+                    assert.equal(ref, `refs/pull/${pr.number}/merge`);
+                    assert.ok(per_page > 12);
+                    return data(integrated);
                 },
             },
             actions: {
@@ -145,8 +169,8 @@ function fixture(t) {
         if (await routineAssessment(github, context, env)) env.TYPECHAT_CI_ROUTINE = env.TYPECHAT_SNAPSHOT;
         return result;
     }
-    return { context, env, pr, github, runs, live, files, entries, comparison, latest, calls, exported, artifacts, issues,
-        prepare, reserve, assess, authorize: () => authorizeCI(github, context, env) };
+    return { context, env, pr, github, runs, live, files, trusted, entries, mergedEntries, integrated, comparison, latest,
+        calls, exported, artifacts, issues, prepare, reserve, assess, authorize: () => authorizeCI(github, context, env) };
 }
 
 test("only a checked routine verdict can authorize both exact pending runs, each after a fresh head check", async t => {
@@ -157,6 +181,111 @@ test("only a checked routine verdict can authorize both exact pending runs, each
     assert.deepEqual(await authorize(), [500, 501]);
     assert.deepEqual(calls, ["read head", 500, "read head", 501]);
     assert.match((await prepare()).manual, /already reserved/);
+});
+
+test("a diverged fork is assessed and scanned against the current test merge, not its submitted tree", async t => {
+    const f = fixture(t, { behind: true });
+    const settle = new Function("github", "vars", `return (${gate.jobs.settle.if});`);
+    assert.ok(settle({ repository: repository.full_name, repository_id: String(repository.id), run_attempt: 1,
+        ref: f.context.ref, sha: main, event: f.context.payload }, f.env));
+    assert.equal((await f.assess()).routine, true);
+    const input = readJson(path.join(f.env.GITHUB_WORKSPACE, ".typechat-ci"), "context.json", 131072);
+    assert.equal(input.head, head);
+    assert.equal(input.commit, main);
+    assert.equal(input.merge, merge);
+    assert.equal(input.files[0].patch, f.integrated.files[0].patch);
+    assert.equal(input.files[0].blob, f.integrated.files[0].sha);
+    const scan = readJson(path.join(f.env.RUNNER_TEMP, "scan"), "agent_output.json", 131072);
+    assert.deepEqual(JSON.parse(scan.items.find(item => item.type === "ci-changes").content), input.files);
+    assert.deepEqual(await f.authorize(), [500, 501]);
+});
+
+test("an unguarded, stale or incomplete fork or merge stays manual before spending", async t => {
+    for (const change of [
+        f => { f.trusted[2].sha = head; },
+        f => { f.entries[1].sha = head; },
+        f => { f.mergedEntries[2].sha = head; },
+        f => { f.entries.at(-1).mode = "100755"; },
+        f => { f.mergedEntries.at(-1).mode = "120000"; },
+        f => { f.files[0].additions++; },
+        f => { f.integrated.files[0].additions++; },
+        f => { f.integrated.files[0].sha = head; },
+        f => { f.integrated.files[0].filename = ".github/workflows/ci.js.yml"; },
+        f => { f.integrated.files.pop(); },
+        f => { f.integrated.stats.total++; },
+        f => { f.integrated.parents.reverse(); },
+        f => { f.integrated.sha = main; },
+        f => { f.integrated.commit.tree.sha = tree; },
+        f => { f.live.potentialMergeCommit.parents.nodes[0].oid = forkPoint; },
+        f => { f.runs[1].created_at = f.pr.created_at; },
+        f => { f.runs[0].pull_requests = [{ number: f.pr.number, head: { sha: head }, base: { ref: "main", sha: forkPoint } }]; },
+    ]) {
+        const f = fixture(t, { behind: true });
+        change(f);
+        assert.ok((await f.prepare()).manual, String(change));
+        assert.deepEqual(f.calls, []);
+    }
+});
+
+test("even identical patch text cannot transfer to a different test merge during scanning or between approvals", async t => {
+    const f = fixture(t, { behind: true });
+    await f.assess();
+    f.integrated.sha = head;
+    await assert.rejects(stageTriage(f.env.RUNNER_TEMP, path.join(f.env.RUNNER_TEMP, "rescan"), f.context, f.env, f.github),
+        /assessment|merge/);
+    f.integrated.sha = merge;
+    const send = f.github.request;
+    f.github.request = async (...args) => {
+        const response = await send(...args);
+        f.live.potentialMergeCommit.oid = forkPoint;
+        return response;
+    };
+    await assert.rejects(f.authorize(), /test merge changed/);
+    assert.deepEqual(f.calls, ["read head", 500]);
+});
+
+test("both CI matrices stop stale fork runs before checkout and pin checkout to the verified merge", async () => {
+    const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+    const jobs = [workflow("ci.js").jobs.build, workflow("ci.python").jobs.pyright];
+    // No repository helper is available until after the check succeeds.
+    assert.deepEqual(jobs[0].steps[0], jobs[1].steps[0]);
+    for (const job of jobs) {
+        const [guard, checkout] = job.steps;
+        assert.match(guard.uses, /^actions\/github-script@[0-9a-f]{40}$/);
+        assert.equal(guard["continue-on-error"], undefined);
+        assert.equal(guard.with["result-encoding"], "string");
+        assert.match(checkout.uses, /^actions\/checkout@/);
+        assert.equal(checkout.if, undefined);
+        assert.equal(checkout.with.ref, "${{ steps." + guard.id + ".outputs.result }}");
+        const applies = new Function("github", `return (${guard.if});`);
+        const pr = { base: { ref: "main", sha: forkPoint }, head: { sha: head, repo: { id: 321 } } };
+        const event = { number: 31, pull_request: pr };
+        const trigger = { event_name: "pull_request", event, repository_id: String(repository.id) };
+        assert.ok(applies(trigger));
+        assert.ok(!applies({ ...trigger, event_name: "push" }));
+        assert.ok(!applies({ ...trigger, repository_id: "321" }));
+        const context = { ref: "refs/pull/31/merge", sha: merge, payload: event };
+        const verify = new AsyncFunction("github", "context", guard.with.script);
+        const refs = { "heads/main": main, "pull/31/head": head };
+        const commit = { sha: merge, parents: [{ sha: main }, { sha: head }] };
+        const github = { rest: {
+            git: { getRef: async ({ ref }) => data({ object: { sha: refs[ref] } }) },
+            repos: { getCommit: async ({ ref }) => {
+                assert.equal(ref, context.ref);
+                return data(commit);
+            } },
+        } };
+        assert.equal(await verify(github, context), merge);
+        await assert.rejects(verify(github, { ...context, sha: forkPoint }), /merge/);
+        refs["heads/main"] = forkPoint;
+        await assert.rejects(verify(github, context), /merge/);
+        refs["heads/main"] = main;
+        refs["pull/31/head"] = forkPoint;
+        await assert.rejects(verify(github, context), /merge/);
+        refs["pull/31/head"] = head;
+        commit.parents.reverse();
+        await assert.rejects(verify(github, context), /merge/);
+    }
 });
 
 test("a newer head blocks the first approval or revokes the second without retargeting it", async t => {

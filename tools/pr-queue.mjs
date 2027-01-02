@@ -18,8 +18,8 @@ const quietMinutes = 30;
 const sha = /^[a-f0-9]{40}$/;
 // A change to either audited, read-only CI definition requires explicit review of the gate too.
 export const ciWorkflows = [
-    { name: "Node.js", path: ".github/workflows/ci.js.yml", id: 63770313, blob: "e26b441ae162ba12da3d1d5af19fe0a38e69ffee" },
-    { name: "Python", path: ".github/workflows/ci.python.yml", id: 87248034, blob: "b9a26ca01b82a308b69a82aa731388ea06b19fb6" },
+    { name: "Node.js", path: ".github/workflows/ci.js.yml", id: 63770313, blob: "3efa5f53f221d7201427fe6f4593c2a922b64f05" },
+    { name: "Python", path: ".github/workflows/ci.python.yml", id: 87248034, blob: "5cc71720e5f4be6579d3d06f1eb32c25be01b028" },
 ];
 
 export function requireScheduled(context, env, publishing = false) {
