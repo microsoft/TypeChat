@@ -53,6 +53,11 @@ and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/
 
 ### Fixed
 
+- Prompt schemas now mark a dataclass field that uses Pydantic's `Field` without
+  a default or default factory, such as `Field(description=...)`, as required,
+  matching validation. Previously the model was told it could leave the field
+  out, and a reply that did so was rejected.
+  [#608](https://github.com/microsoft/TypeChat/pull/608)
 - Naming an application type or parameter `Record` or `Array` no longer changes
   the meaning of dictionaries or arrays in generated TypeScript.
   [#631](https://github.com/microsoft/TypeChat/pull/631)

@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import ast
 import collections.abc
-from collections import OrderedDict
+from collections import ChainMap, OrderedDict
+from copy import copy
 import inspect
 import io
 import re
@@ -14,9 +15,11 @@ import unicodedata
 from dataclasses import MISSING, Field, InitVar, dataclass
 from functools import cache
 from types import NoneType, UnionType
+from pydantic.fields import FieldInfo
 from typing_extensions import (
     Annotated,
     Any,
+    Callable,
     ClassVar,
     Doc,
     Final,
@@ -453,7 +456,7 @@ def _declared_names(py_type: type) -> collections.abc.KeysView[str]:
     return inspect.get_annotations(py_type, **_ANNOTATION_NAME_OPTIONS).keys()
 
 
-def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
+def _field_owners(py_type: type, only_inherits: Callable[[type, str], bool]) -> dict[str, tuple[type, bool]]:
     """
     Map each dataclass field of `py_type` to the class that declares it, and whether
     that class is also the first one in the MRO to annotate the name.
@@ -466,7 +469,8 @@ def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
     reaches the table of its base through attribute lookup, but creates no field.
 
     The names `py_type` annotates itself always belong to it, decorated or not: they
-    are the input types the author wrote for that class.
+    are the input types the author wrote for that class. The exception is a name that
+    `only_inherits` picks out, which is not an input type but a ClassVar without effect.
     """
     declared: list[tuple[type, collections.abc.KeysView[str]]] = []
     for base in py_type.__mro__:
@@ -483,7 +487,8 @@ def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
                 continue
             if first is None:
                 first = base
-            if base is py_type or vars(base).get("__dataclass_fields__", {}).get(attr_name) is field:
+            creates_field = vars(base).get("__dataclass_fields__", {}).get(attr_name) is field
+            if creates_field or (base is py_type and not only_inherits(py_type, attr_name)):
                 owner = base
                 break
         owner = owner or first or py_type
@@ -491,8 +496,35 @@ def _field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
     return result
 
 
+def _is_class_var(type_hint: object) -> bool:
+    """Whether Pydantic takes `type_hint` for a ClassVar. Unlike `@dataclass`, it also looks inside `Annotated`."""
+    while get_origin(type_hint) is Annotated:
+        type_hint = get_args(type_hint)[0]
+    return type_hint is ClassVar or get_origin(type_hint) is ClassVar
+
+
 def _is_computed(field: Field[Any]) -> bool:
     return not field.init and field.default is MISSING and field.default_factory is MISSING
+
+
+def _has_default(field: Field[Any], type_hint: Any) -> bool:
+    """
+    Whether validation accepts an object without this field.
+
+    Pydantic's `Field(description=...)` is stored as the field's default, whether or not it
+    provides one, and is combined with any `Field` inside `Annotated`, so let Pydantic decide.
+    """
+    if not isinstance(field.default, FieldInfo):
+        return field.default is not MISSING or field.default_factory is not MISSING
+    # Validation never asks for a ClassVar.
+    if field.default.init_var or not field.default.is_required() or _is_class_var(type_hint):
+        return True
+    # Older Pydantic versions add the metadata of `type_hint` to the object they are given, so give them a copy.
+    assigned = copy(field.default)
+    assigned.metadata = list(assigned.metadata)
+    info = FieldInfo.from_annotated_attribute(type_hint, assigned)
+    # Pydantic 2.5 has no `FieldInfo.init`.
+    return getattr(info, "init", None) is False or not info.is_required()
 
 
 def _dataclass_fields(py_type: type) -> dict[str, Field[Any]]:
@@ -529,7 +561,33 @@ def _input_type_hints(py_type: type) -> dict[str, Any]:
     return hints
 
 
-def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]], attr_name: str) -> list[tuple[bool, bool]]:
+def _validated_annotation(
+    cls: type, attr_name: str, declared_names: Callable[[type], collections.abc.KeysView[str]], unresolved: Any = Any
+) -> Any:
+    """
+    The annotation that validation uses for a field. Pydantic takes the one that the field was created
+    with, and evaluates it in the first class that annotates the name. A quoted alias can mean something
+    else there. Where it means a ClassVar, Pydantic falls back to the next class that annotates the name.
+    If it has a name that does not exist there, this is `unresolved`.
+    """
+    field_type: object = _dataclass_fields(cls)[attr_name].type
+    scopes = [base for base in cls.__mro__ if hasattr(base, "__dataclass_fields__") and attr_name in declared_names(base)]
+    annotation = unresolved
+    for scope in scopes or [cls]:
+        try:
+            annotation = _resolve_field_type(scope, field_type)
+        except NameError:
+            return unresolved
+        if not _is_class_var(annotation):
+            break
+    return annotation
+
+
+def _base_interface_properties(
+    base_type_hints: list[tuple[type, dict[str, Any]]],
+    attr_name: str,
+    is_class_variable: Callable[[type, str], bool],
+) -> list[tuple[bool, bool]]:
     """
     For each base whose interface has a property named `attr_name`: whether that
     property is required, and whether it comes from an `InitVar`.
@@ -546,27 +604,42 @@ def _base_interface_properties(base_type_hints: list[tuple[type, dict[str, Any]]
         # A ClassVar is not a property of the base interface at all.
         if base_hint is ClassVar or get_origin(base_hint) is ClassVar:
             continue
+        # A required Pydantic `Field(...)` counts as a default here, so that it is projected away, not an error.
         has_default = not(base_field.default is MISSING and base_field.default_factory is MISSING)
         is_init_var = base_hint is InitVar or isinstance(base_hint, InitVar)
-        result.append((not has_default, is_init_var))
+        result.append((not has_default and not is_class_variable(base, attr_name), is_init_var))
     return result
 
 
-def _resolve_init_var_type(owner: type, init_var_type: object) -> Any:
-    """Resolve quoted types inside `InitVar[...]`, which `get_type_hints` does not look into."""
-    def holder() -> None: ...
-
-    holder.__annotations__ = {"value": init_var_type}
+def _resolve_field_type(owner: type, field_type: object) -> Any:
+    """
+    Resolve a quoted `field_type` with the names that `owner` can see. This is also for quoted
+    types inside `InitVar[...]`, which `get_type_hints` does not look into.
+    """
+    # A class (not a function) preserves class-only forms such as ClassVar.
+    holder = type("_Holder", (), {"__annotations__": {"value": field_type}})
     module = sys.modules.get(owner.__module__)
     type_params = {type_param.__name__: type_param for type_param in _type_parameters(owner)}
-    return get_type_hints(
-        holder,
-        globalns=dict(vars(module)) if module is not None else {},
-        # A class defined inside a function is not in its module's namespace,
-        # and neither are its type parameters, so make both visible by name.
-        localns={**type_params, owner.__name__: owner, **vars(owner)},
-        include_extras=True,
-    )["value"]
+    # A class defined inside a function is not in its module's namespace,
+    # and neither are its type parameters, so make both visible by name.
+    # Layered and not merged: copying `vars(owner)` for each field is quadratic in the number of fields.
+    class_names = cast(Any, ChainMap(cast(Any, vars(owner)), {owner.__name__: owner}, type_params))
+
+    def resolve(global_names: dict[str, Any], local_names: Any) -> Any:
+        return get_type_hints(holder, globalns=global_names, localns=local_names, include_extras=True)["value"]
+
+    module_names = dict(vars(module)) if module is not None else {}
+    if isinstance(field_type, str):
+        # Python 3.14 does copy them, so first try with only the names in the string.
+        used: list[str] = re.findall(r"\w+", field_type)
+        try:
+            return resolve(
+                {name: module_names[name] for name in used if name in module_names},
+                {name: class_names[name] for name in used if name in class_names},
+            )
+        except NameError:
+            pass  # An alias can hold a quoted name too.
+    return resolve(module_names, class_names)
 
 
 def _flattened_union_members(type_node: TypeNode) -> list[TypeNode]:
@@ -646,7 +719,32 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
     # we can shorten once all declarations are known, except where a local parameter hides them.
     builtin_names = {name: IdentifierNode(f"globalThis.{name}") for name in ("Record", "Array")}
     unspecialized_hints = cache(_input_type_hints)
-    field_owners = cache(_field_owners)
+    # Cached, so that a class is not read again for each of its fields.
+    declared_names = cache(_declared_names)
+
+    @cache
+    def is_class_variable(cls: type, attr_name: str) -> bool:
+        """Whether validation leaves out `attr_name` because the field was created with a ClassVar."""
+        field_type: object = _dataclass_fields(cls)[attr_name].type
+        if isinstance(field_type, str):
+            field_type = _validated_annotation(cls, attr_name, declared_names)
+        return _is_class_var(field_type)
+
+    @cache
+    def only_annotates_class_variable(cls: type, attr_name: str) -> bool:
+        """
+        Whether `cls` annotates a field that it inherits as a ClassVar. Without `@dataclass` that has
+        no effect: validation still asks for the field, so the interface for `cls` still has it.
+        """
+        return (
+            attr_name in _dataclass_fields(cls)
+            and _is_class_var(unspecialized_hints(cls).get(attr_name))
+            and not is_class_variable(cls, attr_name)
+        )
+
+    @cache
+    def field_owners(py_type: type) -> dict[str, tuple[type, bool]]:
+        return _field_owners(py_type, only_annotates_class_variable)
 
     def builtin_name(name: Literal["Record", "Array"]) -> IdentifierNode:
         if name in type_parameter_names:
@@ -662,19 +760,31 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         hints = dict(unspecialized_hints(py_type))
         for attr_name, (owner, is_first) in field_owners(py_type).items():
             if not is_first and not _is_computed(_dataclass_fields(py_type)[attr_name]):
-                hints[attr_name] = unspecialized_hints(owner)[attr_name]
+                hint = unspecialized_hints(owner)[attr_name]
+                if isinstance(_dataclass_fields(py_type)[attr_name].type, str):
+                    hint = _validated_annotation(py_type, attr_name, declared_names, unresolved=hint)
+                hints[attr_name] = hint
+            if _is_class_var(hints.get(attr_name)):
+                hints[attr_name] = ClassVar  # Without the `Annotated` that can be around it.
         return hints
 
     @cache
     def init_var_type(py_type: type, attr_name: str) -> Any:
         try:
             owner = field_owners(py_type).get(attr_name, (py_type, True))[0]
-            return _resolve_init_var_type(owner, winning_hints(py_type)[attr_name].type)
+            return _resolve_field_type(owner, winning_hints(py_type)[attr_name].type)
         except NameError as exc:
             error = f"Cannot resolve '{exc.name}' in the InitVar annotation of '{py_type.__name__}.{attr_name}'."
             errors.append(error)
             cached_errors.add(error)
             return Any
+
+    @cache
+    def has_default(py_type: type, attr_name: str) -> bool:
+        field = _dataclass_fields(py_type)[attr_name]
+        if not isinstance(field.default, FieldInfo):
+            return _has_default(field, None) or is_class_variable(py_type, attr_name)
+        return _has_default(field, _validated_annotation(py_type, attr_name, declared_names))
 
     def dataclass_slots(hint: object) -> tuple[_ParameterSlot, ...]:
         origin = get_origin(hint)
@@ -713,7 +823,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
         hints = unspecialized_hints(py_type)
         for name in _declared_names(py_type):
             hint = hints.get(name)
-            if hint is ClassVar or get_origin(hint) is ClassVar:
+            if _is_class_var(hint):
                 continue
             include(init_var_type(py_type, name) if isinstance(hint, InitVar) else hint)
         return uses
@@ -963,7 +1073,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
             elif isinstance(hint, InitVar):
                 hint = init_var_type(cls, name)
             hint = _substitute_type_arguments(hint, type_arguments.get(field_owners(cls)[name][0], {}))
-            optional = not(field.default is MISSING and field.default_factory is MISSING)
+            optional = has_default(cls, name)
             result[name] = (convert_to_type_node(hint), optional)
         return result
 
@@ -1420,7 +1530,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 owners = field_owners(py_type)
                 for attr_name, field in _dataclass_fields(py_type).items():
                     owner = owners[attr_name][0]
-                    base_properties = _base_interface_properties(base_type_hints, attr_name)
+                    base_properties = _base_interface_properties(base_type_hints, attr_name, is_class_variable)
                     if _is_computed(field):
                         if base_properties:
                             errors.append(f"'{py_type.__name__}.{attr_name}' is excluded from the constructor, but a base class accepts it, which cannot be represented.")
@@ -1430,21 +1540,47 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                     if type_hint is ClassVar or get_origin(type_hint) is ClassVar:
                         # A class variable is not a property of this interface, but the
                         # interface still inherits the one a base declares for its InitVar.
-                        if base_has_init_var:
+                        # For `@dataclass`, a ClassVar inside `Annotated` is a field that replaces it.
+                        if (
+                            base_has_init_var
+                            and get_origin(unspecialized_hints(owner).get(attr_name)) is not Annotated
+                            and not any(only_annotates_class_variable(base, attr_name) for base, _ in base_type_hints)
+                        ):
                             errors.append(f"'{py_type.__name__}.{attr_name}' is a class variable, but a base class accepts it, which cannot be represented.")
+                        # Any other field of a base is not an input anymore, so remove its property.
+                        else:
+                            for index, base_with_hints in enumerate(base_type_hints):
+                                if _base_interface_properties([base_with_hints], attr_name, is_class_variable):
+                                    projected_fields_by_base[index][attr_name] = None
                         continue
-                    optional = not(field.default is MISSING and field.default_factory is MISSING)
+                    optional = has_default(py_type, attr_name)
                     # An InitVar is not stored on the instance, but it is a constructor
                     # argument, so the JSON object has to provide it like any other field.
                     is_init_var = type_hint is InitVar or isinstance(type_hint, InitVar)
-                    redeclared = attr_name in own_annotations
+                    redeclared = attr_name in own_annotations and not only_annotates_class_variable(py_type, attr_name)
                     bases_disagree = len({required for required, _ in base_properties}) > 1
+                    for index, (base, _) in enumerate(base_type_hints):
+                        base_field = _dataclass_fields(base).get(attr_name)
+                        if base_field is None:
+                            continue
+                        # An optional property cannot extend one that a base requires through `Field(...)`.
+                        if (
+                            optional and (owner is py_type or not is_init_var)
+                            and isinstance(base_field.default, FieldInfo)
+                            and not has_default(base, attr_name)
+                        ):
+                            projected_fields_by_base[index][attr_name] = None
                     if base_properties and (is_init_var or base_has_init_var):
                         inheritance_error: str | None = None
                         if is_init_var and not redeclared:
                             if bases_disagree and optional:
                                 inheritance_error = f"'{py_type.__name__}.{attr_name}' is required by one base class and optional in another, which cannot be represented."
-                        elif optional and any(required for required, _ in base_properties):
+                        elif optional and any(
+                            # A base that only annotates the name as a ClassVar is no error: its property is projected away.
+                            required and not only_annotates_class_variable(base, attr_name)
+                            for base, base_hints in base_type_hints
+                            for required, _ in _base_interface_properties([(base, base_hints)], attr_name, is_class_variable)
+                        ):
                             inheritance_error = f"'{py_type.__name__}.{attr_name}' is optional, but a base class requires it, which cannot be represented."
                         if inheritance_error is not None:
                             errors.append(inheritance_error)
