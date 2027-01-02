@@ -12,6 +12,7 @@ import typing
 import typing_extensions
 import unicodedata
 from dataclasses import MISSING, Field, InitVar, dataclass
+from enum import Enum
 from functools import cache
 from types import NoneType, UnionType
 from typing_extensions import (
@@ -322,9 +323,15 @@ def _parameters_in_values(type_hint: object, known: dict[object, set[object]]) -
     return visit(type_hint)
 
 
+def _string_enum_values(enum_type: type[Enum]) -> tuple[str, ...] | None:
+    # Iteration skips aliases. JSON carries the values, not the Python member names.
+    values = tuple(member.value for member in enum_type)
+    return values if values and all(isinstance(value, str) for value in values) else None
+
+
 def _string_literal_values(type_hint: object) -> tuple[str, ...] | None:
     """
-    The values of a type made only of string `Literal`s, looking through annotations, unions,
+    The values of a type made only of string literals and enums, looking through annotations, unions,
     aliases, and `NewType`s. This is `None` for any other type.
     """
     # The values of an alias depend only on the values of its arguments. Looking each combination
@@ -350,6 +357,8 @@ def _string_literal_values(type_hint: object) -> tuple[str, ...] | None:
             return tuple(merged)
         if origin is Literal:
             return arguments if all(isinstance(value, str) for value in arguments) else None
+        if isinstance(hint, type) and issubclass(hint, Enum):
+            return _string_enum_values(hint)
         alias = origin or hint
         if not is_type_alias_type(alias):
             return None
@@ -867,7 +876,7 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
                 # TODO
                 # Currently, we naively assume all dicts are string-keyed
                 # unless they're annotated with `int` or `float` (note: not `int | float`)
-                # or with string literals.
+                # or with finite sets of string keys.
                 key_type = next(iter(get_args(py_type)), None)
                 try:
                     keys = _string_literal_values(key_type)
@@ -1558,6 +1567,14 @@ def python_type_to_typescript_nodes(root_py_type: object) -> TypeScriptNodeTrans
 
             reserve_name(py_type)
             return InterfaceDeclarationNode(py_type.__name__, type_params, comment, bases, properties)
+        if isinstance(py_type, type) and issubclass(py_type, Enum):
+            values = _string_enum_values(py_type)
+            if values is not None:
+                reserve_name(py_type)
+                return TypeAliasDeclarationNode(
+                    py_type.__name__, None, "", UnionTypeNode([LiteralTypeNode(value) for value in values])
+                )
+
         if isinstance(py_type, type):
             errors.append(f"{py_type.__name__} was not a TypedDict, dataclass, or type alias, and cannot be translated.")
 

@@ -567,6 +567,40 @@ def check_inputs(target: type[Any], accepted: list[Any], rejected: list[Any], tm
     return result.typescript_schema_str
 
 
+def test_string_enum_keys_use_serialized_values(tmp_path: Path) -> None:
+    class Status(Enum):
+        PENDING = "in progress"
+        ALIAS = "in progress"
+        COMPLETE = 'marked "done"'
+
+    @dataclass
+    class Summary:
+        counts: dict[Status, int]
+
+    text = check_inputs(
+        Summary,
+        [{"counts": {}}, {"counts": {"in progress": 1}}, {"counts": {'marked "done"': 2}}],
+        [{"counts": {"PENDING": 1}}, {"counts": {"other": 1}}],
+        tmp_path,
+    )
+    assert "counts: globalThis.Partial<Record<Status, number>>" in text
+    result = TypeChatValidator(Summary).validate_object({"counts": {"in progress": 1}})
+    assert isinstance(result, Success)
+    assert result.value.counts == {Status.PENDING: 1}
+
+
+def test_enum_named_record_does_not_hide_dictionary_utility(tmp_path: Path) -> None:
+    class Record(Enum):
+        OPEN = "open"
+
+    @dataclass
+    class Inventory:
+        entries: dict[str, Record]
+
+    text = check_inputs(Inventory, [{"entries": {"first": "open"}}], [{"entries": {"first": "OPEN"}}], tmp_path)
+    assert "entries: globalThis.Record<string, Record>" in text
+
+
 def test_generic_record_and_dictionary_have_different_shapes(tmp_path: Path) -> None:
     K = TypeVar("K")
     V = TypeVar("V")
