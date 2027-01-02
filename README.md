@@ -90,8 +90,9 @@ recommendation is ready. These are not official PR reviews. Contributors do
 not need to open review issues themselves. Automatic
 [PR labeling](./AUTOMATION.md#pr-labels) was also enabled on 2027-01-01.
 It can add missing descriptive or compatibility labels, not set priorities.
-The separate [fork CI gate](./AUTOMATION.md#fork-ci-gate) is off by default.
-It concerns running checks, not approving or merging a PR.
+The [fork CI gate](./AUTOMATION.md#fork-ci-gate) was enabled in assessment-only
+mode on 2027-01-02 (UTC). Maintainers still authorize workflow runs manually.
+The gate does not approve or merge PRs.
 
 **Status as of 2026-11-03 (UTC):** The
 [latest backlog assessment](https://github.com/microsoft/TypeChat/actions/runs/40997369231)

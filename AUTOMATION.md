@@ -86,7 +86,7 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | 2027-01-01 | [Scheduled PR reviews](#pr-review-inbox) | Merged via [#632](https://github.com/microsoft/TypeChat/pull/632). After the [metadata preview](https://github.com/microsoft/TypeChat/actions/runs/53116555241), the owner authorized reviews at 09:09 UTC. The [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837) verified reservations, reviews, scans and usage for two PRs. Publication was skipped. |
 | 2027-01-01 | [PR review inbox](#issue-lifecycle) | Enabled at 17:52 UTC with separate owner authorization. Verified the `pr-review` label and owner assignment eligibility. First live issue, mention, closing link and duplicate suppression pending verification. |
 | 2027-01-01 | [PR labels](#pr-labels) | Enabled at 18:13 UTC with separate owner authorization after the [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837). Verified the switch and all ten allowed labels. First live write pending verification. |
-| Prepared, default-off | [Fork CI gate](#fork-ci-gate) | The event-driven assessment and the separate workflow-run authorization both require activation. Neither is live-verified. |
+| 2027-01-01 | [Fork CI gate](#fork-ci-gate) | Merged via [#634](https://github.com/microsoft/TypeChat/pull/634). [Post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/53201913428) passed. After policy confirmation and owner authorization, assessment alone was enabled on 2027-01-02 at 00:32 UTC. First live assessment pending; automatic CI approval remains off. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -658,8 +658,10 @@ instead of rerunning or deleting the intent.
 
 ### Fork CI gate
 
-**Off by default.** This pilot concerns permission to **run CI**, not PR
-approval. The [controller](./.github/workflows/ci-approval.yml) uses
+**Assessment only since 2027-01-02 (UTC).** Maintainers still approve
+fork CI runs manually. The [gate](https://github.com/microsoft/TypeChat/actions/workflows/ci-approval.yml)
+assesses new events, not the existing backlog. It does not approve PRs.
+The [controller](./.github/workflows/ci-approval.yml) uses
 `pull_request_target` on `main` when a fork PR opens, reopens, becomes ready
 or receives a push. It waits ten minutes and cancels superseded work for
 that PR. Only trusted default-branch code is checked out. Neither the gate
@@ -668,11 +670,28 @@ code. The CI jobs themselves **do** run that code. Passing a screen is not
 a guarantee of safety.
 
 The [eligibility checks](./tools/ci-triage.mjs) require an author-updated,
-open, unlocked, non-draft public fork PR with a unique head association,
-up-to-date with `main` and an exact test merge. Only the pinned Node.js and
-Python workflows may be pending, both first-attempt `pull_request` runs
-for that fork, branch and SHA. A previous owner decision, inbox task or
-reserved attempt for the revision prevents automatic clearance.
+open, unlocked, non-draft public fork PR with a unique head association.
+The branch can be behind `main`. GitHub's test merge must have exactly two
+parents: the current `main` tip and the submitted head, in that order.
+The gate checks both the submitted changes and the test merge against the
+limits below. The assessor and independent scan see the same effective
+patch from `main` to that merge. Neither the gate nor CI updates the fork.
+
+Only the pinned Node.js and Python workflows may be pending, both
+first-attempt `pull_request` runs for that fork, branch and SHA. Runs older
+than the test merge, conflicts, a stale merge, or a previous owner decision,
+inbox task or reserved attempt for the revision prevent automatic clearance.
+The guarded workflow definitions must match on `main`, the submitted head
+and the test merge. Forks still carrying older definitions need manual review.
+
+Pending fork runs can show only the submitted SHA, not the queued merge.
+Before checkout, each [Node.js](./.github/workflows/ci.js.yml) and
+[Python](./.github/workflows/ci.python.yml) matrix job checks its actual
+`GITHUB_SHA` against GitHub's live merge ref and verifies both parents
+against the latest `main` and PR head. It checks out only that verified SHA.
+This applies to manually released fork runs too. If the merge is stale,
+wait for a fresh PR event; rerunning the old run reuses its original SHA.
+Pushes and same-repository PRs keep their normal checkout.
 
 Only ordinary edits to existing TypeScript and Python library modules,
 conventional test files and selected Markdown documentation qualify. The
@@ -685,8 +704,12 @@ definition requires reviewing its workflow ID and blob pin before reuse.
    authorization. Keep the existing fork policy intact. After explicit
    owner approval for assessment spending, set `TYPECHAT_PR_CI_REVIEW_ENABLED=true`
    with the PR review and inbox switches on. Leave
-   `TYPECHAT_PR_CI_APPROVAL_ENABLED` unset. Compare assessments and manual
-   decisions in Actions before allowing writes.
+   `TYPECHAT_PR_CI_APPROVAL_ENABLED` unset. For the first eligible event,
+   compare the assessed head, `main`, test merge and both run IDs with the
+   live PR and pending runs. Verify the scan and credit hold, and confirm
+   the authorization job was skipped. After manual release, verify the
+   pre-checkout checks and actual checkout SHA in both workflows. Compare
+   assessments with manual decisions before allowing writes.
 2. The assessment reserves **100 credits plus 25 for independent detection**.
    Up to **1,000** of the shared Pacific day's 10,000 credits are reserved
    for CI, leaving 9,000 for scheduled reviews. CI holds the full 125 per
