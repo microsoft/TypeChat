@@ -1,11 +1,12 @@
+import asyncio
 import json
 import types
 from dataclasses import dataclass, field
-from typing import Annotated, Never
+from typing import Annotated, Literal, Never, cast
 
 import pytest
 from pydantic import BeforeValidator
-from typing_extensions import TypedDict  # Pydantic rejects typing.TypedDict on Python 3.11
+from typing_extensions import TypedDict, override  # Pydantic rejects typing.TypedDict on Python 3.11
 
 import typechat
 import typechat._internal.validator as validator_module
@@ -154,3 +155,47 @@ def test_unexpected_validation_errors_keep_their_behavior() -> None:
     validator = typechat.TypeChatValidator(ValidatorRuntimeError)
     with pytest.raises(RuntimeError, match="raised by a validator"):
         validator.validate_object({"value": 42})
+
+
+class SizedOrder(TypedDict):
+    size: Literal["small", "large"]
+
+
+def test_diagnostics_keep_non_ascii_values_as_written():
+    result = typechat.TypeChatValidator(SizedOrder).validate_object({"size": "café grande ☕"})
+    assert isinstance(result, typechat.Failure)
+    assert result.message == (
+        "Validation path `size` failed for value `\"café grande ☕\"` because:\n"
+        "  Input should be 'small' or 'large'"
+    )
+
+
+def test_diagnostics_still_escape_json_control_characters_and_ascii_is_unchanged():
+    result = typechat.TypeChatValidator(SizedOrder).validate_object({"size": "huge\n\"xl\""})
+    assert isinstance(result, typechat.Failure)
+    assert result.message == (
+        "Validation path `size` failed for value `\"huge\\n\\\"xl\\\"\"` because:\n"
+        "  Input should be 'small' or 'large'"
+    )
+
+
+class _RecordingModel(typechat.TypeChatLanguageModel):
+    def __init__(self, replies: list[str]):
+        super().__init__()
+        self.replies = replies
+        self.prompts: list[object] = []
+
+    @override
+    async def complete(self, prompt: str | list[typechat.PromptSection]) -> typechat.Result[str]:
+        self.prompts.append(prompt)
+        return typechat.Success(self.replies[len(self.prompts) - 1])
+
+
+def test_repair_prompt_shows_non_ascii_values_as_written():
+    model = _RecordingModel(['{"size": "café grande ☕"}', '{"size": "large"}'])
+    translator = typechat.TypeChatJsonTranslator(model, typechat.TypeChatValidator(SizedOrder), SizedOrder)
+    assert asyncio.run(translator.translate("a big coffee")) == typechat.Success({"size": "large"})
+    repair = cast(list[typechat.PromptSection], model.prompts[1])[-1]
+    assert repair["role"] == "user"
+    assert "`\"café grande ☕\"`" in cast(str, repair["content"])
+    assert "\\u00e9" not in cast(str, repair["content"])

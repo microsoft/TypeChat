@@ -61,7 +61,7 @@ def _handle_error(validation_error: pydantic.ValidationError, value: object) -> 
             error_string += "Root validation "
         input = error["input"]
         try:
-            input_text = json.dumps(input)
+            input_text = json.dumps(input, ensure_ascii=False)
         except (TypeError, ValueError, RecursionError):
             # Pydantic diagnostics can carry intermediate values that are not
             # JSON-serializable (for example bytes from a BeforeValidator), and

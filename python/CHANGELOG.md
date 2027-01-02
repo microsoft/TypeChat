@@ -53,6 +53,10 @@ and starts with changes since [0.3.0 on PyPI](https://pypi.org/project/typechat/
 
 ### Fixed
 
+- Validation diagnostics, including the ones sent to the model in repair
+  prompts, now show non-ASCII values as written (`"café"`) instead of as
+  `\u` escapes (`"caf\u00e9"`), matching the TypeScript validator. JSON quoting
+  and control-character escapes are unchanged.
 - Naming an application type or parameter `Record` or `Array` no longer changes
   the meaning of dictionaries or arrays in generated TypeScript.
   [#631](https://github.com/microsoft/TypeChat/pull/631)
