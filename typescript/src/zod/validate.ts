@@ -36,6 +36,45 @@ export function createZodJsonValidator<T extends Record<string, z.ZodType>, K ex
 // every case label in switch statements is a legitimate Zod type kind.
 type ZodTypeKind = z.core.$ZodTypeDef["type"];
 
+// Built-in guards can have different identities across checks and ESM/CJS
+// builds. Compare against the installed implementation without executing it.
+const lengthGuard = z.minLength(0)._zod.def.when;
+
+function hasCustomLengthGuard(when: typeof lengthGuard) {
+    return when && when !== lengthGuard && (!lengthGuard ||
+        Function.prototype.toString.call(when) !== Function.prototype.toString.call(lengthGuard));
+}
+
+// Both direct coercion and a later string stage see the same nine characters.
+function checkCoercedString(checks: NonNullable<z.core.$ZodStringDef["checks"]>): MissingValue {
+    const length = String(undefined).length;
+    let uncertain = false;
+    for (const check of checks) {
+        // A refinement can reject but cannot replace the string. Keep
+        // looking for a decisive length failure without invoking it.
+        const rule = (check as z.core.$ZodChecks)._zod.def;
+        if ("type" in rule && rule.type === "custom") {
+            uncertain = true;
+            continue;
+        }
+        if ((rule.check === "min_length" || rule.check === "max_length" || rule.check === "length_equals") &&
+            hasCustomLengthGuard(rule.when)) {
+            uncertain = true;
+            continue;
+        }
+        switch (rule.check) {
+            case "min_length": if (length < rule.minimum) return "rejected"; break;
+            case "max_length": if (length > rule.maximum) return "rejected"; break;
+            case "length_equals": if (length !== rule.length) return "rejected"; break;
+            // A format can reject the input but never replaces it.
+            case "string_format": uncertain = true; break;
+            // An overwrite can change the length seen by subsequent checks.
+            default: return "unknown";
+        }
+    }
+    return uncertain ? "unknown" : "coercedString";
+}
+
 function getTypeDef(type: z.core.$ZodType) {
     return (type as z.core.$ZodTypes)._zod.def;
 }
@@ -69,6 +108,7 @@ type KeyExpression = string | {
     references: number;
     alias?: string;
 };
+type KeyCoverage = "index" | "literal" | "pattern" | undefined;
 interface RecordKey {
     expression: KeyExpression;
     // Reuse a declared name by default. "narrow" removes non-key members from
@@ -78,13 +118,16 @@ interface RecordKey {
     // A union like "a" | number contains a literal, but Zod does not enumerate
     // its keys to check for missing values.
     hasLiterals?: boolean;
+    // Track coverage by domain, even when expression refers to a named type.
+    stringKeys?: KeyCoverage;
+    numberKeys?: KeyCoverage;
     enumerated?: boolean;
     mayBeEmpty?: boolean;
 }
 
 // Only a proven rejection lets a union skip a branch. An unknown result may
 // still win the union, even though it cannot justify omitting a key on its own.
-type MissingValue = "rejected" | "unknown" | "undefined" | "defaulted" | "handled";
+type MissingValue = "rejected" | "unknown" | "undefined" | "coercedString" | "coercedBoolean" | "defaulted" | "handled";
 
 function acceptsMissing(result: MissingValue): boolean {
     return result !== "rejected" && result !== "unknown";
@@ -203,16 +246,27 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         namedTypes.set(getTypeIdentity(type), name);
     }
     const expandingTypes = new Set<object>();
+    const generatedAliases = new Set<string>();
     const keyAliases = new Map<string, KeyExpression>();
+    let mixedRecordAlias: string | undefined;
     let coercedNumberRecordAlias: string | undefined;
     // The bare name is the first choice, so the first retry is RecordInputKey2
     // for a base of RecordInputKey. Only collisions advance this per-render counter.
     let nextAlias = 2;
+    const allKeys: RecordKey = {
+        expression: "string | number", stringKeys: "index", numberKeys: "index", reference: "inline",
+    };
     const recordKey = memoizeByType(projectRecordKey);
     const missingValue = memoizeByType((type): MissingValue => {
+        const def = getTypeDef(type);
+        // Resolve built-in length checks before a union picks a fallback. A failed
+        // coercion branch can leave undefined unchanged for an intersection.
+        if (def.type === "string" && def.coerce && def.checks?.length && !("format" in def)) {
+            return checkCoercedString(def.checks);
+        }
         const result = recordValueOnMissingInput(type);
         // A refinement can invalidate a match, but cannot rescue a rejected input.
-        return acceptsMissing(result) && getTypeDef(type).checks?.length ? "unknown" : result;
+        return acceptsMissing(result) && def.checks?.length ? "unknown" : result;
     });
     for (const [name, type] of entries) {
         if (result) {
@@ -234,6 +288,14 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             appendTypeDefinition(type);
             append(";");
         }
+        appendNewLine();
+    }
+    if (mixedRecordAlias) {
+        appendNewLine();
+        append(`type ${mixedRecordAlias}<K extends string | number, V> = globalThis.Partial<globalThis.Record<K, V>>`);
+        // Extract the numeric string pattern separately: string would absorb it
+        // in the first union, and a number index alone does not cover "01".
+        append(" & globalThis.Record<globalThis.Extract<string | number, K> | globalThis.Extract<`${number}`, K>, V>;");
         appendNewLine();
     }
     for (const [name, expression] of keyAliases) {
@@ -462,12 +524,18 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "prefault":
                 // Unlike a default, a prefault must still pass the inner checks.
                 return isUnconstrainedPrimitive(def.innerType) ? "defaulted" : "unknown";
-            case "catch": case "transform": return "handled";
+            case "catch": {
+                // When the inner parse succeeds, the fallback never sees the input.
+                const inner = missingValue(def.innerType);
+                return acceptsMissing(inner) ? inner : "handled";
+            }
+            case "transform": return "handled";
             case "custom": case "lazy": return "unknown";
             case "string": case "boolean":
                 // Coercion produces "undefined" or false, but a subsequent check can reject it.
                 if (!def.coerce) return "rejected";
-                return isUnconstrainedPrimitive(type) ? "handled" : "unknown";
+                if (!isUnconstrainedPrimitive(type)) return "unknown";
+                return def.type === "string" ? "coercedString" : "coercedBoolean";
             case "nullable": case "readonly": return missingValue(def.innerType);
             case "literal": return def.values.includes(undefined) ? "undefined" : "rejected";
             case "pipe": {
@@ -475,8 +543,22 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const input = missingValue(def.in);
                 if (!acceptsMissing(input)) return input;
                 if (input === "undefined") return missingValue(def.out);
-                const target = getTypeDef(def.out);
+                let destination = def.out;
+                let target = getTypeDef(destination);
+                // The known replacements "undefined" and false are neither null nor
+                // undefined. Unchecked wrappers pass them on to the inner schema.
+                if (input === "coercedString" || input === "coercedBoolean") {
+                    while (!target.checks?.length &&
+                        (target.type === "readonly" || target.type === "nullable" || target.type === "optional")) {
+                        destination = target.innerType;
+                        target = getTypeDef(destination);
+                    }
+                }
                 if ((target.type === "any" || target.type === "unknown") && !target.checks?.length) return input;
+                if (input === "coercedString" && target.type === "string" && !("format" in target) && !("check" in target)) {
+                    return checkCoercedString(target.checks ?? []);
+                }
+                if (input === "coercedBoolean" && target.type === "boolean" && isUnconstrainedPrimitive(destination)) return input;
                 // A replacement is not proof that a downstream literal or refinement will accept it.
                 const source = getTypeDef(def.in);
                 const supplied = source.type === "default" || source.type === "prefault" ? getTypeDef(source.innerType) : source;
@@ -504,8 +586,12 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
             case "intersection": {
                 const left = missingValue(def.left), right = missingValue(def.right);
                 if (left === "rejected" || right === "rejected") return "rejected";
-                if (left === "unknown" || right === "unknown") return "unknown";
-                return left === right ? left : "handled";
+                // Both sides must return the same value. A factory, catch or
+                // transform can return different values even for the same schema.
+                if (left === right && (left === "undefined" || left === "coercedString" || left === "coercedBoolean")) {
+                    return left;
+                }
+                return "unknown";
             }
             default: return "rejected";
         }
@@ -527,9 +613,10 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
     function availableAlias(base: string): string {
         let alias = base;
         // Generated aliases and user-supplied type names share a namespace.
-        while (schemaNames.has(alias) || keyAliases.has(alias) || alias === coercedNumberRecordAlias) {
+        while (schemaNames.has(alias) || generatedAliases.has(alias)) {
             alias = `${base}${nextAlias++}`;
         }
+        generatedAliases.add(alias);
         return alias;
     }
 
@@ -552,11 +639,13 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return { ...key, reference: key.reference ?? "narrow" };
             }
             case "string":
-                return def.coerce ? { expression: "string | number", reference: "inline" } : { expression: "string" };
+                return def.coerce ? allKeys : { expression: "string", stringKeys: "index" };
             case "number":
-                return def.coerce ? { expression: "number | `${number}`", reference: "inline" } : { expression: "number" };
+                return def.coerce
+                    ? { expression: "number | `${number}`", numberKeys: "index", stringKeys: "pattern", reference: "inline" }
+                    : { expression: "number", numberKeys: "index" };
             case "boolean": case "bigint": case "date":
-                return { expression: def.coerce ? "string | number" : "never", reference: "inline" };
+                return def.coerce ? allKeys : { expression: "never", reference: "inline" };
             case "null": case "undefined":
                 return { expression: "never", enumerated: true, reference: "narrow" };
             case "literal": case "enum": {
@@ -565,6 +654,8 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return {
                     expression: keys.map(v => JSON.stringify(v)).join(" | ") || "never",
                     enumerated: true, hasLiterals: keys.length > 0,
+                    stringKeys: keys.some(k => typeof k === "string") ? "literal" : undefined,
+                    numberKeys: keys.some(k => typeof k === "number") ? "literal" : undefined,
                     ...(keys.length === 1 && { literal: keys[0] }),
                     ...(keys.length !== values.length && { reference: "narrow" }),
                     ...(def.type === "enum" && Object.keys(def.entries).length !== keys.length && { reference: "inline" }),
@@ -576,9 +667,21 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 const terms = [...new Set(parts.map(p => p.expression).filter(t => t !== "never"))];
                 const reference = parts.some(p => p.reference === "inline") ? "inline" :
                     parts.some(p => p.reference === "narrow") ? "narrow" : undefined;
+                // One index covers its literals in a union. In an intersection
+                // every branch must admit the index for it to remain broad.
+                const coverage = (kind: "stringKeys" | "numberKeys") => {
+                    if (!union && parts.some(p => !p[kind])) return undefined;
+                    const broad = (part: RecordKey) => part[kind] === "index";
+                    if (union ? parts.some(broad) : parts.every(broad)) return "index";
+                    if (parts.some(p => p[kind] === "literal")) return "literal";
+                    // A numeric string pattern can still intersect a literal like "1".
+                    return parts.some(p => p[kind] === "pattern") ? "pattern" : undefined;
+                };
                 const common: Omit<RecordKey, "expression"> = {
                     enumerated: union && parts.every(p => p.enumerated),
                     hasLiterals: parts.some(p => p.hasLiterals),
+                    stringKeys: coverage("stringKeys"),
+                    numberKeys: coverage("numberKeys"),
                     mayBeEmpty: parts.some(p => p.mayBeEmpty),
                     ...(reference && { reference }),
                 };
@@ -619,7 +722,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
                 return { expression: "never", reference: "inline" };
             default:
                 // Zod can retry a numeric JSON property name as a number.
-                return { expression: "string | number", reference: "inline" };
+                return allKeys;
         }
     }
 
@@ -636,6 +739,28 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         });
     }
 
+    function permitsMissingValue(def: z.core.$ZodRecordDef, optionalKeys: boolean): boolean {
+        const missing = missingValue(def.valueType);
+        if (missing !== "unknown" || !optionalKeys) return acceptsMissing(missing);
+        let value = getTypeDef(def.valueType);
+        // A default can be a factory. Preserve its optional input for open
+        // records through compatible stages, without evaluating the default.
+        while (!value.checks?.length) {
+            if (value.type === "nullable" || value.type === "readonly") {
+                value = getTypeDef(value.innerType);
+            }
+            else if (value.type === "pipe") {
+                if (missingValue(value.in) === "defaulted") return true;
+                const previous = getTypeDef(value.in);
+                if (previous.type !== "pipe" || !isUnconstrainedPrimitive(value.out) ||
+                    getTypeDef(previous.out).type !== getTypeDef(value.out).type) break;
+                value = previous;
+            }
+            else break;
+        }
+        return false;
+    }
+
     function appendRecordType(recordType: z.ZodType) {
         const def = recordType._zod.def as z.core.$ZodRecordDef;
         const { keyType, valueType } = def;
@@ -644,7 +769,14 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         const emptyRecord = `${recordName}<string, never>`;
         // Record<never, V> would also allow objects with arbitrary properties.
         if (key.expression === "never") return append(emptyRecord);
-        const partial = key.hasLiterals && (!key.enumerated || isPartialRecord(def) || acceptsMissing(missingValue(valueType)));
+        const optionalKeys = !key.enumerated || isPartialRecord(def);
+        const optionalValues = key.hasLiterals && permitsMissingValue(def, optionalKeys);
+        const optionalLiterals = optionalKeys && (key.stringKeys === "literal" || key.numberKeys === "literal");
+        // An intersection can remove the number index but retain numeric strings.
+        // Let TypeScript extract the surviving indexes from the final key type.
+        const mixed = optionalLiterals && !optionalValues &&
+            (key.stringKeys === "index" || key.numberKeys === "index" || key.mayBeEmpty);
+        const partial = !mixed && (optionalValues || optionalLiterals);
         if (key.mayBeEmpty) {
             // Let TypeScript decide whether a more complex intersection reduces
             // to never, rather than expanding every possible key here.
@@ -665,7 +797,7 @@ export function getZodSchemaAsTypeScript(schema: Record<string, z.ZodType>): str
         // the ordinary projected key and the value type are each emitted once.
         const record = keyDef.type === "number" && keyDef.coerce && isUnconstrainedPrimitive(inputKey)
             ? (coercedNumberRecordAlias ??= availableAlias("TypeChatCoercedNumberRecord"))
-            : recordName;
+            : mixed ? (mixedRecordAlias ??= availableAlias(`${entries[0][0]}MixedRecord`)) : recordName;
         append(record + "<");
         appendKey(key.expression);
         append(", ");
