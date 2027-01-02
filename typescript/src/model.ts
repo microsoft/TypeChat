@@ -423,6 +423,7 @@ function createFetchLanguageModel(url: string, headers: object, defaultParams: o
 
 function completionResult(json: unknown, responsesApi: boolean, metadata: TypeChatResponseMetadata): Result<string> {
     let content: unknown;
+    let finishReason: unknown;
     if (responsesApi) {
         const output = record(json)?.output;
         const message = Array.isArray(output) ? record(output.find(o => record(o)?.type === "message")) : undefined;
@@ -432,6 +433,7 @@ function completionResult(json: unknown, responsesApi: boolean, metadata: TypeCh
         const choices = record(json)?.choices;
         const choice = record(Array.isArray(choices) ? choices[0] : undefined);
         content = record(choice?.message)?.content;
+        finishReason = choice?.finish_reason;
     }
     if (metadata.filtering?.blocked) {
         return error("REST API response was filtered or refused.",
@@ -450,6 +452,11 @@ function completionResult(json: unknown, responsesApi: boolean, metadata: TypeCh
             return error(`REST API response was not completed: ${reason}`,
                 partialText !== undefined ? { responseText: partialText } : undefined);
         }
+    }
+    else if (finishReason === "length") {
+        // A Chat Completions reply cut off by the token limit is reported the same way.
+        return error("REST API response was not completed: length",
+            typeof content === "string" ? { responseText: content } : undefined);
     }
     return typeof content === "string" ? success(content) : error(`REST API unexpected response format: ${JSON.stringify(json)}`);
 }

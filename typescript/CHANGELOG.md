@@ -36,6 +36,14 @@ and starts with changes since [0.2.0 on npm](https://www.npmjs.com/package/typec
   can now select Azure OpenAI instead of OpenAI. If your application requires
   OpenAI, check for a nonblank key before calling the factory.
   [#611](https://github.com/microsoft/TypeChat/pull/611)
+- **Breaking:** A Chat Completions reply cut off by the token limit
+  (`finish_reason: "length"`) used to succeed with the truncated text, and the
+  translator then spent a repair call on the partial JSON. Both HTTP and
+  configured-client models now return `REST API response was not completed: length`
+  without a repair request, as incomplete Responses output already does. Reported
+  usage stays in `metadata` and the partial text in `responseText`. If you relied
+  on the repair call, raise the model's output token limit or handle the error.
+  [#633](https://github.com/microsoft/TypeChat/pull/633)
 - `processRequests` skips whitespace-only input and recognizes `quit` and
   `exit` with surrounding spaces in interactive mode.
   [#615](https://github.com/microsoft/TypeChat/pull/615)
