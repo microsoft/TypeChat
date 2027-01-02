@@ -13,8 +13,13 @@ async def process_requests(interactive_prompt: str, input_file_name: str | None,
     """
     if input_file_name is not None:
         with open(input_file_name, "r", encoding="utf-8") as file:
-            for raw_line in file:
+            for line_number, raw_line in enumerate(file):
                 line = raw_line.rstrip("\n")
+                if line_number == 0:
+                    # Drop a byte order mark at the start of the file, so a first line such as "# ..." is
+                    # still read as a comment. Reading as utf-8 rather than utf-8-sig keeps a file cut off
+                    # inside the BOM (b"\xef" or b"\xef\xbb") an error instead of an empty run.
+                    line = line.removeprefix("\ufeff")
                 if not line.rstrip() or line == "#" or line.startswith("# "):
                     continue
                 print(interactive_prompt + line)
