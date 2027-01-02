@@ -86,10 +86,12 @@ posting the suggested reply.
 Scheduled [PR reviews and the maintainer inbox](./AUTOMATION.md#pr-review-inbox)
 were enabled on 2027-01-01 (UTC). The pilot can open a public `pr-review`
 issue and mention the maintainer when CI needs authorization or a checked
-recommendation is ready. These are not official PR reviews. Contributors do
-not need to open review issues themselves. Automatic
+recommendation is ready. The [first inbox deliveries](./AUTOMATION.md#status-and-implementation-history)
+were verified on 2027-01-02. These are not official PR reviews. Contributors
+do not need to open review issues themselves. Automatic
 [PR labeling](./AUTOMATION.md#pr-labels) was also enabled on 2027-01-01.
-It can add missing descriptive or compatibility labels, not set priorities.
+It is limited to missing descriptive or compatibility labels, not priorities.
+The first successful PR label write still needs live verification.
 The [fork CI gate](./AUTOMATION.md#fork-ci-gate) was enabled in assessment-only
 mode on 2027-01-02 (UTC). Maintainers still authorize workflow runs manually.
 The gate does not approve or merge PRs.

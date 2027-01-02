@@ -1,6 +1,6 @@
 # TypeChat owner cheat sheet
 
-**For @robgruen. Pilot snapshot: 2026-11-03 (UTC). Discussion support updated: 2026-12-28 (UTC). PR reviews updated: 2027-01-01 (UTC).**
+**For @robgruen. Pilot snapshot: 2026-11-03 (UTC). Discussion support updated: 2026-12-28 (UTC). PR reviews updated: 2027-01-02 (UTC).**
 
 [Issues](https://github.com/microsoft/TypeChat/issues) |
 [Discussions](https://github.com/microsoft/TypeChat/discussions) |
@@ -88,8 +88,8 @@ preview; prefer a fresh public proposal for development.
 
 | I want to... | My next action | What I get |
 | --- | --- | --- |
-| Check PRs that need my judgment | Check [my open `pr-review` issues](https://github.com/microsoft/TypeChat/issues?q=is%3Aissue%20is%3Aopen%20label%3Apr-review%20assignee%3Arobgruen). Scheduled reviews and [inbox mentions](./AUTOMATION.md#issue-lifecycle) are enabled. Verify assignment, mention and closing link on the first issue and check for duplicates on the next pass. | The [first scheduled run](https://github.com/microsoft/TypeChat/actions/runs/53150959837) verified reviews and credit accounting before the inbox was enabled. Manual runs preview metadata only. PR decisions remain yours. |
-| Label reviewed PRs | [PR labels](./AUTOMATION.md#pr-labels) are enabled. Check the first live additions against the checked report. | Only missing compatibility and descriptive labels are added. Remove `TYPECHAT_PR_REVIEW_LABELS_ENABLED` to pause labeling without stopping reviews or inbox issues. |
+| Check PRs that need my judgment | Check [my open `pr-review` issues](https://github.com/microsoft/TypeChat/issues?q=is%3Aissue%20is%3Aopen%20label%3Apr-review%20assignee%3Arobgruen). [#636](https://github.com/microsoft/TypeChat/issues/636) and [#637](https://github.com/microsoft/TypeChat/issues/637) confirmed assignment, one mention and closing links. Check for duplicates on the next pass. | Manual runs preview metadata only. PR decisions remain yours. |
+| Label reviewed PRs | [PR labels](./AUTOMATION.md#pr-labels) are enabled. The [first attempts](https://github.com/microsoft/TypeChat/actions/runs/53235394305) were denied after the issues were created. Inspect the retained intents; do not rerun. Verify the first successful additions on a fresh review. | Only checked reviews with a reserved label write get PR write access. Remove `TYPECHAT_PR_REVIEW_LABELS_ENABLED` to pause labeling without stopping reviews or inbox issues. |
 | Handle fork CI requests | [Assessment only](./AUTOMATION.md#fork-ci-gate) since 2027-01-02 (UTC). Check [CI gate runs](https://github.com/microsoft/TypeChat/actions/workflows/ci-approval.yml) after the ten-minute wait. Each push restarts it. A fork can be behind if its test merge is current and both workflows are guarded. | Verify the authorization job was skipped. Compare the verdict with your decision and the test merge with both CI checkouts. A stale merge needs a fresh PR event, not a rerun. CI approvals remain manual; automatic authorization needs separate approval. |
 | See who needs to act on a changed issue | Open **Actions > TypeChat issue triage** and select the latest run for the issue. [Issue triage](./AUTOMATION.md#event-driven-issue-triage) is enabled. | A checked advisory summary, not a public reply. No backfill. |
 | See whether a Q&A or General user needs help | [Enabled on 2026-12-28](./AUTOMATION.md#event-driven-discussion-support). Open **Actions > TypeChat discussion support** and check the latest run. | A support assessment and, when needed, a suggested reply with source links. Review before responding. No automatic answers or backlog sweep. |
