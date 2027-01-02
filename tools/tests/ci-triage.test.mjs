@@ -144,7 +144,10 @@ function fixture(t, { behind = false } = {}) {
     };
     function retain(name) {
         const id = artifacts.length + 10;
-        artifacts.push({ id, name, workflow_run: { id: context.runId, repository_id: REPOSITORY.id, head_sha: main },
+        artifacts.push({ id, name, workflow_run: {
+            id: context.runId, repository_id: REPOSITORY.id,
+            head_repository_id: pr.head.repo.id, head_branch: pr.head.ref, head_sha: pr.head.sha,
+        },
             expired: false, expires_at: new Date(Date.now() + 7 * 86400000).toISOString() });
         return String(id);
     }
@@ -154,10 +157,10 @@ function fixture(t, { behind = false } = {}) {
         assert.equal(plan.manual, undefined);
         Object.assign(env, { TYPECHAT_SNAPSHOT: plan.snapshot, TYPECHAT_CI_SLOT: plan.slot,
             TYPECHAT_CI_BUDGET_ID: retain(plan.slot), TYPECHAT_CI_INTENT_ID: retain(plan.intent) });
-        await prepareAssessment(github, context, env);
     }
     async function assess(change = {}) {
         await reserve();
+        await prepareAssessment(github, context, env);
         const input = readJson(path.join(temp, ".typechat-ci"), "context.json", 131072);
         const report = { number: pr.number, head, patchHash: input.patchHash, files: input.files.map(f => f.filename),
             decision: "routine", reason: "ordinary", ...change };
@@ -181,6 +184,22 @@ test("only a checked routine verdict can authorize both exact pending runs, each
     assert.deepEqual(await authorize(), [500, 501]);
     assert.deepEqual(calls, ["read head", 500, "read head", 501]);
     assert.match((await prepare()).manual, /already reserved/);
+});
+
+test("both CI reservations must belong to this run and the exact fork revision before assessment", async t => {
+    for (const key of ["TYPECHAT_CI_BUDGET_ID", "TYPECHAT_CI_INTENT_ID"]) {
+        for (const mismatch of [
+            { head_sha: main }, { head_repository_id: REPOSITORY.id }, { head_branch: "other" },
+            { head_branch: undefined }, { repository_id: 321 }, { id: 101 },
+        ]) {
+            const f = fixture(t);
+            await f.reserve();
+            const artifact = f.artifacts.find(row => row.id === Number(f.env[key]));
+            Object.assign(artifact.workflow_run, mismatch);
+            await assert.rejects(prepareAssessment(f.github, f.context, f.env), /Unverified or duplicate CI reservation/);
+            assert.ok(!fs.existsSync(path.join(f.env.GITHUB_WORKSPACE, ".typechat-ci", "context.json")));
+        }
+    }
 });
 
 test("a diverged fork is assessed and scanned against the current test merge, not its submitted tree", async t => {
@@ -431,6 +450,9 @@ test("a changed run, a stale reservation or changed main prevents approval", asy
         f => { f.runs[1].id++; },
         f => { f.artifacts[1].expired = true; },
         f => { f.artifacts[0].workflow_run.id++; },
+        f => { f.artifacts[1].workflow_run.head_sha = main; },
+        f => { f.artifacts[0].workflow_run.head_repository_id++; },
+        f => { f.artifacts[0].workflow_run.head_branch = "other"; },
         f => { f.github.rest.repos.getBranch = async () => data({ commit: { sha: head } }); },
         f => { f.github.rest.actions.getWorkflowRun = async () => data({ ...f.runs[0], conclusion: "success" }); },
         f => { f.github.rest.actions.listJobsForWorkflowRunAttempt = async () => data({ total_count: 1, jobs: [{ id: 1 }] }); },

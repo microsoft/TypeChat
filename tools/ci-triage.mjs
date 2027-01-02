@@ -241,13 +241,17 @@ export async function prepareCI(github, context, env) {
 
 async function recheck(github, context, env) {
     const target = request(context, env);
+    const head = context.payload.pull_request.head;
     requireValue(/^typechat-pr-budget-\d{4}-\d\d-\d\d-ci-[1-8]$/.test(env.TYPECHAT_CI_SLOT), "Invalid CI reservation.");
     for (const [name, id] of [[intentNameForCI(target), Number(env.TYPECHAT_CI_INTENT_ID)],
         [env.TYPECHAT_CI_SLOT, Number(env.TYPECHAT_CI_BUDGET_ID)]]) {
         requireValue(Number.isSafeInteger(id) && id > 0, "Missing CI intent or credit hold.");
         const { data } = await github.rest.actions.getArtifact({ ...api, artifact_id: id });
-        requireValue(data.id === id && data.name === name && data.expired === false && data.workflow_run?.id === context.runId &&
-            data.workflow_run.repository_id === REPOSITORY.id && data.workflow_run.head_sha === context.sha &&
+        // pull_request_target artifacts identify the fork head, not the trusted main SHA in the snapshot.
+        const run = data.workflow_run;
+        requireValue(data.id === id && data.name === name && data.expired === false && run?.id === context.runId &&
+            run.repository_id === REPOSITORY.id && run.head_repository_id === head.repo.id &&
+            run.head_branch === head.ref && run.head_sha === target.head &&
             Date.parse(data.expires_at) > Date.now() + 86400000 && !await priorIntent(github, name, id),
         "Unverified or duplicate CI reservation. No automatic retry.");
     }

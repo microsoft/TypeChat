@@ -84,9 +84,11 @@ and merge. Its activation flag is unset; broader autonomy is not enabled.
 | 2026-12-28 | [Discussion support](#event-driven-discussion-support) | Merged via [#585](https://github.com/microsoft/TypeChat/pull/585); [post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/51713860146) passed. Read-only Q&A and General assessments enabled with owner authorization. First live assessment pending. |
 | 2026-12-28 | [Discussion owner mentions](#optional-discussion-owner-mentions) | Merged via [#614](https://github.com/microsoft/TypeChat/pull/614). [Post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/52396609719) passed. Both gates verified on after separate owner approval; live delivery not yet verified. |
 | 2027-01-01 | [Scheduled PR reviews](#pr-review-inbox) | Merged via [#632](https://github.com/microsoft/TypeChat/pull/632). After the [metadata preview](https://github.com/microsoft/TypeChat/actions/runs/53116555241), the owner authorized reviews at 09:09 UTC. The [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837) verified reservations, reviews, scans and usage for two PRs. Publication was skipped. |
-| 2027-01-01 | [PR review inbox](#issue-lifecycle) | Enabled at 17:52 UTC with separate owner authorization. Verified the `pr-review` label and owner assignment eligibility. First live issue, mention, closing link and duplicate suppression pending verification. |
+| 2027-01-01 | [PR review inbox](#issue-lifecycle) | Enabled at 17:52 UTC with separate owner authorization. Verified the `pr-review` label and owner assignment eligibility. |
 | 2027-01-01 | [PR labels](#pr-labels) | Enabled at 18:13 UTC with separate owner authorization after the [first scheduled pass](https://github.com/microsoft/TypeChat/actions/runs/53150959837). Verified the switch and all ten allowed labels. First live write pending verification. |
 | 2027-01-01 | [Fork CI gate](#fork-ci-gate) | Merged via [#634](https://github.com/microsoft/TypeChat/pull/634). [Post-merge checks](https://github.com/microsoft/TypeChat/actions/runs/53201913428) passed. After policy confirmation and owner authorization, assessment alone was enabled on 2027-01-02 at 00:32 UTC. First live assessment pending; automatic CI approval remains off. |
+| 2027-01-02 | [First inbox deliveries](#issue-lifecycle) | The [evening pass](https://github.com/microsoft/TypeChat/actions/runs/53235394305) created [#636](https://github.com/microsoft/TypeChat/issues/636) and [#637](https://github.com/microsoft/TypeChat/issues/637), each assigned to the owner with one mention and a closing link. GitHub denied both PR label writes (403). Duplicate suppression and successful labeling still need live verification. |
+| 2027-01-02 | [Fork CI test merges](#fork-ci-gate) | [#635](https://github.com/microsoft/TypeChat/pull/635) added guarded checkouts. Before that merge, the [#594](https://github.com/microsoft/TypeChat/actions/runs/53241184124) and [#622](https://github.com/microsoft/TypeChat/actions/runs/53242019483) runs stopped at reservation verification, before assessment or authorization. Wait for a new eligible revision, not a retry. |
 | Not yet | Selective automatic adoption | Future work, after public criteria and maintainer approval. |
 
 These are implementation dates, not activation dates. Update this history,
@@ -621,6 +623,15 @@ reviewed PR, not the `pr-review` issue. It rechecks the head and available
 labels, adds only missing names and verifies GitHub's response. It never
 creates, removes or replaces labels. CI-only tasks do not label PRs.
 
+The [publication workflow](./.github/workflows/pr-inbox.yml) verifies the
+checked review and reserves the requested writes with read-only repository
+permissions. The caller sets a permission ceiling, not a shared runner token.
+Adding existing labels to a PR requires `pull-requests: write` even though
+the API is under `issues`. Only a checked review with labeling enabled and
+a label reservation gets that permission. Issue-only tasks, including CI
+reminders, get `issues: write` and PR read access. A label-only job has
+issue read access. Only a combined publication gets both write permissions.
+
 - `breaking-change` flags a compatibility risk, including changes to defaults,
   validation or repair. `migration-required` means existing callers need to
   change code or configuration. The reviewer also checks the affected
@@ -676,6 +687,12 @@ parents: the current `main` tip and the submitted head, in that order.
 The gate checks both the submitted changes and the test merge against the
 limits below. The assessor and independent scan see the same effective
 patch from `main` to that merge. Neither the gate nor CI updates the fork.
+
+For `pull_request_target`, GitHub records the fork's repository ID, branch
+and submitted SHA on the credit hold and assessment intent. Both artifacts
+must match that fork revision and the same TypeChat run. The trusted
+`main` SHA is verified separately against the default branch, test merge
+and reserved snapshot.
 
 Only the pinned Node.js and Python workflows may be pending, both
 first-attempt `pull_request` runs for that fork, branch and SHA. Runs older

@@ -926,7 +926,7 @@ test("PR reviews pin GPT-6.2 Sol with maximum review effort and retain the separ
     assert.match(scan.env.COPILOT_GITHUB_TOKEN, /steps\.stage\.outcome == 'success'/);
 });
 
-test("the scheduler limits inference, isolates scans by PR and gives only the gated inbox issue-write access", () => {
+test("the scheduler limits inference, isolates scans by PR and delegates publication only on opted-in schedules", () => {
     assert.deepEqual(controller.on.schedule, [{ cron: "17 6,18 * * *", timezone: "America/Los_Angeles" }]);
     const { queue, review, inbox } = controller.jobs;
     const { admit, agent, detection, report } = worker.jobs;
@@ -955,13 +955,16 @@ test("the scheduler limits inference, isolates scans by PR and gives only the ga
     assert.equal(admit.concurrency["cancel-in-progress"], false);
     assert.equal(admit.steps.at(-1).with.overwrite, false);
     assert.deepEqual(controller.permissions, {});
-    assert.deepEqual(inbox.permissions, { contents: "read", actions: "read", "pull-requests": "read", issues: "write" });
+    assert.equal(inbox.uses, "./.github/workflows/pr-inbox.yml");
+    assert.equal(inbox.steps, undefined);
+    assert.deepEqual(inbox.permissions, { contents: "read", actions: "read", "pull-requests": "write", issues: "write" });
+    for (const field of ["number", "head", "kind", "snapshot"]) assert.equal(inbox.with[field], "${{ matrix." + field + " }}");
     for (const job of [queue, review, ...Object.values(worker.jobs)]) {
         for (const [scope, permission] of Object.entries(job.permissions ?? {})) {
             if (permission === "write") assert.equal(scope, "copilot-requests");
         }
     }
-    for (const job of [queue, inbox, agent, report]) {
+    for (const job of [queue, agent, report]) {
         const checkout = job.steps.find(step => step.uses?.startsWith("actions/checkout@"));
         assert.equal(checkout.with.ref, "${{ github.sha }}");
         assert.equal(checkout.with["persist-credentials"], false);
@@ -982,4 +985,55 @@ test("the scheduler limits inference, isolates scans by PR and gives only the ga
     assert.deepEqual(names, report.steps.filter(step => step.uses?.startsWith("actions/download-artifact@")).map(step => step.with.name));
     assert.match(report.if, /detection_success == 'true'/);
     assert.ok(report.steps.at(-1).name.includes("Keep checked decision for PR ${{ inputs.number }}"));
+});
+
+test("only a checked, reserved review gets a PR-write runner; issue-only and CI tasks stay PR-read", () => {
+    const publisher = workflow("pr-inbox");
+    const { prepare, issue, labels, combined } = publisher.jobs;
+    assert.deepEqual(Object.keys(publisher.on), ["workflow_call"]);
+    assert.deepEqual(publisher.permissions, {});
+    const read = { contents: "read", actions: "read", "pull-requests": "read", issues: "read" };
+    assert.deepEqual(prepare.permissions, read);
+    assert.deepEqual(issue.permissions, { ...read, issues: "write" });
+    assert.deepEqual(labels.permissions, { ...read, "pull-requests": "write" });
+    assert.deepEqual(combined.permissions, { ...read, issues: "write", "pull-requests": "write" });
+    assert.deepEqual(prepare.outputs, {
+        decision: "${{ steps.checked.outputs.id }}",
+        issue: "${{ steps.issue_intent.outputs.artifact-id }}",
+        labels: "${{ steps.label_intent.outputs.artifact-id }}",
+    });
+    const writers = Object.entries(publisher.jobs).filter(([name]) => name !== "prepare");
+    for (const [, job] of writers) {
+        assert.equal(job.needs, "prepare");
+        assert.deepEqual(job.steps, issue.steps);
+    }
+    for (const job of Object.values(publisher.jobs)) {
+        const checkout = job.steps[0];
+        assert.equal(checkout.with.ref, "${{ github.sha }}");
+        assert.equal(checkout.with["persist-credentials"], false);
+    }
+    const downloads = issue.steps.filter(step => step.uses?.startsWith("actions/download-artifact@"));
+    assert.deepEqual(downloads.map(step => step.with["artifact-ids"]), [
+        "${{ needs.prepare.outputs.decision }}", "${{ needs.prepare.outputs.issue || needs.prepare.outputs.labels }}",
+    ]);
+    const enabled = { TYPECHAT_PR_REVIEW_ENABLED: "true", TYPECHAT_PR_REVIEW_ISSUES_ENABLED: "true",
+        TYPECHAT_PR_REVIEW_LABELS_ENABLED: "true" };
+    const ready = { decision: "20", issue: "21", labels: "22" };
+    const run = ({ kind = "review", vars = {}, outputs = {}, result = "success", attempt = 1, event = "schedule" } = {}) => {
+        const github = { event_name: event, run_attempt: attempt };
+        const needs = { prepare: { result, outputs: { ...ready, ...outputs } } };
+        return writers.filter(([, job]) => new Function("github", "vars", "inputs", "needs", `return (${job.if});`)(
+            github, { ...enabled, ...vars }, { kind }, needs)).map(([name]) => name);
+    };
+    assert.deepEqual(run(), ["combined"]);
+    assert.deepEqual(run({ vars: { TYPECHAT_PR_REVIEW_ISSUES_ENABLED: "" }, outputs: { issue: "" } }), ["labels"]);
+    assert.deepEqual(run({ vars: { TYPECHAT_PR_REVIEW_LABELS_ENABLED: "" }, outputs: { labels: "" } }), ["issue"]);
+    assert.deepEqual(run({ outputs: { labels: "" } }), ["issue"], "no missing labels or an earlier label reservation");
+    assert.deepEqual(run({ kind: "ci", outputs: { decision: "", labels: "" } }), ["issue"]);
+    for (const blocked of [
+        { kind: "ci" }, { outputs: { decision: "" } }, { outputs: { issue: "", labels: "" } },
+        { result: "failure" }, { result: "skipped" }, { attempt: 2 }, { event: "workflow_dispatch" },
+        { vars: { TYPECHAT_PR_REVIEW_ENABLED: "" } }, { vars: { TYPECHAT_PR_REVIEW_LABELS_ENABLED: "" } },
+        { vars: { TYPECHAT_PR_REVIEW_ISSUES_ENABLED: "" } },
+    ]) assert.deepEqual(run(blocked), []);
 });
