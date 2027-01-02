@@ -13,9 +13,9 @@ async def process_requests(interactive_prompt: str, input_file_name: str | None,
     """
     if input_file_name is not None:
         with open(input_file_name, "r", encoding="utf-8") as file:
-            lines = filter(str.rstrip, file)
-            for line in lines:
-                if line.startswith("# "):
+            for raw_line in file:
+                line = raw_line.rstrip("\n")
+                if not line.rstrip() or line == "#" or line.startswith("# "):
                     continue
                 print(interactive_prompt + line)
                 await process_request(line)
@@ -33,5 +33,5 @@ async def process_requests(interactive_prompt: str, input_file_name: str | None,
                 break
             if line.lower().strip() in ("quit", "exit"):
                 break
-            else:
+            elif line.strip():
                 await process_request(line)

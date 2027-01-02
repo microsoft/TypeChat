@@ -625,6 +625,61 @@ describe("getZodSchemaAsTypeScript", () => {
             assertSchemasCompile([source], true);
         });
 
+        it("reuses named finite XOR records in recursive intersections", () => {
+            const T = z.partialRecord(z.xor([z.literal("a"), z.literal("b")]), z.object({
+                get child(): z.ZodType { return T.and(z.object({})); }
+            }));
+            const U = z.partialRecord(z.xor([z.enum(["a", "b"]), z.literal("b")]), z.object({
+                get child(): z.ZodType { return U.and(z.object({ b: z.number().optional() })); }
+            }));
+            for (const schema of [T, U]) {
+                assert.ok(schema.safeParse({ a: { child: {} } }).success);
+            }
+            const source = getZodSchemaAsTypeScript({ T, U }) + `
+                const first: T = { a: { child: {} } };
+                const second: U = { a: { child: {} } };
+                ${U.safeParse({ a: { child: { b: 3 } } }).success ? "" : "// @ts-expect-error Rejected before Zod 4.5"}
+                const supplied: U = { a: { child: { b: 3 } } };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
+        it("compares XOR stripping, defaults and ignored keys with Zod", () => {
+            const key = z.xor([z.string(), z.literal("b")]);
+            const R = z.record(key, z.number());
+            const ordinary = z.object({ a: z.number() });
+            const strict = z.strictObject({ a: z.number() });
+            const cases = {
+                R, Left: R.and(ordinary), Right: ordinary.and(R),
+                StrictLeft: R.and(strict), StrictRight: strict.and(R),
+                D: z.record(key, z.number().default(0)),
+                V: z.partialRecord(z.xor([z.literal("valueOf"), z.literal("a")]), z.number()),
+                Empty: z.record(z.xor([z.string(), z.string()]), z.number()),
+            };
+            const assignments = Object.entries(cases).flatMap(([name, schema]) =>
+                [{ a: 1 }, { a: 1, b: 2 }, { a: 1, b: "stripped" }, { b: 1 }, 1, "text", true].map((input, i) => {
+                    const expected = schema.safeParse(input).success ? "" : "// @ts-expect-error rejected by Zod\n";
+                    return `${expected}const ${name}${i}: ${name} = ${JSON.stringify(input)};`;
+                })
+            );
+            assert.deepEqual(cases.D.parse({ a: undefined }), { a: 0 });
+            assert.ok(!cases.R.safeParse({ a: undefined }).success);
+            assert.ok(!cases.V.safeParse({ other: 1 }).success);
+            assert.ok(cases.Empty.safeParse({ ["__proto__"]: 1 }).success);
+            const source = getZodSchemaAsTypeScript(cases) + assignments.join("\n") + `
+                const other = { other: 1 };
+                // @ts-expect-error No recognized own key.
+                const bad: V = other;
+                const ignored: Empty = { ["__proto__"]: 1 };
+                const defaulted: D = { a: undefined };
+                // @ts-expect-error An index with no default still requires a number.
+                const required: R = { a: undefined };
+            `;
+            generatedSchemas.push(source);
+            assertSchemasCompile([source], true);
+        });
+
         it("compares sibling values, ignored keys and primitive properties with Zod", () => {
             const n = z.number();
             const record = z.record(z.xor([z.string(), z.literal("b")]), n);
@@ -737,6 +792,41 @@ describe("getZodSchemaAsTypeScript", () => {
                 // @ts-expect-error A plain numeric key rejects the empty name.
                 const plain: Plain = { "": 7 };
                 // @ts-expect-error Numeric coercion with a positive check rejects zero.
+                const positive: Positive = { "": 7 };
+            `);
+        });
+
+        it("preserves empty numeric input keys through readonly and default wrappers", () => {
+            const key = z.coerce.number();
+            const ReadonlyKey = z.record(key.readonly(), z.number());
+            const DefaultKey = z.record(key.default(() => { throw new Error("unexpected default"); }), z.number());
+            const Nested = z.record(key.default(0).readonly(), z.number());
+            const Plain = z.record(z.number().readonly(), z.number());
+            const Positive = z.record(key.positive().default(1), z.number());
+            for (const schema of [ReadonlyKey, DefaultKey, Nested]) {
+                for (const name of ["", "2", "01", "1e2"]) {
+                    assert.deepEqual(schema.parse({ [name]: 7 }), { [Number(name)]: 7 });
+                }
+                assert.ok(schema.safeParse({}).success);
+                assert.ok(!schema.safeParse({ nope: 7 }).success);
+                assert.ok(!schema.safeParse({ "": "seven" }).success);
+            }
+            assert.ok(!Plain.safeParse({ "": 7 }).success);
+            assert.ok(!Positive.safeParse({ "": 7 }).success);
+            generatedSchemas.push(getZodSchemaAsTypeScript({ ReadonlyKey, DefaultKey, Nested, Plain, Positive }) + `
+                const readonlyKeys: ReadonlyKey = { "": 7, "2": 7, "01": 7, "1e2": 7 };
+                const defaultKeys: DefaultKey = readonlyKeys;
+                const nested: Nested = { "": 7 };
+                const none: ReadonlyKey & DefaultKey = {};
+                const numeric: number = defaultKeys[2];
+                const empty: DefaultKey = { "": 7 };
+                // @ts-expect-error Reject nonnumeric names.
+                const invalid: ReadonlyKey | DefaultKey = { nope: 7 };
+                // @ts-expect-error The empty key still requires a number.
+                const wrong: ReadonlyKey | DefaultKey = { "": "seven" };
+                // @ts-expect-error Plain numbers do not coerce empty strings.
+                const plain: Plain = { "": 7 };
+                // @ts-expect-error Zero is not positive.
                 const positive: Positive = { "": 7 };
             `);
         });
@@ -1023,6 +1113,13 @@ describe("getZodSchemaAsTypeScript", () => {
             `);
         });
 
+        it("emits the keys of a z.partialRecord() with enum keys", () => {
+            // Zod 4.4 clears `_zod.values` on the key schema of a partial record.
+            const T = z.partialRecord(z.enum(["A", "B"]), z.number());
+            assert.match(schemaOf("T", T), /type T = globalThis\.Partial<Record<"A" \| "B", number>>;/);
+            assert.match(schemaOf("Key", T.keyType), /type Key = "A" \| "B";/);
+        });
+
     });
 
     // -----------------------------------------------------------------------
@@ -1070,6 +1167,23 @@ describe("getZodSchemaAsTypeScript", () => {
         it("emits a union of string literals", () => {
             const out = schemaOf("T", z.enum(["foo", "bar", "baz"]));
             assert.match(out, /type T = "foo" \| "bar" \| "baz";/);
+        });
+
+        it("emits only the values of a native enum with numeric members", () => {
+            enum Status { Active, Inactive, Unknown = "unknown" }
+            const T = z.enum(Status);
+            const out = schemaOf("T", T);
+            assert.match(out, /type T = 0 \| 1 \| "unknown";/);
+            assert.ok(T.safeParse(Status.Active).success);
+            assert.ok(!T.safeParse("Active").success);
+        });
+
+        it("emits never for an enum that accepts no value", () => {
+            // Zod reads these entries as the reverse mappings of a numeric enum.
+            const T = z.enum({ 0: 0, 1: 1 } as const);
+            assert.ok(!T.safeParse(0).success);
+            assert.ok(!T.safeParse("0").success);
+            assert.match(schemaOf("T", T), /type T = never;/);
         });
 
     });
@@ -1245,6 +1359,76 @@ describe("getZodSchemaAsTypeScript", () => {
             const User = z.object({ status: Status });
             const out = schemasOf({ Status, User });
             assert.match(out, /status: Status;/);
+        });
+
+        it("distinguishes built-in types from later schema declarations with the same names", () => {
+            const Status = z.enum(["in progress", "done"]);
+            const Count = z.number();
+            const Label = z.string();
+            const Row = z.object({
+                counts: z.partialRecord(Status, Count),
+                lookup: z.record(z.string(), Status),
+                info: z.object({ label: Label }).readonly(),
+                at: z.date(),
+            });
+            const validator = createZodJsonValidator({ Row, Record: Status, Readonly: Count, Date: Label }, "Row");
+            const input = { counts: { done: 1 }, lookup: { task: "done" }, info: { label: "today" }, at: new Date(0) };
+            assert.ok(validator.validate(input).success);
+            assert.ok(!validator.validate({ ...input, at: "today" }).success);
+            const out = validator.getSchemaText();
+            assert.match(out, /counts: globalThis\.Partial<globalThis\.Record<Record, Readonly>>;/);
+            assert.match(out, /lookup: globalThis\.Record<string, Record>;/);
+            assert.match(out, /label: Date;/);
+            generatedSchemas.push(`${out}
+                const row: Row = { counts: { done: 1 }, lookup: { task: "done" }, info: { label: "today" }, at: new Date(0) };
+                // @ts-expect-error The partial record still restricts keys.
+                const other: Row["counts"] = { other: 1 };
+                // @ts-expect-error The built-in Readonly still prevents writes.
+                row.info.label = "tomorrow";
+                // @ts-expect-error The date field is not the user-defined string alias.
+                row.at = "today";
+            `);
+        });
+
+        it("qualifies Record for directly and conditionally empty key sets", () => {
+            const Empty = z.record(z.never(), z.number());
+            const Disjoint = z.record(z.intersection(z.enum(["a", "b"]), z.enum(["c", "d"])), z.number());
+            const out = getZodSchemaAsTypeScript({ Record: z.string(), Empty, Disjoint });
+            generatedSchemas.push(`${out}
+                const empty: Empty & Disjoint = {};
+                // @ts-expect-error Neither record accepts a property.
+                const invalid: Empty | Disjoint = { a: 1 };
+            `);
+        });
+
+        it("preserves Unicode type names, contextual identifiers and quoted property names", () => {
+            const Part = z.object({ "part-number": z.number() });
+            const name = "$\u0394\u0301_2";
+            const out = schemasOf({ [name]: Part, type: z.array(Part) });
+            assert.ok(out.includes(`type type = ${name}[];`));
+            assert.match(out, /"part-number": number;/);
+        });
+
+        it("allows await as a property but not as a type name in a module", () => {
+            // Unlike a script, each generated schema is compiled as a module with `export {}`.
+            for (const inner of [z.object({ value: z.string() }), z.string()]) {
+                const Wrapper = z.object({ await: inner });
+                assert.match(schemasOf({ Await: inner, Wrapper }), /await: Await;/);
+                assert.throws(
+                    () => getZodSchemaAsTypeScript({ await: inner, Wrapper }),
+                    /Invalid TypeScript type name "await"/
+                );
+            }
+        });
+
+        it("reports invalid top-level names only when rendering schema text", () => {
+            const Item = z.object({ "part-number": z.number() });
+            for (const name of ["", "Bad-Name", "2nd", "a\nb", "class", "string", "keyof"]) {
+                assert.throws(() => getZodSchemaAsTypeScript({ Item, [name]: z.string() }), /Invalid TypeScript type name/);
+            }
+            const validator = createZodJsonValidator({ "Bad-Name": Item }, "Bad-Name");
+            assert.throws(() => validator.getSchemaText(), /Invalid TypeScript type name "Bad-Name"/);
+            assert.ok(validator.validate({ "part-number": 1 }).success);
         });
 
     });

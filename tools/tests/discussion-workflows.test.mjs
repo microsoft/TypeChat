@@ -20,6 +20,7 @@ const source = markdown("discussion-draft.md");
 const shared = markdown("shared/read-only-analysis.md");
 const compiled = parse(fs.readFileSync(new URL("discussion-draft.lock.yml", directory), "utf8"));
 const publisher = parse(fs.readFileSync(new URL("publish-discussion-draft.yml", directory), "utf8"));
+const notifier = parse(fs.readFileSync(new URL("discussion-notify.yml", directory), "utf8"));
 const checks = parse(fs.readFileSync(new URL("agent-workflow-check.yml", directory), "utf8"));
 const agent = compiled.jobs.agent;
 const agentCommand = agent.steps.find(step => step.name === "Execute GitHub Copilot CLI");
@@ -478,7 +479,7 @@ test("only owner commands share the per-thread drafting and publishing queue", (
 });
 
 test("trusted scripts, actions, checkouts, and artifact uploads retain their safety settings", () => {
-    for (const workflow of [compiled, publisher]) {
+    for (const workflow of [compiled, publisher, notifier]) {
         for (const job of Object.values(workflow.jobs)) {
             for (const step of job.steps ?? []) {
                 if (step.uses) assert.match(step.uses, /^[\w.-]+\/[\w./-]+@[a-f0-9]{40}$/);
@@ -494,7 +495,8 @@ test("trusted scripts, actions, checkouts, and artifact uploads retain their saf
                         assert.equal(step.with["persist-credentials"], false);
                     }
                 }
-                if (step.uses?.startsWith("actions/github-script@") && step.with?.script?.includes("discussion-draft.mjs")) {
+                if (step.uses?.startsWith("actions/github-script@") &&
+                    (workflow === notifier || step.with?.script?.includes("discussion-draft.mjs"))) {
                     assert.equal(step.with.retries, 0);
                     assert.equal(step.with["github-token"], "${{ github.token }}");
                     assert.ok(!step.with.script.includes("${{"), "Do not interpolate event data into executable JavaScript");
@@ -534,6 +536,13 @@ test("the candidate-file validator enforces the exact 64-KiB bound and safe JSON
 });
 
 const triage = parse(fs.readFileSync(new URL("issue-triage.lock.yml", directory), "utf8"));
+const support = parse(fs.readFileSync(new URL("discussion-triage.lock.yml", directory), "utf8"));
+
+function evaluateGuard(condition, github, vars) {
+    return new Function("github", "vars", "format", "startsWith", `return (${condition});`)(github, vars,
+        (text, ...args) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[index])),
+        (text, prefix) => text.startsWith(prefix));
+}
 
 test("opted-in issue triage follows community conversations without interrupting owner commands or PRs", () => {
     assert.deepEqual(triage.on, {
@@ -549,10 +558,7 @@ test("opted-in issue triage follows community conversations without interrupting
     comment.event_name = "issue_comment";
     comment.event.comment = { user: comment.event.sender, body: "Here is the missing information." };
     const evaluate = (condition, github, enabled = "true") =>
-        new Function("github", "vars", "format", "startsWith", `return (${condition});`)(github,
-            { TYPECHAT_ISSUE_TRIAGE_ENABLED: enabled },
-            (text, ...args) => text.replace(/\{(\d+)\}/g, (_, index) => String(args[index])),
-            (text, prefix) => text.startsWith(prefix));
+        evaluateGuard(condition, github, { TYPECHAT_ISSUE_TRIAGE_ENABLED: enabled });
     const group = event => evaluate(triage.concurrency.group.trim().slice(3, -2), event);
     assert.equal(triage.concurrency["cancel-in-progress"], true);
     assert.equal(group(issue), group(comment));
@@ -583,13 +589,60 @@ test("opted-in issue triage follows community conversations without interrupting
             assert.equal(evaluate(job.if, other), false);
             assert.notEqual(group(other), group(issue));
         }
+        const inbox = structuredClone(comment);
+        inbox.event.issue.body = "<!-- typechat-pr-review:v1:75:revision:review -->";
+        inbox.event.issue.user = { type: "Bot", id: 41898282 };
+        assert.equal(evaluate(job.if, inbox), false, "Human notes on a review task must not trigger issue triage");
+        inbox.event.issue.user = { type: "User", id: 42 };
+        assert.equal(evaluate(job.if, inbox), true, "Pasting a marker cannot hide an ordinary issue");
     }
 });
 
-test("automatic triage has bounded inference, no repository writes, and requires a successful scan", () => {
-    const { activation, agent, detection, report } = triage.jobs;
-    assert.deepEqual(triage.permissions, {});
-    for (const [name, job] of Object.entries(triage.jobs)) {
+test("discussion support is independently gated, follows replies even after an answer and excludes other categories", () => {
+    assert.deepEqual(support.on, {
+        discussion: { types: ["created", "edited", "category_changed", "answered", "unanswered"] },
+        discussion_comment: { types: ["created", "edited", "deleted"] },
+    });
+    const enabled = { TYPECHAT_DISCUSSION_TRIAGE_ENABLED: "true" };
+    const topic = {
+        repository: "microsoft/TypeChat", repository_id: "655948482", ref: "refs/heads/main", run_id: 123,
+        event_name: "discussion", event: { sender: { type: "User" }, repository: { default_branch: "main" },
+            discussion: { number: 63, category: { slug: "q-a" }, state: "open", locked: false, answer_html_url: "marked" } },
+    };
+    const reply = structuredClone(topic);
+    reply.event_name = "discussion_comment";
+    reply.event.comment = { user: { id: 5, type: "User" }, parent_id: 123, body: "I still need help." };
+    const group = event => evaluateGuard(support.concurrency.group.trim().slice(3, -2), event, enabled);
+    assert.equal(support.concurrency["cancel-in-progress"], true);
+    assert.equal(group(topic), group(reply));
+    for (const job of [support.jobs.activation, support.jobs.prepare]) {
+        const eligible = event => evaluateGuard(job.if, event, enabled);
+        assert.equal(evaluateGuard(job.if, topic, { TYPECHAT_ISSUE_TRIAGE_ENABLED: "true" }), false);
+        assert.equal(eligible(topic), true);
+        assert.equal(eligible(reply), true);
+        const general = structuredClone(topic);
+        general.event.discussion.category.slug = "general";
+        assert.equal(eligible(general), true);
+        for (const change of [
+            item => { item.ref = "refs/heads/feature"; },
+            item => { item.event.discussion.category.slug = "ideas"; },
+            item => { item.event.discussion.locked = true; },
+            item => { item.event.discussion.state = "closed"; },
+            item => { item.event.sender.type = "Bot"; },
+            item => { item.event.comment.user.type = "Bot"; },
+            item => { item.event.comment.user.id = 25374553; item.event.comment.body = "/typechat reply"; },
+        ]) {
+            const ignored = structuredClone(reply);
+            change(ignored);
+            assert.equal(eligible(ignored), false);
+        }
+    }
+});
+
+function verifyTriageControls(workflow) {
+    const { activation, agent, detection, report } = workflow.jobs;
+    assert.deepEqual(workflow.permissions, {});
+    for (const [name, job] of Object.entries(workflow.jobs)) {
         for (const [scope, permission] of Object.entries(job.permissions ?? {})) {
             if (permission === "write") {
                 assert.ok(["agent", "detection"].includes(name));
@@ -612,6 +665,60 @@ test("automatic triage has bounded inference, no repository writes, and requires
         delete missing.detection.outputs[key];
         assert.equal(allowed(missing), false);
     }
+}
+
+test("automatic triage has bounded inference, no repository writes, and requires a successful scan", () => {
+    for (const workflow of [triage, support]) verifyTriageControls(workflow);
+    const { agent, detection, report } = support.jobs;
+    const load = agent.steps.findIndex(step => step.env?.TYPECHAT_SNAPSHOT);
+    assert.ok(load >= 0 && load < agent.steps.findIndex(step => step.id === "agentic_execution"));
+    const staged = detection.steps.find(step => step.id === "stage");
+    assert.match(staged.with.script, /discussion-triage\.mjs/);
+    const uploads = [...agent.steps, ...detection.steps].filter(step => step.with?.name?.startsWith("typechat-") &&
+        step.uses.startsWith("actions/upload-artifact@"));
+    const downloads = report.steps.filter(step => step.uses?.startsWith("actions/download-artifact@"));
+    assert.deepEqual(uploads.map(step => step.with.name), downloads.map(step => step.with.name));
+    assert.deepEqual(uploads.map(step => step.with.path), ["discussion-triage.json", "${{ runner.temp }}/typechat-triage-scan/scan.json"]);
+});
+
+test("only a separately enabled completion writer may mention the owner after checked Discussion support", () => {
+    assert.deepEqual(notifier.on, { workflow_run: { workflows: [support.name], types: ["completed"] } });
+    assert.deepEqual(notifier.permissions, {});
+    const { verify, notify } = notifier.jobs;
+    const enabled = { TYPECHAT_DISCUSSION_TRIAGE_ENABLED: "true", TYPECHAT_DISCUSSION_MENTIONS_ENABLED: "true" };
+    const github = {
+        repository: "microsoft/TypeChat", repository_id: "655948482", run_attempt: 1,
+        event: { repository: { default_branch: "main" }, workflow_run: {
+            head_repository: { id: 655948482 }, head_branch: "main", path: ".github/workflows/discussion-triage.lock.yml",
+            actor: { type: "User" }, conclusion: "success", event: "discussion_comment",
+        } },
+    };
+    assert.equal(evaluateGuard(verify.if, github, enabled), true);
+    for (const key of Object.keys(enabled)) {
+        assert.equal(evaluateGuard(verify.if, github, { ...enabled, [key]: undefined }), false);
+    }
+    for (const [key, value] of Object.entries({
+        head_repository: { id: 1 }, head_branch: "feature", actor: { type: "Bot" },
+        conclusion: "cancelled", event: "issues", path: ".github/workflows/issue-triage.lock.yml",
+    })) {
+        const other = structuredClone(github);
+        other.event.workflow_run[key] = value;
+        assert.equal(evaluateGuard(verify.if, other, enabled), false);
+    }
+    const exported = support.jobs.report.steps.find(step => step.name === "Export checked support notification");
+    assert.match(exported.if, /steps\.checked\.outputs\.notify == 'true'/);
+    assert.equal(exported.with.overwrite, false);
+    assert.deepEqual(verify.permissions, { contents: "read", actions: "read" });
+    const download = verify.steps.find(step => step.uses.startsWith("actions/download-artifact@"));
+    assert.equal(download.with["artifact-ids"], "${{ steps.source.outputs.artifact }}");
+    assert.equal(notify.needs, "verify");
+    assert.deepEqual(notify.permissions, { contents: "read", actions: "read", discussions: "write" });
+    assert.equal(notify.concurrency["cancel-in-progress"], false);
+    assert.ok(notify.concurrency.group.includes("needs.verify.outputs.discussion"));
+    const intent = notify.steps.findIndex(step => step.id === "intent");
+    assert.ok(intent > notify.steps.findIndex(step => step.id === "check"));
+    assert.equal(notify.steps[intent].with.overwrite, false);
+    assert.equal(notify.steps.at(-1).env.TYPECHAT_SUPPORT_INTENT_ID, "${{ steps.intent.outputs.artifact-id }}");
 });
 
 test("CI covers helper changes and compiles the agent workflows with the pinned runtime", () => {
@@ -620,6 +727,6 @@ test("CI covers helper changes and compiles the agent workflows with the pinned 
         assert.ok(checks.on[event].paths.includes(".github/workflows/**"));
     }
     const compile = checks.jobs.compile.steps.find(step => step.name === "Validate and compile agent workflows");
-    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage issue-implementation --strict --no-check-update --no-logo/);
+    assert.match(compile.run, /gh aw compile backlog-assessment discussion-draft issue-triage discussion-triage pr-triage ci-triage issue-implementation --strict --no-check-update --no-logo/);
     assert.match(compile.run, /--action-tag 32ecafbc061c9af57e9361942099e381102ae304/);
 });
